@@ -130,7 +130,7 @@ impl Connection {
 ///
 /// # Parameters
 /// - `facts`: what the client's terminal looks like.
-fn display_json(facts: &DisplayFacts) -> Value {
+pub(super) fn display_json(facts: &DisplayFacts) -> Value {
     let hex = |rgb: [u8; 3]| format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
     let mut out = Map::new();
     if let Some(rgb) = facts.fg {

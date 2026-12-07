@@ -19,7 +19,10 @@ use common::{FakeCore, connect_with, std_hello};
 use dogr_shell::change::Change;
 use dogr_shell::herdr::frame::{self, kind};
 use dogr_shell::herdr::{Connection, SourceKind, Watch, WatchConfig, WatchState};
-use dogr_shell::{ActivityState, BackendKind, ConnectionId, ErrorKind, Limits, LinkState, World};
+use dogr_shell::{
+    ActivityState, BackendKind, ConnectionId, ErrorKind, Limits, LinkState, MachineId,
+    ScopedMachineId, World,
+};
 use serde_json::{Value, json};
 
 /// The channel number the fake core gives to the event stream.
@@ -34,6 +37,11 @@ struct State {
     machines: Value,
     /// The `herdr-app` documents by machine name; this machine's under the empty name.
     docs: HashMap<String, Value>,
+    /// The caller's own documents by `"<machine name>|<document name>"` (this machine: an empty machine name):
+    /// the whole `doc.get` answer. A document that is not here reads as never written.
+    named: HashMap<String, Value>,
+    /// The keys of `named` whose read answers with an error.
+    named_fails: Vec<String>,
     /// Whether `machine.list` answers with an error.
     list_fails: bool,
     /// How many times each method was called.
@@ -202,6 +210,21 @@ fn serve(
                         Err(json!({"code": -32000, "message": "busy"}))
                     }
                     "machine.list" => Ok(s.machines.clone()),
+                    "doc.get" if params["name"] != "herdr-app" => {
+                        let key = format!(
+                            "{}|{}",
+                            params["on"].as_str().unwrap_or_default(),
+                            params["name"].as_str().unwrap_or_default()
+                        );
+                        if s.named_fails.contains(&key) {
+                            Err(json!({"code": -32000, "message": "busy"}))
+                        } else {
+                            Ok(s.named
+                                .get(&key)
+                                .cloned()
+                                .unwrap_or(json!({"value": null, "version": 0})))
+                        }
+                    }
                     "doc.get" => {
                         let name = params["on"].as_str().unwrap_or_default();
                         Ok(json!({"value": s.docs.get(name).cloned().unwrap_or(Value::Null)}))
@@ -720,5 +743,123 @@ fn a_core_without_events_cannot_be_watched() {
         "nothing was asked of the core"
     );
     drop(connection);
+    drop(rig);
+}
+
+/// The caller's own documents are read from every machine, a machine that is not connected is listed with no
+/// document, and the snapshot follows document events without moving the world's counter.
+// TEST:herdr_watch[named_documents_are_read_and_follow_changes]
+#[test]
+fn named_documents_are_read_and_follow_changes() {
+    let mut state = State {
+        machines: json!({"machines": [
+            {"name": "box", "id": "box-id", "target": "me@box", "state": "connected"},
+            {"name": "far", "id": "far-id", "target": "me@far", "state": "unreachable"},
+        ]}),
+        ..State::default()
+    };
+    state
+        .named
+        .insert("|notes".into(), json!({"value": {"a": 1}, "version": 3}));
+    state
+        .named
+        .insert("box|notes".into(), json!({"value": {"b": 2}, "version": 1}));
+    let (rig, connection) = start(
+        hello(),
+        vec![terminal("t1", "s1", "a")],
+        state,
+        Limits::default(),
+    );
+    let mut config = config();
+    config.documents = vec!["notes".to_owned()];
+    let watch = Watch::start(&connection, config).unwrap();
+    let scoped =
+        |native: &str| ScopedMachineId::new(ConnectionId::new("c1"), MachineId::new(native));
+
+    // Every machine has an entry, in the order of the list; the one that is not connected was not asked.
+    let first = watch.documents();
+    assert_eq!((first.epoch, first.seq), (EPOCH, 1));
+    let versions: Vec<_> = first
+        .entries
+        .iter()
+        .map(|e| {
+            (
+                e.machine.machine.as_str(),
+                e.document.as_ref().map(|d| d.version),
+            )
+        })
+        .collect();
+    assert_eq!(
+        versions,
+        [("core-1", Some(3)), ("box-id", Some(1)), ("far-id", None)]
+    );
+    assert_eq!(
+        first.get(&scoped("core-1"), "notes").unwrap().value,
+        json!({"a": 1})
+    );
+    assert!(first.get(&scoped("core-1"), "other").is_none());
+    let named_sources = |watch: &Watch| {
+        watch
+            .status()
+            .sources
+            .iter()
+            .filter(|s| matches!(s.source, SourceKind::NamedDocument(..)))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(named_sources(&watch).len(), 2);
+
+    // Terminal activity moves the world and leaves the documents alone.
+    rig.status(2, "t1", "working");
+    watch.wait_newer(Some((EPOCH, 1)), WAIT).unwrap();
+    assert!(
+        watch
+            .wait_documents_newer(Some((EPOCH, 1)), QUIET)
+            .is_none()
+    );
+
+    // A document event with a changed document makes a newer snapshot.
+    rig.set(|s| {
+        s.named
+            .insert("|notes".into(), json!({"value": {"a": 2}, "version": 4}));
+    });
+    rig.event(3, "doc", "", json!({"name": "notes"}));
+    let second = watch
+        .wait_documents_newer(Some((EPOCH, 1)), WAIT)
+        .expect("a newer snapshot");
+    assert_eq!(second.seq, 2);
+    assert_eq!(second.get(&scoped("core-1"), "notes").unwrap().version, 4);
+
+    // A read that fails leaves no document (never an empty one) and marks its source stale.
+    rig.set(|s| s.named_fails.push("box|notes".into()));
+    rig.event(4, "doc", "", json!({"name": "notes"}));
+    let third = watch
+        .wait_documents_newer(Some((EPOCH, 2)), WAIT)
+        .expect("a snapshot without the failed document");
+    assert!(third.get(&scoped("box-id"), "notes").is_none());
+    assert_eq!(third.entries.len(), 3, "the machine keeps its entry");
+    assert!(named_sources(&watch).iter().any(|s| {
+        matches!(&s.source, SourceKind::NamedDocument(id, _) if id.machine.as_str() == "box-id")
+            && !s.healthy
+    }));
+    drop(watch);
+    drop(rig);
+}
+
+/// With no names given the watch reads no document of the caller's and publishes an empty snapshot.
+// TEST:herdr_watch[named_documents_are_read_and_follow_changes]
+#[test]
+fn without_names_no_document_is_read() {
+    let (rig, connection) = start(
+        hello(),
+        vec![terminal("t1", "s1", "a")],
+        state_with_machine(),
+        Limits::default(),
+    );
+    let watch = Watch::start(&connection, config()).unwrap();
+    let snapshot = watch.documents();
+    assert_eq!((snapshot.seq, snapshot.entries.len()), (0, 0));
+    assert_eq!(rig.calls("doc.get"), 2, "only the layout documents");
+    drop(watch);
     drop(rig);
 }

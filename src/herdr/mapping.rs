@@ -83,28 +83,66 @@ pub(crate) fn map_machines(input: &MapInput<'_>) -> Vec<Machine> {
         let Some(name) = entry["name"].as_str().filter(|n| !n.is_empty()) else {
             continue;
         };
-        let target = text(&entry["target"]);
-        let head = MachineHead {
-            id: scope(&entry_native_id(entry, name)),
-            name: name.to_owned(),
-            host: Some(text(&entry["host"])).filter(|h| !h.is_empty()),
-            origin: Origin::Proxied,
-            route: Some(Route {
-                kind: if entry["via"].as_bool().unwrap_or(false) {
-                    RouteKind::Command
-                } else {
-                    RouteKind::Ssh
-                },
-                target,
-            }),
-            link: link_state(entry["state"].as_str().unwrap_or("connected")),
-            link_detail: Some(text(&entry["why"])).filter(|w| !w.is_empty()),
-            version: Some(text(&entry["version"])).filter(|v| !v.is_empty()),
-            temporary: entry["temporary"].as_bool().unwrap_or(false),
-        };
+        let head = proxied_head(input.connection, entry, name);
         out.push(build_machine(input, Some(name), head));
     }
     out
+}
+
+/// The fields of an added machine from one entry of `machine.list` (or from the record `machine.add` returns).
+///
+/// * `connection` - the connection the machine is read from.
+/// * `entry` - the entry.
+/// * `name` - the entry's name, already checked to be non-empty.
+fn proxied_head(connection: &ConnectionId, entry: &Value, name: &str) -> MachineHead {
+    MachineHead {
+        id: ScopedMachineId::new(
+            connection.clone(),
+            MachineId::new(entry_native_id(entry, name)),
+        ),
+        name: name.to_owned(),
+        host: Some(text(&entry["host"])).filter(|h| !h.is_empty()),
+        origin: Origin::Proxied,
+        route: Some(Route {
+            kind: if entry["via"].as_bool().unwrap_or(false) {
+                RouteKind::Command
+            } else {
+                RouteKind::Ssh
+            },
+            target: text(&entry["target"]),
+        }),
+        // A record without a line state (the answer of `machine.add`, which has just talked to the machine) counts
+        // as connected.
+        link: link_state(entry["state"].as_str().unwrap_or("connected")),
+        link_detail: Some(text(&entry["why"])).filter(|w| !w.is_empty()),
+        version: Some(text(&entry["version"])).filter(|v| !v.is_empty()),
+        temporary: entry["temporary"].as_bool().unwrap_or(false),
+    }
+}
+
+/// An added machine from one entry of `machine.list`, with no terminals (the services do not read them).
+///
+/// * `connection` - the connection the machine is read from.
+/// * `entry` - the entry, or the record `machine.add` returns.
+///
+/// Returns `None` for an entry without a name.
+// TEST:herdr_services[adding_a_machine_returns_it]
+pub(crate) fn machine_from_entry(connection: &ConnectionId, entry: &Value) -> Option<Machine> {
+    let name = entry["name"].as_str().filter(|n| !n.is_empty())?;
+    let head = proxied_head(connection, entry, name);
+    Some(Machine {
+        id: head.id,
+        name: head.name,
+        host: head.host,
+        origin: head.origin,
+        route: head.route,
+        link: head.link,
+        link_detail: head.link_detail,
+        version: head.version,
+        temporary: head.temporary,
+        workspaces: Vec::new(),
+        unplaced: Vec::new(),
+    })
 }
 
 /// The native id of the machine the core runs on: its persistent core id, else a fixed word.

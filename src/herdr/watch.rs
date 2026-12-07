@@ -21,6 +21,7 @@ use crate::cancel::{CallOptions, CancelToken};
 use crate::change::{Change, ChangeQueue, OwnedActivityChange, activity_changes};
 use crate::error::{Error, ErrorKind};
 use crate::model::{ConnectionId, ScopedMachineId, World};
+use crate::services::Document;
 
 /// How often the worker looks at its flags when nothing arrives.
 const POLL: Duration = Duration::from_millis(50);
@@ -43,6 +44,10 @@ pub struct WatchConfig {
     pub read_timeout: Duration,
     /// The most activity changes held for the consumer (more than one `Gap` marker is never held).
     pub change_capacity: usize,
+    /// Names of the caller's own documents (opaque to the library). Each is read from this machine and from every
+    /// connected machine next to the layout document, at the same moments, and published as a
+    /// [`DocumentSnapshot`]. Empty reads none.
+    pub documents: Vec<String>,
 }
 
 impl WatchConfig {
@@ -58,6 +63,7 @@ impl WatchConfig {
             tick: Duration::from_secs(3),
             read_timeout: Duration::from_secs(3),
             change_capacity: 256,
+            documents: Vec::new(),
         }
     }
 }
@@ -79,6 +85,8 @@ pub enum SourceKind {
     MachineList,
     /// The `herdr-app` layout document of a machine.
     Document(ScopedMachineId),
+    /// One of the caller's own documents (`WatchConfig::documents`) on a machine.
+    NamedDocument(ScopedMachineId, String),
 }
 
 /// How one source is doing.
@@ -101,10 +109,54 @@ pub struct WatchStatus {
     pub sources: Vec<SourceStatus>,
 }
 
+/// One of the caller's own documents on one machine, as the watch last read it.
+// TEST:herdr_watch[named_documents_are_read_and_follow_changes]
+#[derive(Debug, Clone, PartialEq)]
+pub struct WatchedDocument {
+    /// The machine that holds the document.
+    pub machine: ScopedMachineId,
+    /// The document's name (one of `WatchConfig::documents`).
+    pub name: String,
+    /// What the last read found; `None` when it could not be read (the machine is not connected, or the read
+    /// failed). `None` never means an empty document: a caller must not write on top of it.
+    pub document: Option<Document>,
+}
+
+/// The caller's own documents on every machine, with a counter of their own: it moves only when a document
+/// changes, so a caller that watches documents is not woken by terminal activity.
+// TEST:herdr_watch[named_documents_are_read_and_follow_changes]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocumentSnapshot {
+    /// The incarnation of the source (as in the world).
+    pub epoch: u64,
+    /// Rises with every change of `entries`; 0 before the first read.
+    pub seq: u64,
+    /// One entry for every machine (this one first, then the added ones, connected or not) and every name, in the
+    /// order of `WatchConfig::documents`.
+    pub entries: Vec<WatchedDocument>,
+}
+
+impl DocumentSnapshot {
+    /// The document read for a machine and a name.
+    ///
+    /// * `machine` - the machine.
+    /// * `name` - the document's name.
+    ///
+    /// Returns `None` when the machine or name is not in the snapshot, or the document could not be read.
+    pub fn get(&self, machine: &ScopedMachineId, name: &str) -> Option<&Document> {
+        self.entries
+            .iter()
+            .find(|e| e.machine == *machine && e.name == name)
+            .and_then(|e| e.document.as_ref())
+    }
+}
+
 /// What the worker and the readers share.
 struct Slot {
     /// The newest world.
     world: World,
+    /// The caller's own documents.
+    documents: DocumentSnapshot,
     /// Activity changes not yet taken.
     changes: ChangeQueue,
     /// The status.
@@ -171,6 +223,11 @@ impl Watch {
         let shared = Arc::new(Shared {
             slot: Mutex::new(Slot {
                 world: World::new(config.epoch, 0, connection.info(), Vec::new()),
+                documents: DocumentSnapshot {
+                    epoch: config.epoch,
+                    seq: 0,
+                    entries: Vec::new(),
+                },
                 changes: ChangeQueue::new(config.change_capacity),
                 status: WatchStatus {
                     state: WatchState::Live,
@@ -188,6 +245,7 @@ impl Watch {
             shared: shared.clone(),
             lines,
             docs: HashMap::new(),
+            extra: Vec::new(),
             machines: json!({"machines": []}),
             sources: HashMap::new(),
             seq: 0,
@@ -225,6 +283,43 @@ impl Watch {
         loop {
             if seen.is_none_or(|s| (slot.world.epoch, slot.world.seq) > s) {
                 return Some(slot.world.clone());
+            }
+            if slot.status.state != WatchState::Live {
+                return None;
+            }
+            let left = deadline.checked_duration_since(Instant::now())?;
+            slot = self
+                .shared
+                .changed
+                .wait_timeout(slot, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    /// The newest snapshot of the caller's own documents (empty when `WatchConfig::documents` is empty).
+    pub fn documents(&self) -> DocumentSnapshot {
+        self.shared.lock().documents.clone()
+    }
+
+    /// Waits for a snapshot of the caller's own documents newer than the one the caller holds.
+    ///
+    /// * `seen` - `(epoch, seq)` of the snapshot the caller already has; `None` asks for the first one.
+    /// * `timeout` - the longest wait.
+    ///
+    /// Returns the newest snapshot when it is newer than `seen`, and `None` after the timeout or when the watch has
+    /// ended with nothing newer.
+    // TEST:herdr_watch[named_documents_are_read_and_follow_changes]
+    pub fn wait_documents_newer(
+        &self,
+        seen: Option<(u64, u64)>,
+        timeout: Duration,
+    ) -> Option<DocumentSnapshot> {
+        let deadline = Instant::now() + timeout;
+        let mut slot = self.shared.lock();
+        loop {
+            if seen.is_none_or(|s| (slot.documents.epoch, slot.documents.seq) > s) {
+                return Some(slot.documents.clone());
             }
             if slot.status.state != WatchState::Live {
                 return None;
@@ -297,6 +392,8 @@ struct Worker {
     lines: EventLines,
     /// The layout documents read last time, by machine name (the empty name is this machine).
     docs: HashMap<String, Value>,
+    /// The caller's own documents read last time (`WatchConfig::documents`), for every machine.
+    extra: Vec<WatchedDocument>,
     /// The machine list read last time.
     machines: Value,
     /// How each source did, keyed by source; the order of the status list follows it.
@@ -423,7 +520,68 @@ impl Worker {
                 Err(_) => self.note(&key, SourceKind::Document(id), false),
             }
         }
+        self.read_extra(&mut live_keys);
         self.sources.retain(|key, _| live_keys.contains(key));
+    }
+
+    /// Reads the caller's own documents (`WatchConfig::documents`) from this machine and every added one.
+    ///
+    /// A machine that is not connected is listed with no document and not asked; a failed read is listed the same
+    /// way (never as an empty document) and marks its source stale.
+    ///
+    /// * `live_keys` - the keys of the sources that still exist; the keys read here are added.
+    fn read_extra(&mut self, live_keys: &mut Vec<String>) {
+        if self.config.documents.is_empty() {
+            return;
+        }
+        // Every machine, connected or not: (id, `on`, whether it can be asked).
+        let mut machines = vec![(
+            self.scoped(&mapping::local_native_id(self.connection.hello())),
+            None,
+            true,
+        )];
+        for entry in self.machines["machines"].as_array().into_iter().flatten() {
+            let Some(name) = entry["name"].as_str().filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            machines.push((
+                self.scoped(&mapping::entry_native_id(entry, name)),
+                Some(name.to_owned()),
+                entry["state"] == "connected",
+            ));
+        }
+        let mut entries = Vec::new();
+        for (id, on, connected) in machines {
+            for name in self.config.documents.clone() {
+                let mut document = None;
+                if connected {
+                    let mut params = json!({ "name": name });
+                    if let Some(on) = &on {
+                        params["on"] = on.as_str().into();
+                    }
+                    let key = format!("named:{}:{name}", id.machine.as_str());
+                    live_keys.push(key.clone());
+                    let answer = self.connection.call("doc.get", params, self.call_options());
+                    let source = SourceKind::NamedDocument(id.clone(), name.clone());
+                    match answer {
+                        Ok(answer) => {
+                            document = Some(Document {
+                                version: answer["version"].as_u64().unwrap_or(0),
+                                value: answer["value"].clone(),
+                            });
+                            self.note(&key, source, true);
+                        }
+                        Err(_) => self.note(&key, source, false),
+                    }
+                }
+                entries.push(WatchedDocument {
+                    machine: id.clone(),
+                    name,
+                    document,
+                });
+            }
+        }
+        self.extra = entries;
     }
 
     /// Options for one read: the watch's timeout, cancelled when the watch stops.
@@ -479,6 +637,14 @@ impl Worker {
             list.sort_by(|a, b| format!("{:?}", a.source).cmp(&format!("{:?}", b.source)));
             list
         };
+        // The caller's own documents have their own counter: it moves only when they changed.
+        if slot.documents.entries != self.extra {
+            slot.documents = DocumentSnapshot {
+                epoch: self.config.epoch,
+                seq: slot.documents.seq + 1,
+                entries: self.extra.clone(),
+            };
+        }
         if self.published && slot.world.machines == machines {
             drop(slot);
             self.shared.changed.notify_all();

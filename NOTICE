@@ -24,3 +24,7 @@ herdr-app (https://github.com/herdrdev/herdr-app), Apache License 2.0
     src/herdr/watch.rs  <-  `src/watch.rs` of the desktop's dogr-hc crate (same origin): the worker that follows the
       event stream and reads the machine list and documents again. The slot, the ordered change queue, source status
       and the stop rules are new.
+    src/herdr/services.rs  <-  `layout.rs`, `exec.rs`, `machines.rs` and `core_io.rs` of the desktop's dogr-hc crate
+      and the terminal calls (`terminal.run`, `terminal.kill`, `terminal.label`, `terminal.put`) of its `hc.rs`
+      (same origin): the parameters and replies of the document, machine, exec and terminal calls. The routing by
+      persistent machine id, the typed errors, the checks before sending, the limits and the tests are new.

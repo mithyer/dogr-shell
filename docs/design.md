@@ -48,7 +48,7 @@ All decisions of 2026-12-07 (owner). D11 was added after the first review; D12 t
 | D15 | **Input has a ticket**: `send` returns a `Ticket` when the input is accepted into the queue; a failure after acceptance arrives as `StreamItem::InputFailed`. Nothing is replayed. | Today input is fire-and-forget over one unbounded queue; an accepted input can still fail later (lost connection, closed attachment). Without a ticket the client cannot tell. | A new stream item and bookkeeping. Alternative not chosen: report only `Full` and `Unsupported` at once and end the attachment on any later failure; simpler, but a lost keystroke is invisible. |
 | D16 | **The caller owns reconnecting.** A herdr connection never reconnects by itself (as today); it reports `Connection::state()` and ends visibly. A new connection has a new `epoch`, and attachments get new generations. Rex continues a stream inside the adapter only when it can resume the exact byte stream. | Keeps backoff and the offline display with the app, which already shows offline machines; no hidden state in the library. | Every caller writes a reconnect loop; a helper can be added later. |
 | D17 | **An explicit `EndpointContext`** (session name plus an environment map given by the caller; `from_process_env()` is a separate, explicit call) instead of reading the process environment inside the library (section 8). | Today a scratch test session sets only four `XDG_*` variables. With the rule "`HC_SOCKET` wins", an inherited `HC_SOCKET` would send an isolated test to the owner's real core. | The desktop passes its environment once at startup. |
-| D18 | **A `TerminalAdmin` capability** (`run`, `kill`, `set_labels`), herdr-core only for now, and `FileTransfer::put_file` (section 9.1). | The desktop starts, kills and labels terminals and uploads files today; the draft had no operation for them, so the desktop could not move onto the library. | Rex starts blocks through its session methods; how to unify that with layout editing is Q1, so Rex has no `TerminalAdmin` yet. |
+| D18 | **A `TerminalAdmin` capability** (`run`, `kill`, `set_labels`), herdr-core only for now, and `FileTransfer::put_file` (section 9.1; built in M2d). | The desktop starts, kills and labels terminals and uploads files today; the draft had no operation for them, so the desktop could not move onto the library. | Rex starts blocks through its session methods; how to unify that with layout editing is Q1, so Rex has no `TerminalAdmin` yet. |
 
 ## 3. Packaging
 
@@ -66,16 +66,19 @@ dogr-shell/
     stream.rs           # StreamItem, EndReason, Input, AttachOptions and the results of input calls: no backend detail [M2c]
     attachment.rs       # `Attachment`, `AttachmentHandle` and the two small traits an adapter implements; the observer rule and
                         # the input counters live here, once for every backend [M2c]
+    services.rs         # the neutral services: Documents, MachineAdmin, MachineExec, TerminalAdmin, FileTransfer and their
+                        # plain request and reply types; no backend detail [M2d]
     backend.rs          # the Backend trait (M1: info and world only) and the connection description
     transport.rs        # unix socket and child stdio so far; tcp+tls and ssh forward later (byte streams only) [M2a]
     herdr/              # frame.rs, errors.rs, channel.rs, connection.rs [M2a]; events.rs (event lines), mapping.rs (records to
                         # the unified world), watch.rs (`Watch`) [M2b]; attachment.rs (`Connection::attach`) [M2c];
-                        # documents, machines (M2d)
+                        # services.rs (the traits of `src/services.rs` on a `Connection`), base64.rs [M2d]
     rex/                # control socket, data socket, APC filter, snapshot boundary, world mapping
   tests/golden/         # golden unified JSON written from the sample worlds (`UPDATE_GOLDEN=1` rewrites them) [M1]
   tests/herdr_wire.rs   # the herdr wire layer against a fake core over a socket pair [M2a]
   tests/herdr_watch.rs  # the watch (first world, events, changes, stale sources, tick, refresh, limits) against a fake core [M2b]
   tests/herdr_attach.rs # attachments: request, observer, order, close table, paste, full queue, detach, end reasons [M2c]
+  tests/herdr_services.rs # the services: exact parameters, routing by machine, errors, limits, unsupported cores [M2d]
   tests/common/         # the fake core shared by the herdr tests [M2a, M2b]
   tests/fixtures/       # synthetic wire transcripts (from M2b on)
   bench/                # package `dogr-shell-bench` (binary `dogr-shell-bench`) and its probe program
@@ -168,7 +171,7 @@ from `welcome` (negotiated revision, features) and, where needed, from the metho
 | `MachineExec` | yes (`machine.exec`) | no | Run a command on the machine and read the result. |
 | `TerminalAdmin` | yes (`terminal.run`, `terminal.kill`, `terminal.label`) | not yet (Q1) | Start, close and label terminals (D18). |
 | `AgentStatus` | yes (events) | partial (`program_status`) | Idle, working, blocked, done. |
-| `FileTransfer` | yes (upload methods) | yes (`upload_begin`, `download_begin`) | Move files to and from the machine. |
+| `FileTransfer` | yes (`terminal.put`, at most 8 MiB a call; the core's `put_begin` and chunk methods are between cores) | yes (`upload_begin`, `download_begin`) | Move files to and from the machine. Version 1 of the library has only the put, to a terminal's machine. |
 
 The table is **verified** from the herdr-core schema notes and Rex's API reference as documented today; it states
 documented support, not a guarantee about every installed server. The capability names are a proposal.
@@ -305,8 +308,13 @@ consumer never needs an unbounded queue.
   the slot. A `Resync` marker follows every fresh snapshot.
 - **Watch state.** `WatchState` is `Live`, `Resyncing` or `Ended(reason)`, with the time of the last good read per
   source (machine list, each document). A source that fails is shown as stale with its time, never as healthy.
-- **Documents.** A document has its own read and watch (section 9.1) so a client sees `{version, value}` for the
-  documents it named, correlated with the world by epoch; the library holds no Dogr document schema.
+- **Documents.** A document has its own read (`Documents::get`) and its own watch: `WatchConfig::documents` names
+  the documents a client wants, and `Watch::documents()` and `Watch::wait_documents_newer` give a `DocumentSnapshot`
+  with one entry per machine and name, `{version, value}` or no document when the machine is not connected or the
+  read failed (never an empty document), correlated with the world by epoch. The snapshot has its own `seq`, which
+  rises only when a document changed, so terminal activity does not wake a document reader. A document event
+  makes the watch read again; each read is one more source in `WatchStatus` (`SourceKind::NamedDocument`), stale
+  when it failed. The library holds no Dogr document schema.
 
 ## 6. Terminal stream
 
@@ -667,13 +675,13 @@ signatures in section 9.1 are sketches that M1 turns into types.
 | `hc.rs` framing, JSON-RPC, `Core` (connect, call, subscribe, attach, credit, resize, input, automatic input, detach) | Moves | `herdr::Connection` and `Attachment`; the spawn of `hc connect` becomes one transport among others. |
 | `world.rs` mapping of terminals, labels and machines into spaces, tabs, panes | Moves (generic part) | Unified `World`; the float rule becomes `unplaced_label`; agent-name resolution stays in the desktop. |
 | `watch.rs` events and refreshes | Moves (done in M2b) | `herdr::Watch`: the first world is ready when `start` returns; `wait_newer`, `next_change`, `status` and `refresh`; document refreshes and `missed` recovery (a `Resync` change); a failed read keeps the old value and marks the source stale (`SourceStatus`); an oversize line or too many records (`Limits::records`) ends the watch with `LimitExceeded`. |
-| `layout.rs` transport for the opaque Dogr document (`doc.get`/`doc.set`, version check, persistent core id) | Moves (transport only) | A `Documents` service; the contents and merge logic of Dogr's document stay private. |
-| `machines.rs` add, remove, connect and their errors | Moves | A `MachineAdmin` service with typed errors. |
-| `exec.rs`, `git.rs`, `agents.rs`, `worktree.rs`, `programs.rs`, `folder.rs` | Stays in `dogr-hc` | They use `machine.exec` through a thin call on the connection (`MachineExec`). |
+| `layout.rs` transport for the opaque Dogr document (`doc.get`/`doc.set`, version check, persistent core id) | Moves (transport only; done in M2d) | `Documents` (`get`, `compare_set`) and the named documents of the watch; the contents and merge logic of Dogr's document stay private. |
+| `machines.rs` add, remove, connect and their errors | Moves (done in M2d) | `MachineAdmin` with typed errors (`ActionRequired`). |
+| `exec.rs`, `git.rs`, `agents.rs`, `worktree.rs`, `programs.rs`, `folder.rs` | Stays in `dogr-hc` | They use `machine.exec` through a thin call on the connection (`MachineExec`, done in M2d). |
 | `core_bin.rs`, `install.rs`, `update.rs`, `scratch.rs` | Stays | Install, update and test-instance logic of the desktop; `scratch` may be reused for live tests. |
 | `dogr_platform::spawn::command` | Replaced | The `Spawner` trait (section 3) with a plain default. |
-| Terminal start, close and label calls (`terminal.run`, `terminal.kill`, `terminal.label`) | Moves | `TerminalAdmin` (D18); the desktop's choice of labels, environment and window rules stays in the desktop. |
-| Upload of a file to a terminal's machine (`terminal.put`) | Moves | `FileTransfer::put_file`; which files, quoting and what is typed afterwards stay in the desktop. |
+| Terminal start, close and label calls (`terminal.run`, `terminal.kill`, `terminal.label`) | Moves (done in M2d) | `TerminalAdmin` (D18); the desktop's choice of labels, environment and window rules stays in the desktop. |
+| Upload of a file to a terminal's machine (`terminal.put`) | Moves (done in M2d) | `FileTransfer::put_file`; which files, quoting and what is typed afterwards stay in the desktop. |
 | Runtime cell-size update (the FACTS frame) and attach options (history, display facts) | Moves | `Attachment::set_display_facts` and `AttachOptions` (sections 6.4 and 6.5). |
 | Version floor, the list of methods the desktop uses, launch environment, the add-machine command line, the SSH-host picker | Stays in `dogr-hc` | They are desktop policy. The library only reports `BackendInfo`. |
 | `Attached.terminal`, `Core::closed()`, the event-line `take_seen` test aid | Not carried | No production caller; `take_seen` is a herdr-private test extra. |
@@ -728,6 +736,39 @@ pub trait FileTransfer {
 `RunOptions` holds the program and arguments (omitted means the machine's shell), working folder, environment,
 labels, target machine and the initial size and display facts. The Dogr document merge, its outbox and its schema
 stay in the desktop; the library only transports opaque documents.
+
+**As built (M2d, 2026-12-07).** The traits are in `src/services.rs` (no backend detail) and `Connection` implements
+all of them in `src/herdr/services.rs`. They differ from the sketches above in these ways:
+
+| Sketch | As built | Reason |
+|---|---|---|
+| `Documents::watch` returns a `DocumentWatch` | The watch of the world carries the documents: `WatchConfig::documents`, `Watch::documents`, `Watch::wait_documents_newer` (section 5.4) | One worker already follows the events, the machines and the document events; a second one would read every document twice. |
+| `MachineAdmin::list(opts)` | `list(connection_id, opts)`; `add(connection_id, &AddMachine, opts)` | A `Connection` does not know the id the caller gave it, and a `Machine` carries a scoped id. `remove` and `connect` take the scoped id, which holds the connection id. |
+| `connect` returns `()` | `connect` returns the `Machine` as the core now describes it | The core answers with the machine's record; the caller shows the new link state without another list. |
+| `remove` and `connect` take the id | The core takes a name, so the list is read first (a read, whatever the call) and the id is looked up; an id that is not listed is `NotFound`, the machine the core runs on is `Unsupported`; nothing else is called | Names can be edited and reused; an id never points at another machine. |
+| `TerminalAdmin` calls have no options | Each takes `CallOptions` | Deadline and cancel like every other call. |
+| `AddMachine` | `target` (an ssh address) or `via` (a command that carries the connection), exactly one; `name`, `session`, `temporary` optional | The core refuses both or none, so the library refuses it before sending. A request that is not usable is `Protocol` with `ActionRequired::InvalidInput`. |
+| `ExecReply` | exit `code` or `signal`, `stdout` and `stderr` as bytes (base64 on the wire), `truncated`, `timed_out`, `elapsed` | Output is bytes, not text; a program that runs too long is a result. The default wait of the call is the program's limit plus 3 s. |
+
+Rules that hold for all of them:
+
+- A machine other than the one the core runs on is named by its persistent id in the `on` parameter (the core takes a
+  name or an id); the core's own machine leaves it out. A terminal call needs no `on`: its address already says where
+  it lives.
+- A method the core does not list is `Unsupported` before any call is sent (`Connection::has_method`).
+- Writes (`doc.set`, `machine.*`, `terminal.run`, `terminal.kill`, `terminal.label`, `terminal.put`, `machine.exec`)
+  are never retried; a lost answer is `OutcomeUnknown`. A version that is no longer current is `Conflict`.
+- Defaults: add 90 s, connect 90 s, exec the program's limit plus 3 s; the other calls use the connection's call
+  timeout (`Limits::call_timeout`).
+- A file put is checked before it is sent: a name that is empty or has a `/` is `InvalidInput`, and a file over
+  `Limits::upload_bytes` (8 MiB by default, which is also the core's own limit) is `LimitExceeded` and never fills
+  the writer queue. Bigger files need the core's chunked methods, which are not part of version 1.
+- `terminal.run` takes its optional keys only when set (an empty program list is the machine's own shell and sends
+  no `argv`); a later label with the same key wins; an empty label value removes the label on the core.
+
+Tests: `tests/herdr_services.rs` (12 tests, exact parameters against a fake core), the named documents in
+`tests/herdr_watch.rs`, and the base64 unit tests in `src/herdr/base64.rs`. A live check on an isolated herdr-core
+is part of M2e.
 
 ### 9.2 Tests that move
 
@@ -896,7 +937,7 @@ benchmark. A result named `first_byte`, `live_ready` or `ready_offset` must neve
 |---|---|---|
 | M0 | This document. | Reviewed by the owner. |
 | M1 (done 2026-12-07) | Workspace skeleton, model types with serde, fixture harness, `info` and `world` commands with a stub backend. M1 also holds the typed `Error`, the `Backend` trait (info and world only), `World::validate`, `World::redacted` and the change queue; the service traits of section 9.1 and the stream types are left to M2. | The cross-backend model fixtures of section 13 pass (25 tests, golden files in `tests/golden`). The field-by-field audit of `dogr-hc` is done; its findings are in sections 5 and 9, and `ScopedMachineId`, `TabId` and `label` versus `name` are in the types. |
-| M2 (M2a done 2026-12-07: wire layer with frames, connection, channels and the D12 burst test; M2b done 2026-12-07: event lines, world mapping and `Watch`; M2c done 2026-12-07: attachments, input, observer rule, close table; M2d and M2e open) | herdr adapter: move the connection code out of `dogr-hc`; `dogr-hc` uses it. Documents and machine services included. | The inventory of section 9 is complete; `NOTICE` is in place; no private dependency remains; the desktop behaves as before; moved tests pass; a live test on an isolated core passes; the endpoint context and start policy of section 8 are implemented; the sketches of section 9.1 are types; every queue is bounded and the acknowledgment rule (D12) passes the 32 MiB burst test; connecting and calls are cancellable; the desktop's saved-file migration (section 9.3) is done; the live tests are split. |
+| M2 (M2a done 2026-12-07: wire layer with frames, connection, channels and the D12 burst test; M2b done 2026-12-07: event lines, world mapping and `Watch`; M2c done 2026-12-07: attachments, input, observer rule, close table; M2d done 2026-12-07: the services and the named documents of the watch; M2e open: the desktop moves onto the library) | herdr adapter: move the connection code out of `dogr-hc`; `dogr-hc` uses it. Documents and machine services included. | The inventory of section 9 is complete; `NOTICE` is in place; no private dependency remains; the desktop behaves as before; moved tests pass; a live test on an isolated core passes; the endpoint context and start policy of section 8 are implemented; the sketches of section 9.1 are types; every queue is bounded and the acknowledgment rule (D12) passes the 32 MiB burst test; connecting and calls are cancellable; the desktop's saved-file migration (section 9.3) is done; the live tests are split. |
 | M3 | Rex adapter, local: control and data sockets, APC filter, snapshot boundary, world mapping, input with D11, resize and ownership. | The parser and protocol fixtures pass; an **offline snapshot restore spike** in the desktop's test tree restores a synthetic snapshot (alternate screen, Unicode, scrollback, a non-ground parser continuation) with libghostty 1.0.2; a live test on an isolated Rex attaches, types and resizes. The spike includes a kitty image, a bounded decode and a peak-memory reading; the D11 fixtures pass; resize evidence arrives in order; the automatic-reply policy (Q11) is decided. |
 | M4 | Rex over SSH, and the scenarios `first_byte`, `live_ready`, `ready_offset`, `echo_latency`, `resize_settle` on both backends. | The probe protocol is published; loss accounting is in every record; `compare` rejects incompatible configurations. |
 | M5 | Desktop integration: backend choice when a machine is created; the client reads `Restore`. | One machine of each backend works in the same UI. |

@@ -19,8 +19,9 @@ pub fn std_hello() -> Value {
     json!({
         "framed": true, "generation": 1, "version": "9.9.9",
         "core": {"id": "core-1", "name": "fake"},
-        "methods": ["hello", "terminal.run", "terminal.list", "terminal.attach", "terminal.put_begin", "doc.get",
-                    "doc.set", "events.subscribe", "machine.add", "machine.exec"],
+        "methods": ["hello", "terminal.run", "terminal.list", "terminal.attach", "terminal.put", "terminal.kill",
+                    "terminal.label", "doc.get", "doc.set", "events.subscribe", "machine.add", "machine.exec",
+                    "machine.list", "machine.connect", "machine.rm"],
         "features": ["automatic_input", "resize_notifications"]
     })
 }

@@ -1,0 +1,603 @@
+//! The services of a herdr-core connection against a fake core (design section 9.1).
+//!
+//! The fake core checks the exact parameters of every call and answers with canned results. Nothing here starts a
+//! real herdr-core, and every name, id and address is made up.
+#![cfg(unix)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use common::{connect, connect_with};
+use dogr_shell::herdr::Connection;
+use dogr_shell::{
+    ActionRequired, AddMachine, CallOptions, ConnectionId, DisplayFacts, Documents, ErrorKind,
+    FileTransfer, LimitKind, Limits, LinkState, MachineAdmin, MachineExec, MachineId, Origin,
+    PaneId, RouteKind, RunOptions, ScopedMachineId, Size, TerminalAdmin,
+};
+use serde_json::json;
+
+/// The connection id of every test.
+fn connection_id() -> ConnectionId {
+    ConnectionId::new("c1")
+}
+
+/// The machine the fake core runs on (its hello says `core-1`).
+fn host() -> ScopedMachineId {
+    ScopedMachineId::new(connection_id(), MachineId::new("core-1"))
+}
+
+/// An added machine with the made-up persistent id `box-id`.
+fn boxed() -> ScopedMachineId {
+    ScopedMachineId::new(connection_id(), MachineId::new("box-id"))
+}
+
+/// Calls that fail fast when the fake core stays silent.
+fn quick() -> CallOptions {
+    CallOptions::with_timeout(Duration::from_secs(5))
+}
+
+/// Ends a test: closes the connection and waits for the fake core's script.
+///
+/// * `conn` - the connection.
+/// * `core` - the thread of the fake core.
+fn finish(conn: Connection, core: std::thread::JoinHandle<()>) {
+    conn.close();
+    core.join().unwrap();
+}
+
+/// A document is read and written with its version; the host needs no `on`, another machine is named by id.
+// TEST:herdr_services[a_document_is_read_and_written_with_its_version]
+#[test]
+fn a_document_is_read_and_written_with_its_version() {
+    let (conn, core) = connect(|core| {
+        core.handshake();
+        let (id, method, params) = core.request();
+        assert_eq!(method, "doc.get");
+        assert_eq!(params, json!({"name": "notes"}));
+        core.reply(id, json!({"value": {"a": 1}, "version": 3}));
+        let (id, method, params) = core.request();
+        assert_eq!(method, "doc.get");
+        assert_eq!(params, json!({"name": "notes", "on": "box-id"}));
+        core.reply(id, json!({"value": null, "version": 0}));
+        let (id, method, params) = core.request();
+        assert_eq!(method, "doc.set");
+        assert_eq!(
+            params,
+            json!({"name": "notes", "value": {"a": 2}, "version": 3})
+        );
+        core.reply(id, json!({"version": 4}));
+        let (id, method, params) = core.request();
+        assert_eq!(method, "doc.set");
+        assert_eq!(params["on"], "box-id");
+        core.reply(id, json!({"version": 1}));
+        core.drain();
+    });
+    let read = conn.get(&host(), "notes", quick()).unwrap();
+    assert!(read.exists());
+    assert_eq!((read.version, read.value), (3, json!({"a": 1})));
+    // A document never written reads as version 0 and null, and says it does not exist.
+    let never = conn.get(&boxed(), "notes", quick()).unwrap();
+    assert_eq!(never.version, 0);
+    assert!(!never.exists());
+    let written = conn
+        .compare_set(&host(), "notes", 3, &json!({"a": 2}), quick())
+        .unwrap();
+    assert_eq!((written.version, written.value), (4, json!({"a": 2})));
+    let first = conn
+        .compare_set(&boxed(), "notes", 0, &json!({}), quick())
+        .unwrap();
+    assert_eq!(first.version, 1);
+    finish(conn, core);
+}
+
+/// A write against a version that is no longer current is a conflict, and a lost answer is an unknown outcome.
+// TEST:herdr_services[a_stale_document_write_is_a_conflict]
+#[test]
+fn a_stale_document_write_is_a_conflict() {
+    let (conn, core) = connect(|core| {
+        core.handshake();
+        let (id, _, _) = core.request();
+        core.reply_error(
+            id,
+            json!({"code": -32000, "message": "version is old", "data": {"kind": "conflict"}}),
+        );
+        // The second write is read and then the core goes away without answering.
+        let _ = core.request();
+    });
+    let error = conn
+        .compare_set(&host(), "notes", 1, &json!({}), quick())
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    assert_eq!(error.backend_kind.as_deref(), Some("conflict"));
+    let error = conn
+        .compare_set(&host(), "notes", 1, &json!({}), quick())
+        .unwrap_err();
+    assert_eq!(
+        error.kind,
+        ErrorKind::OutcomeUnknown,
+        "a write whose answer was lost may have happened"
+    );
+    finish(conn, core);
+}
+
+/// The list puts the machine the core runs on first, then the added ones, with no terminals.
+// TEST:herdr_services[machines_are_listed_host_first]
+#[test]
+fn machines_are_listed_host_first() {
+    let (conn, core) = connect(|core| {
+        core.handshake();
+        let (id, method, params) = core.request();
+        assert_eq!((method.as_str(), params), ("machine.list", json!({})));
+        core.reply(
+            id,
+            json!({"machines": [
+                {"name": "box", "id": "box-id", "target": "me@box", "state": "connected",
+                 "host": "box.example", "version": "1.2.3"},
+                {"name": "far", "id": "far-id", "target": "ssh far", "via": true, "state": "unreachable",
+                 "why": "no route"},
+            ]}),
+        );
+        core.drain();
+    });
+    let machines = conn.list(&connection_id(), quick()).unwrap();
+    let names: Vec<_> = machines.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["fake", "box", "far"]);
+    assert_eq!(machines[0].origin, Origin::Host);
+    assert_eq!(machines[1].id, boxed());
+    assert_eq!(machines[1].host.as_deref(), Some("box.example"));
+    assert_eq!(machines[1].version.as_deref(), Some("1.2.3"));
+    assert_eq!(machines[1].link, LinkState::Connected);
+    assert_eq!(machines[1].route.as_ref().unwrap().kind, RouteKind::Ssh);
+    assert_eq!(machines[2].link, LinkState::Unreachable);
+    assert_eq!(machines[2].link_detail.as_deref(), Some("no route"));
+    assert_eq!(machines[2].route.as_ref().unwrap().kind, RouteKind::Command);
+    assert!(
+        machines
+            .iter()
+            .all(|m| m.workspaces.is_empty() && m.unplaced.is_empty())
+    );
+    finish(conn, core);
+}
+
+/// An added machine comes back with its id, and a refusal keeps what the person can do about it.
+// TEST:herdr_services[adding_a_machine_returns_it]
+#[test]
+fn adding_a_machine_returns_it() {
+    let (conn, core) = connect(|core| {
+        core.handshake();
+        let (id, method, params) = core.request();
+        assert_eq!(method, "machine.add");
+        assert_eq!(
+            params,
+            json!({"target": "me@box", "name": "box", "session": "work", "temporary": true})
+        );
+        core.reply(
+            id,
+            json!({"name": "box", "id": "box-id", "target": "me@box", "host": "box.example",
+                   "version": "1.2.3", "temporary": true}),
+        );
+        let (id, method, params) = core.request();
+        assert_eq!(method, "machine.add");
+        assert_eq!(params, json!({"via": "ssh -J jump far"}));
+        core.reply(
+            id,
+            json!({"name": "far", "id": "far-id", "via": true, "target": "ssh -J jump far"}),
+        );
+        let (id, _, _) = core.request();
+        core.reply_error(
+            id,
+            json!({"code": -32000, "message": "needs a password", "data": {"kind": "login_needed"}}),
+        );
+        let (id, _, _) = core.request();
+        core.reply(id, json!({"id": "no-name"}));
+        core.drain();
+    });
+    let added = conn
+        .add(
+            &connection_id(),
+            &AddMachine {
+                target: Some("me@box".into()),
+                name: Some("box".into()),
+                session: Some("work".into()),
+                temporary: true,
+                ..AddMachine::default()
+            },
+            quick(),
+        )
+        .unwrap();
+    assert_eq!(added.id, boxed());
+    assert_eq!(added.origin, Origin::Proxied);
+    assert_eq!(added.host.as_deref(), Some("box.example"));
+    assert!(added.temporary);
+    assert_eq!(
+        added.link,
+        LinkState::Connected,
+        "a record without a state has just talked"
+    );
+    let via = conn
+        .add(
+            &connection_id(),
+            &AddMachine {
+                via: Some("ssh -J jump far".into()),
+                ..AddMachine::default()
+            },
+            quick(),
+        )
+        .unwrap();
+    assert_eq!(via.route.as_ref().unwrap().kind, RouteKind::Command);
+    let refused = conn
+        .add(
+            &connection_id(),
+            &AddMachine {
+                target: Some("me@locked".into()),
+                ..AddMachine::default()
+            },
+            quick(),
+        )
+        .unwrap_err();
+    assert_eq!(refused.action, Some(ActionRequired::LoginNeeded));
+    let nameless = conn
+        .add(
+            &connection_id(),
+            &AddMachine {
+                target: Some("me@odd".into()),
+                ..AddMachine::default()
+            },
+            quick(),
+        )
+        .unwrap_err();
+    assert_eq!(nameless.kind, ErrorKind::Protocol);
+    finish(conn, core);
+}
+
+/// A request needs exactly one way to reach the machine, and nothing is sent when it has none or two.
+// TEST:herdr_services[a_request_needs_exactly_one_way_to_reach]
+#[test]
+fn a_request_needs_exactly_one_way_to_reach() {
+    let (conn, core) = connect(|core| {
+        core.handshake();
+        // Nothing may arrive: the script ends when the connection does.
+        assert!(core.next_frame().is_none(), "no request was expected");
+    });
+    for request in [
+        AddMachine::default(),
+        AddMachine {
+            target: Some("me@box".into()),
+            via: Some("ssh box".into()),
+            ..AddMachine::default()
+        },
+    ] {
+        let error = conn.add(&connection_id(), &request, quick()).unwrap_err();
+        assert_eq!(error.action, Some(ActionRequired::InvalidInput));
+    }
+    finish(conn, core);
+}
+
+/// A machine is removed and connected by its id; the core takes the name, so the list is read first.
+// TEST:herdr_services[a_machine_is_removed_and_connected_by_its_id]
+#[test]
+fn a_machine_is_removed_and_connected_by_its_id() {
+    let (conn, core) = connect(|core| {
+        core.handshake();
+        let list = json!({"machines": [
+            {"name": "box", "id": "box-id", "target": "me@box", "state": "unreachable"}]});
+        for method in ["machine.rm", "machine.connect"] {
+            let (id, listed, _) = core.request();
+            assert_eq!(listed, "machine.list");
+            core.reply(id, list.clone());
+            let (id, called, params) = core.request();
+            assert_eq!(called, method);
+            assert_eq!(params, json!({"machine": "box"}));
+            core.reply(
+                id,
+                if method == "machine.rm" {
+                    json!({})
+                } else {
+                    json!({"name": "box", "id": "box-id", "target": "me@box", "state": "connected"})
+                },
+            );
+        }
+        // An id the core does not list is not found, without a call that could remove the wrong machine.
+        let (id, listed, _) = core.request();
+        assert_eq!(listed, "machine.list");
+        core.reply(id, list);
+        core.drain();
+    });
+    conn.remove(&boxed(), quick()).unwrap();
+    let back = conn.connect(&boxed(), quick()).unwrap();
+    assert_eq!(back.link, LinkState::Connected);
+    let ghost = ScopedMachineId::new(connection_id(), MachineId::new("gone-id"));
+    assert_eq!(
+        conn.remove(&ghost, quick()).unwrap_err().kind,
+        ErrorKind::NotFound
+    );
+    // The machine the core runs on is not an added machine: refused before any call.
+    assert_eq!(
+        conn.remove(&host(), quick()).unwrap_err().kind,
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        conn.connect(&host(), quick()).unwrap_err().kind,
+        ErrorKind::Unsupported
+    );
+    finish(conn, core);
+}
+
+/// A program is run on the machine named and its output comes back as bytes with the way it ended.
+// TEST:herdr_services[a_program_is_run_and_its_output_is_read]
+#[test]
+fn a_program_is_run_and_its_output_is_read() {
+    let (conn, core) = connect(|core| {
+        core.handshake();
+        let (id, method, params) = core.request();
+        assert_eq!(method, "machine.exec");
+        assert_eq!(
+            params,
+            json!({"argv": ["git", "status"], "timeout": 5.0, "on": "box-id", "cwd": "/work"})
+        );
+        // "ok\n" and "oops" in base64.
+        core.reply(
+            id,
+            json!({"code": 0, "stdout": "b2sK", "stderr": "b29wcw==", "truncated": false,
+                   "timed_out": false, "ms": 42}),
+        );
+        let (id, _, params) = core.request();
+        assert_eq!(params, json!({"argv": ["true"], "timeout": 1.5}));
+        core.reply(
+            id,
+            json!({"signal": 9, "stdout": "", "stderr": "", "truncated": true, "timed_out": true, "ms": 1500}),
+        );
+        let (id, _, _) = core.request();
+        core.reply(id, json!({"code": 0, "stdout": "!!", "stderr": ""}));
+        core.drain();
+    });
+    let argv = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+    let reply = conn
+        .exec(
+            &boxed(),
+            &argv(&["git", "status"]),
+            Some("/work"),
+            Duration::from_secs(5),
+            quick(),
+        )
+        .unwrap();
+    assert!(reply.success());
+    assert_eq!(reply.stdout_text(), "ok\n");
+    assert_eq!(reply.stderr_text(), "oops");
+    assert_eq!(reply.elapsed, Duration::from_millis(42));
+    let killed = conn
+        .exec(
+            &host(),
+            &argv(&["true"]),
+            None,
+            Duration::from_millis(1500),
+            quick(),
+        )
+        .unwrap();
+    assert!(!killed.success());
+    assert_eq!((killed.code, killed.signal), (None, Some(9)));
+    assert!(killed.truncated && killed.timed_out);
+    // Output that is not base64 is a broken answer, not an empty one.
+    let broken = conn
+        .exec(
+            &host(),
+            &argv(&["true"]),
+            None,
+            Duration::from_secs(1),
+            quick(),
+        )
+        .unwrap_err();
+    assert_eq!(broken.kind, ErrorKind::Protocol);
+    // No program: refused before any call.
+    let empty = conn
+        .exec(&host(), &[], None, Duration::from_secs(1), quick())
+        .unwrap_err();
+    assert_eq!(empty.action, Some(ActionRequired::InvalidInput));
+    finish(conn, core);
+}
+
+/// A terminal is started with every option in the core's own words, and its address becomes a pane id.
+// TEST:herdr_services[a_terminal_is_started_on_a_machine]
+#[test]
+fn a_terminal_is_started_on_a_machine() {
+    let (conn, core) = connect(|core| {
+        core.handshake();
+        let (id, method, params) = core.request();
+        assert_eq!(method, "terminal.run");
+        assert_eq!(
+            params,
+            json!({"argv": ["pi"], "cwd": "/w", "env": {"TERM": "xterm"},
+                   "labels": {"a": "2"}, "size": {"cols": 100, "rows": 30},
+                   "display": {"fg": "#ffffff", "cell": [8, 16]}, "keep": true, "on": "box-id"})
+        );
+        core.reply(id, json!({"address": "box/t7"}));
+        // The machine's own shell on the host: every key is left out.
+        let (id, _, params) = core.request();
+        assert_eq!(params, json!({}));
+        core.reply(id, json!({"address": "t1"}));
+        let (id, _, _) = core.request();
+        core.reply(id, json!({"state": "live"}));
+        core.drain();
+    });
+    let options = RunOptions {
+        target: boxed(),
+        argv: vec!["pi".into()],
+        cwd: Some("/w".into()),
+        env: BTreeMap::from([("TERM".to_owned(), "xterm".to_owned())]),
+        // A later pair with the same key wins.
+        labels: vec![("a".into(), "1".into()), ("a".into(), "2".into())],
+        size: Some(Size {
+            cols: 100,
+            rows: 30,
+        }),
+        display: Some(DisplayFacts {
+            fg: Some([255, 255, 255]),
+            cell_px: Some((8, 16)),
+            ..DisplayFacts::default()
+        }),
+        keep: true,
+    };
+    let pane = conn.run(&options, quick()).unwrap();
+    assert_eq!(pane, PaneId::new(boxed(), "box/t7"));
+    let shell = conn.run(&RunOptions::shell(host()), quick()).unwrap();
+    assert_eq!(shell, PaneId::new(host(), "t1"));
+    let error = conn.run(&RunOptions::shell(host()), quick()).unwrap_err();
+    assert_eq!(
+        error.kind,
+        ErrorKind::Protocol,
+        "a reply without an address is broken"
+    );
+    finish(conn, core);
+}
+
+/// A terminal is killed and labelled by its native id; an empty value removes a label, an empty list is refused.
+// TEST:herdr_services[a_terminal_is_killed_and_labelled]
+#[test]
+fn a_terminal_is_killed_and_labelled() {
+    let (conn, core) = connect(|core| {
+        core.handshake();
+        let (id, method, params) = core.request();
+        assert_eq!(method, "terminal.label");
+        assert_eq!(
+            params,
+            json!({"terminal": "box/t7", "labels": {"a": "1", "b": ""}})
+        );
+        core.reply(id, json!({}));
+        let (id, method, params) = core.request();
+        assert_eq!(method, "terminal.kill");
+        assert_eq!(params, json!({"terminal": "box/t7"}));
+        core.reply(id, json!({}));
+        core.drain();
+    });
+    let pane = PaneId::new(boxed(), "box/t7");
+    let labels = [
+        ("a".to_owned(), "1".to_owned()),
+        ("b".to_owned(), String::new()),
+    ];
+    conn.set_labels(&pane, &labels, quick()).unwrap();
+    let none = conn.set_labels(&pane, &[], quick()).unwrap_err();
+    assert_eq!(none.action, Some(ActionRequired::InvalidInput));
+    conn.kill(&pane, quick()).unwrap();
+    finish(conn, core);
+}
+
+/// A file is sent as base64 beside a terminal and the path the core made comes back.
+// TEST:herdr_services[a_file_is_put_beside_a_terminal]
+#[test]
+fn a_file_is_put_beside_a_terminal() {
+    let (conn, core) = connect(|core| {
+        core.handshake();
+        let (id, method, params) = core.request();
+        assert_eq!(method, "terminal.put");
+        assert_eq!(
+            params,
+            json!({"terminal": "box/t7", "name": "shot.png", "data": "AAECA/r7"})
+        );
+        core.reply(id, json!({"path": "/tmp/dogr/shot.png", "bytes": 6}));
+        let (id, _, _) = core.request();
+        core.reply(id, json!({"bytes": 0}));
+        core.drain();
+    });
+    let pane = PaneId::new(boxed(), "box/t7");
+    let path = conn
+        .put_file(&pane, "shot.png", &[0, 1, 2, 3, 250, 251], quick())
+        .unwrap();
+    assert_eq!(path, "/tmp/dogr/shot.png");
+    // An empty file is allowed; a reply without the path is broken.
+    let broken = conn.put_file(&pane, "empty", &[], quick()).unwrap_err();
+    assert_eq!(broken.kind, ErrorKind::Protocol);
+    // A name with a folder in it, or no name, is refused before any call.
+    for name in ["", "a/b.png", "/etc/passwd"] {
+        let error = conn.put_file(&pane, name, &[1], quick()).unwrap_err();
+        assert_eq!(
+            error.action,
+            Some(ActionRequired::InvalidInput),
+            "name {name:?}"
+        );
+    }
+    finish(conn, core);
+}
+
+/// A file over the connection's limit is refused before anything is sent.
+// TEST:herdr_services[a_file_over_the_limit_is_refused_before_sending]
+#[test]
+fn a_file_over_the_limit_is_refused_before_sending() {
+    let limits = Limits {
+        upload_bytes: 4,
+        ..Limits::default()
+    };
+    let (conn, core) = connect_with(limits, |core| {
+        core.handshake();
+        assert!(core.next_frame().is_none(), "no request was expected");
+    });
+    let pane = PaneId::new(boxed(), "box/t7");
+    let error = conn.put_file(&pane, "big", &[0; 5], quick()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::LimitExceeded);
+    assert!(
+        error
+            .message
+            .contains(&format!("{:?}", LimitKind::UploadBytes))
+    );
+    finish(conn, core);
+}
+
+/// A core that lacks a method answers `Unsupported` before any call.
+// TEST:herdr_services[a_core_without_the_method_is_unsupported]
+#[test]
+fn a_core_without_the_method_is_unsupported() {
+    let (conn, core) = connect(|core| {
+        let mut hello = common::std_hello();
+        hello["methods"] = json!(["hello"]);
+        core.handshake_with(hello);
+        assert!(core.next_frame().is_none(), "no request was expected");
+    });
+    let pane = PaneId::new(boxed(), "t");
+    let unsupported = |kind: ErrorKind| assert_eq!(kind, ErrorKind::Unsupported);
+    unsupported(conn.get(&host(), "n", quick()).unwrap_err().kind);
+    unsupported(
+        conn.compare_set(&host(), "n", 0, &json!({}), quick())
+            .unwrap_err()
+            .kind,
+    );
+    unsupported(conn.list(&connection_id(), quick()).unwrap_err().kind);
+    unsupported(
+        conn.add(
+            &connection_id(),
+            &AddMachine {
+                target: Some("x".into()),
+                ..AddMachine::default()
+            },
+            quick(),
+        )
+        .unwrap_err()
+        .kind,
+    );
+    unsupported(conn.remove(&boxed(), quick()).unwrap_err().kind);
+    unsupported(conn.connect(&boxed(), quick()).unwrap_err().kind);
+    unsupported(
+        conn.exec(
+            &host(),
+            &["x".to_owned()],
+            None,
+            Duration::from_secs(1),
+            quick(),
+        )
+        .unwrap_err()
+        .kind,
+    );
+    unsupported(
+        conn.run(&RunOptions::shell(host()), quick())
+            .unwrap_err()
+            .kind,
+    );
+    unsupported(conn.kill(&pane, quick()).unwrap_err().kind);
+    unsupported(
+        conn.set_labels(&pane, &[("a".into(), "b".into())], quick())
+            .unwrap_err()
+            .kind,
+    );
+    unsupported(conn.put_file(&pane, "f", &[1], quick()).unwrap_err().kind);
+    finish(conn, core);
+}

@@ -1228,7 +1228,9 @@ impl Connection {
             (Capability::MachineExec, "machine.exec"),
             (Capability::TerminalAdmin, "terminal.run"),
             (Capability::AgentStatus, "events.subscribe"),
-            (Capability::FileTransfer, "terminal.put_begin"),
+            // A client puts a file with the single call `terminal.put`; `put_begin` and its pieces are for cores
+            // talking to each other and are not offered to a client.
+            (Capability::FileTransfer, "terminal.put"),
         ];
         let hello = self.hello();
         let mut capabilities: Vec<ScopedCapability> = BY_METHOD

@@ -1,0 +1,410 @@
+//! The services of [`crate::services`] on a herdr-core connection (design section 9.1).
+//!
+//! DOGR: derived from the desktop's `dogr-hc` crate (`layout.rs`, `exec.rs`, `machines.rs`, `core_io.rs` and the
+//! terminal calls of `hc.rs`; Apache-2.0, see NOTICE). Each service is one or two calls on the connection; this file
+//! only builds the parameters, routes by machine and reads the answers.
+//!
+//! Routing: a machine other than the one the core runs on is named in the `on` parameter by its persistent id (the
+//! core accepts a name or an id there); the core's own machine is left out. A terminal call needs no `on`: the
+//! terminal's address (`box/t7`) already says where it lives.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+
+use super::attachment::display_json;
+use super::base64;
+use super::connection::Connection;
+use super::mapping::{self, MapInput};
+use crate::cancel::CallOptions;
+use crate::error::{ActionRequired, Error, ErrorKind};
+use crate::limits::LimitKind;
+use crate::model::{ConnectionId, Machine, PaneId, ScopedMachineId};
+use crate::services::{
+    AddMachine, Document, Documents, ExecReply, FileTransfer, MachineAdmin, MachineExec,
+    RunOptions, TerminalAdmin,
+};
+
+/// How long `machine.add` may take: it dials the machine, and a machine that needs a login or a slow link takes a
+/// while.
+const ADD_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long `machine.connect` may take: it waits for the dial.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
+/// How much longer than the program's own limit `machine.exec` waits for the core's answer (the core needs a
+/// moment to end the program and to send the result over a slow link).
+const EXEC_SLACK: Duration = Duration::from_secs(3);
+/// The core's own limit for one file put (`terminal.put`), in bytes.
+const PUT_LIMIT: usize = 8 << 20;
+
+/// An error for a caller's request that is not usable; nothing was sent.
+///
+/// * `text` - what is wrong, without secrets.
+fn invalid(text: &str) -> Error {
+    Error::new(ErrorKind::Protocol, text).with_action(ActionRequired::InvalidInput)
+}
+
+/// Fails with `Unsupported` unless the core lists the method.
+///
+/// * `connection` - the connection.
+/// * `method` - the method the call needs.
+// TEST:herdr_services[a_core_without_the_method_is_unsupported]
+fn require(connection: &Connection, method: &str) -> Result<(), Error> {
+    if connection.has_method(method) {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            format!("the core has no {method}"),
+        ))
+    }
+}
+
+/// Whether a machine is the one the core runs on.
+///
+/// * `connection` - the connection.
+/// * `machine` - the machine.
+fn is_local(connection: &Connection, machine: &ScopedMachineId) -> bool {
+    machine.machine.as_str() == mapping::local_native_id(connection.hello())
+}
+
+/// Adds `on` to the parameters of a call that runs on another machine.
+///
+/// * `connection` - the connection.
+/// * `params` - the parameters; an object.
+/// * `machine` - where the call must run.
+fn route(connection: &Connection, params: &mut Value, machine: &ScopedMachineId) {
+    if !is_local(connection, machine) {
+        params["on"] = machine.machine.as_str().into();
+    }
+}
+
+/// The options with a default deadline when the caller gave none.
+///
+/// * `options` - the caller's options.
+/// * `default` - the wait to use when `options.timeout` is empty.
+fn with_default(mut options: CallOptions, default: Duration) -> CallOptions {
+    options.timeout.get_or_insert(default);
+    options
+}
+
+/// Writes labels as the object the core takes; a later pair with the same key wins.
+///
+/// * `labels` - the pairs.
+fn label_object(labels: &[(String, String)]) -> Value {
+    let mut map = Map::new();
+    for (key, value) in labels {
+        map.insert(key.clone(), value.as_str().into());
+    }
+    Value::Object(map)
+}
+
+impl Documents for Connection {
+    // TEST:herdr_services[a_document_is_read_and_written_with_its_version]
+    fn get(
+        &self,
+        owner: &ScopedMachineId,
+        name: &str,
+        options: CallOptions,
+    ) -> Result<Document, Error> {
+        require(self, "doc.get")?;
+        let mut params = json!({ "name": name });
+        route(self, &mut params, owner);
+        let answer = self.call("doc.get", params, options)?;
+        Ok(Document {
+            version: answer["version"].as_u64().unwrap_or(0),
+            value: answer["value"].clone(),
+        })
+    }
+
+    // TEST:herdr_services[a_stale_document_write_is_a_conflict]
+    fn compare_set(
+        &self,
+        owner: &ScopedMachineId,
+        name: &str,
+        expected_version: u64,
+        value: &Value,
+        options: CallOptions,
+    ) -> Result<Document, Error> {
+        require(self, "doc.set")?;
+        let mut params = json!({ "name": name, "value": value, "version": expected_version });
+        route(self, &mut params, owner);
+        let answer = self.call("doc.set", params, options.mutating())?;
+        let version = answer["version"]
+            .as_u64()
+            .ok_or_else(|| Error::new(ErrorKind::Protocol, "doc.set: the reply has no version"))?;
+        Ok(Document {
+            version,
+            value: value.clone(),
+        })
+    }
+}
+
+/// Finds an added machine in the core's list.
+///
+/// * `connection` - the connection.
+/// * `machine` - the machine to find.
+/// * `options` - deadline and cancellation of the list call (it is read only, whatever the caller's own call is).
+///
+/// Returns the name the core calls it: the machine calls of the core take the name only.
+fn machine_name(
+    connection: &Connection,
+    machine: &ScopedMachineId,
+    options: &CallOptions,
+) -> Result<String, Error> {
+    if is_local(connection, machine) {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "the machine the core runs on is not an added machine",
+        ));
+    }
+    let mut read = options.clone();
+    read.mutating = false;
+    let list = connection.call("machine.list", json!({}), read)?;
+    for entry in list["machines"].as_array().into_iter().flatten() {
+        let Some(name) = entry["name"].as_str().filter(|n| !n.is_empty()) else {
+            continue;
+        };
+        if mapping::entry_native_id(entry, name) == machine.machine.as_str() {
+            return Ok(name.to_owned());
+        }
+    }
+    Err(Error::new(
+        ErrorKind::NotFound,
+        "the core does not list that machine",
+    ))
+}
+
+impl MachineAdmin for Connection {
+    // TEST:herdr_services[machines_are_listed_host_first]
+    fn list(&self, connection: &ConnectionId, options: CallOptions) -> Result<Vec<Machine>, Error> {
+        require(self, "machine.list")?;
+        let list = self.call("machine.list", json!({}), options)?;
+        // The mapping of the world, fed with no terminals and no documents: the machines alone come out.
+        Ok(mapping::map_machines(&MapInput {
+            connection,
+            hello: self.hello(),
+            machines: &list,
+            terminals: &[],
+            docs: &HashMap::new(),
+            unplaced_label: None,
+        }))
+    }
+
+    // TEST:herdr_services[adding_a_machine_returns_it, a_request_needs_exactly_one_way_to_reach]
+    fn add(
+        &self,
+        connection: &ConnectionId,
+        request: &AddMachine,
+        options: CallOptions,
+    ) -> Result<Machine, Error> {
+        require(self, "machine.add")?;
+        let mut params = Map::new();
+        match (&request.target, &request.via) {
+            (Some(target), None) => {
+                params.insert("target".into(), target.as_str().into());
+            }
+            (None, Some(via)) => {
+                params.insert("via".into(), via.as_str().into());
+            }
+            _ => return Err(invalid("give either a target or a command, not both")),
+        }
+        if let Some(name) = &request.name {
+            params.insert("name".into(), name.as_str().into());
+        }
+        if let Some(session) = &request.session {
+            params.insert("session".into(), session.as_str().into());
+        }
+        if request.temporary {
+            params.insert("temporary".into(), true.into());
+        }
+        let options = with_default(options, ADD_TIMEOUT).mutating();
+        let record = self.call("machine.add", Value::Object(params), options)?;
+        mapping::machine_from_entry(connection, &record)
+            .ok_or_else(|| Error::new(ErrorKind::Protocol, "machine.add: the reply has no name"))
+    }
+
+    // TEST:herdr_services[a_machine_is_removed_and_connected_by_its_id]
+    fn remove(&self, machine: &ScopedMachineId, options: CallOptions) -> Result<(), Error> {
+        require(self, "machine.rm")?;
+        let name = machine_name(self, machine, &options)?;
+        self.call("machine.rm", json!({ "machine": name }), options.mutating())?;
+        Ok(())
+    }
+
+    // TEST:herdr_services[a_machine_is_removed_and_connected_by_its_id]
+    fn connect(&self, machine: &ScopedMachineId, options: CallOptions) -> Result<Machine, Error> {
+        require(self, "machine.connect")?;
+        let options = with_default(options, CONNECT_TIMEOUT);
+        let name = machine_name(self, machine, &options)?;
+        let entry = self.call(
+            "machine.connect",
+            json!({ "machine": name }),
+            options.mutating(),
+        )?;
+        mapping::machine_from_entry(&machine.connection, &entry).ok_or_else(|| {
+            Error::new(
+                ErrorKind::Protocol,
+                "machine.connect: the reply has no name",
+            )
+        })
+    }
+}
+
+impl MachineExec for Connection {
+    // TEST:herdr_services[a_program_is_run_and_its_output_is_read]
+    fn exec(
+        &self,
+        machine: &ScopedMachineId,
+        argv: &[String],
+        cwd: Option<&str>,
+        program_timeout: Duration,
+        options: CallOptions,
+    ) -> Result<ExecReply, Error> {
+        require(self, "machine.exec")?;
+        if argv.is_empty() {
+            return Err(invalid("a program to run is needed"));
+        }
+        let mut params = json!({ "argv": argv, "timeout": program_timeout.as_secs_f64() });
+        route(self, &mut params, machine);
+        if let Some(cwd) = cwd {
+            params["cwd"] = cwd.into();
+        }
+        let options = with_default(options, program_timeout + EXEC_SLACK).mutating();
+        let reply = self.call("machine.exec", params, options)?;
+        let output = |field: &str| {
+            base64::decode(reply[field].as_str().unwrap_or_default()).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Protocol,
+                    format!("machine.exec: `{field}` is not base64"),
+                )
+            })
+        };
+        Ok(ExecReply {
+            code: reply["code"].as_i64().and_then(|c| i32::try_from(c).ok()),
+            signal: reply["signal"].as_i64().and_then(|s| i32::try_from(s).ok()),
+            stdout: output("stdout")?,
+            stderr: output("stderr")?,
+            truncated: reply["truncated"].as_bool().unwrap_or(false),
+            timed_out: reply["timed_out"].as_bool().unwrap_or(false),
+            elapsed: Duration::from_millis(reply["ms"].as_u64().unwrap_or(0)),
+        })
+    }
+}
+
+impl TerminalAdmin for Connection {
+    // TEST:herdr_services[a_terminal_is_started_on_a_machine]
+    fn run(&self, options: &RunOptions, call: CallOptions) -> Result<PaneId, Error> {
+        require(self, "terminal.run")?;
+        let mut params = Map::new();
+        // An empty program list means the machine's own shell, which the core wants as a missing key.
+        if !options.argv.is_empty() {
+            params.insert("argv".into(), json!(options.argv));
+        }
+        if let Some(cwd) = &options.cwd {
+            params.insert("cwd".into(), cwd.as_str().into());
+        }
+        if !options.env.is_empty() {
+            params.insert("env".into(), json!(options.env));
+        }
+        if !options.labels.is_empty() {
+            params.insert("labels".into(), label_object(&options.labels));
+        }
+        if let Some(size) = options.size {
+            params.insert(
+                "size".into(),
+                json!({ "cols": size.cols, "rows": size.rows }),
+            );
+        }
+        if let Some(display) = &options.display {
+            params.insert("display".into(), display_json(display));
+        }
+        if options.keep {
+            params.insert("keep".into(), true.into());
+        }
+        let mut params = Value::Object(params);
+        route(self, &mut params, &options.target);
+        let reply = self.call("terminal.run", params, call.mutating())?;
+        let address = reply["address"].as_str().filter(|a| !a.is_empty());
+        let address = address.ok_or_else(|| {
+            Error::new(
+                ErrorKind::Protocol,
+                "terminal.run: the reply has no address",
+            )
+        })?;
+        Ok(PaneId::new(options.target.clone(), address))
+    }
+
+    // TEST:herdr_services[a_terminal_is_killed_and_labelled]
+    fn kill(&self, pane: &PaneId, call: CallOptions) -> Result<(), Error> {
+        require(self, "terminal.kill")?;
+        self.call(
+            "terminal.kill",
+            json!({ "terminal": pane.0.native }),
+            call.mutating(),
+        )?;
+        Ok(())
+    }
+
+    // TEST:herdr_services[a_terminal_is_killed_and_labelled]
+    fn set_labels(
+        &self,
+        pane: &PaneId,
+        labels: &[(String, String)],
+        call: CallOptions,
+    ) -> Result<(), Error> {
+        require(self, "terminal.label")?;
+        if labels.is_empty() {
+            return Err(invalid("at least one label is needed"));
+        }
+        self.call(
+            "terminal.label",
+            json!({ "terminal": pane.0.native, "labels": label_object(labels) }),
+            call.mutating(),
+        )?;
+        Ok(())
+    }
+}
+
+impl FileTransfer for Connection {
+    // TEST:herdr_services[a_file_is_put_beside_a_terminal, a_file_over_the_limit_is_refused_before_sending]
+    fn put_file(
+        &self,
+        pane: &PaneId,
+        name: &str,
+        bytes: &[u8],
+        options: CallOptions,
+    ) -> Result<String, Error> {
+        require(self, "terminal.put")?;
+        if name.is_empty() || name.contains('/') {
+            return Err(invalid("the file name must be a name without a folder"));
+        }
+        // The core refuses more than 8 MiB in one call; a smaller limit of the connection holds as well. The check
+        // comes first, so a file that is too large never fills the writer queue.
+        let limit = self.limits().upload_bytes.min(PUT_LIMIT);
+        if bytes.len() > limit {
+            return Err(Error::new(
+                ErrorKind::LimitExceeded,
+                format!(
+                    "the file is {} bytes; at most {limit} can be put at once ({:?})",
+                    bytes.len(),
+                    LimitKind::UploadBytes
+                ),
+            ));
+        }
+        let answer = self.call(
+            "terminal.put",
+            json!({
+                "terminal": pane.0.native,
+                "name": name,
+                "data": base64::encode(bytes),
+            }),
+            options.mutating(),
+        )?;
+        answer["path"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| Error::new(ErrorKind::Protocol, "terminal.put: the reply has no path"))
+    }
+}

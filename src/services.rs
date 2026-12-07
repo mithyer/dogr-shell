@@ -1,0 +1,357 @@
+//! Services beside the world: what a client does with a backend apart from watching and attaching (design
+//! section 9.1).
+//!
+//! Each service is a small trait with plain data in and out, so an application does not learn a backend's own
+//! methods. A trait is implemented for the connection of a backend; the herdr-core connection implements all of
+//! them (`herdr::services`). A backend that lacks one answers `Unsupported`, and a caller reads
+//! [`crate::BackendInfo::supports`] to know before it asks.
+//!
+//! Every call takes [`CallOptions`]: a deadline and a way to cancel. A call that changes something is sent as a
+//! mutating call by the library itself, so a lost reply is reported as `OutcomeUnknown` and the call is never
+//! repeated.
+//!
+//! The ids a call takes are the scoped ids of the model. The connection part is not checked by a connection (it
+//! does not know the name its owner gave it): the machine part alone routes the call, and an application that
+//! holds several connections hands each call to the connection the id was read from.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::cancel::CallOptions;
+use crate::error::Error;
+use crate::model::{ConnectionId, Machine, PaneId, ScopedMachineId, Size};
+use crate::stream::DisplayFacts;
+
+/// A named document a backend keeps for its caller, with the version a safe update needs.
+///
+/// A document that was never written has version 0 and a `null` value. Deleting a document keeps its version, so
+/// a caller that deleted and then writes again still sends the version it saw.
+// TEST:herdr_services[a_document_is_read_and_written_with_its_version]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Document {
+    /// The version the backend holds; the next write must name it.
+    pub version: u64,
+    /// The document's value; `null` when there is none.
+    pub value: Value,
+}
+
+impl Document {
+    /// Whether the document holds a value (it was written and not deleted).
+    pub fn exists(&self) -> bool {
+        !self.value.is_null()
+    }
+}
+
+/// Named documents on a machine: a caller keeps its own small state (a layout, notes) where the machine's other
+/// clients can see it, and learns of a change from the world watch.
+pub trait Documents {
+    /// Reads a document.
+    ///
+    /// # Parameters
+    /// - `owner`: the machine that holds the document.
+    /// - `name`: the document's name.
+    /// - `options`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// The document; version 0 and a `null` value when it was never written.
+    ///
+    /// # Errors
+    /// `Unsupported` when the backend has no documents, `NotFound` for a machine it does not know, `Transport` or
+    /// `Timeout` when the machine cannot be reached in time.
+    fn get(
+        &self,
+        owner: &ScopedMachineId,
+        name: &str,
+        options: CallOptions,
+    ) -> Result<Document, Error>;
+
+    /// Writes a document only if nobody wrote it since the caller read it (compare and set).
+    ///
+    /// The call is sent as a mutating call. A `null` value deletes the document.
+    ///
+    /// # Parameters
+    /// - `owner`: the machine that holds the document.
+    /// - `name`: the document's name.
+    /// - `expected_version`: the version the caller read (0 for a document that was never written).
+    /// - `value`: the new value.
+    /// - `options`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// The document as it is now: the new version and the value that was written.
+    ///
+    /// # Errors
+    /// `Conflict` when the version is not the current one (read again, merge, retry), `OutcomeUnknown` when the
+    /// reply was lost, and the errors of [`Documents::get`].
+    fn compare_set(
+        &self,
+        owner: &ScopedMachineId,
+        name: &str,
+        expected_version: u64,
+        value: &Value,
+        options: CallOptions,
+    ) -> Result<Document, Error>;
+}
+
+/// How to add a machine. Exactly one of `target` and `via` is given.
+// TEST:herdr_services[adding_a_machine_returns_it, a_request_needs_exactly_one_way_to_reach]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AddMachine {
+    /// An ssh destination (`user@host`, a name from the ssh configuration, or `ssh://` form).
+    pub target: Option<String>,
+    /// A command that runs a shell line on the machine, given as its last argument (a provider's own tool).
+    pub via: Option<String>,
+    /// The name to give it; derived from the target when absent (a `via` machine needs one).
+    pub name: Option<String>,
+    /// The backend's session on that machine (its default one when absent).
+    pub session: Option<String>,
+    /// A short-lived machine (a sandbox for a task); a client may show it apart.
+    pub temporary: bool,
+}
+
+/// Machines the backend reaches: list, add, remove, reconnect.
+pub trait MachineAdmin {
+    /// Lists the machine the backend runs on and the machines added to it.
+    ///
+    /// # Parameters
+    /// - `connection`: the id the caller gave this connection; it becomes the connection part of every machine id
+    ///   returned.
+    /// - `options`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// The host machine first, then the added ones in the backend's order. Their workspaces are empty: the world
+    /// watch has the terminals.
+    ///
+    /// # Errors
+    /// `Unsupported`, `Timeout`, `Closed`.
+    fn list(&self, connection: &ConnectionId, options: CallOptions) -> Result<Vec<Machine>, Error>;
+
+    /// Adds a machine. It talks to the machine, so it can take a while (the default wait is 90 s).
+    ///
+    /// # Parameters
+    /// - `connection`: the id the caller gave this connection (as for [`MachineAdmin::list`]).
+    /// - `request`: how to reach the machine.
+    /// - `options`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// The machine as the backend saved it.
+    ///
+    /// # Errors
+    /// `Protocol` with `ActionRequired::InvalidInput` when the request names no way or two ways to reach the
+    /// machine (nothing is sent); `Conflict` with `NameTaken` or `AlreadyAdded`; `Unsupported` with
+    /// `BackendMissing` or `Incompatible`; `Transport` with `LoginNeeded`, `AuthFailed`, `HostKey` or
+    /// `Unreachable`, which a person may be able to fix.
+    fn add(
+        &self,
+        connection: &ConnectionId,
+        request: &AddMachine,
+        options: CallOptions,
+    ) -> Result<Machine, Error>;
+
+    /// Removes an added machine. Its terminals there keep running; only this backend forgets the machine.
+    ///
+    /// # Parameters
+    /// - `machine`: the machine to remove.
+    /// - `options`: deadline and cancellation.
+    ///
+    /// # Errors
+    /// `Unsupported` for the host machine, `NotFound` when the backend does not list it.
+    fn remove(&self, machine: &ScopedMachineId, options: CallOptions) -> Result<(), Error>;
+
+    /// Dials a machine again now (after a login, or a network that came back) and waits for the answer.
+    ///
+    /// # Parameters
+    /// - `machine`: the machine to connect.
+    /// - `options`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// The machine with its link state after the attempt.
+    ///
+    /// # Errors
+    /// The errors of [`MachineAdmin::remove`].
+    fn connect(&self, machine: &ScopedMachineId, options: CallOptions) -> Result<Machine, Error>;
+}
+
+/// What a program run on a machine left behind.
+// TEST:herdr_services[a_program_is_run_and_its_output_is_read]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExecReply {
+    /// The exit code; `None` when the program was ended by a signal or by the timeout.
+    pub code: Option<i32>,
+    /// The signal that ended it, when one did.
+    pub signal: Option<i32>,
+    /// What it wrote to its standard output (the backend keeps the first 8 MiB).
+    pub stdout: Vec<u8>,
+    /// What it wrote to its standard error (the backend keeps the first 1 MiB).
+    pub stderr: Vec<u8>,
+    /// Whether the backend cut the output.
+    pub truncated: bool,
+    /// Whether the program was ended because it ran past its own time limit.
+    pub timed_out: bool,
+    /// How long it ran.
+    pub elapsed: Duration,
+}
+
+impl ExecReply {
+    /// Whether the program ended by itself with exit code 0.
+    pub fn success(&self) -> bool {
+        self.code == Some(0) && !self.timed_out
+    }
+
+    /// The standard output as text; bytes that are not UTF-8 become the replacement character.
+    pub fn stdout_text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    /// The standard error as text; bytes that are not UTF-8 become the replacement character.
+    pub fn stderr_text(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+}
+
+/// Runs a program on a machine without a terminal and collects its output (git facts, a probe, an installer).
+pub trait MachineExec {
+    /// Runs a program and waits for it to end.
+    ///
+    /// The arguments are passed as they are, never joined into a shell line, so nothing in them needs quoting.
+    /// The call is sent as a mutating call: a program may have effects, so a lost reply is `OutcomeUnknown` and
+    /// the library never runs it again.
+    ///
+    /// # Parameters
+    /// - `machine`: where to run it.
+    /// - `argv`: the program and its arguments; not empty.
+    /// - `cwd`: the working directory there (the machine's home when absent).
+    /// - `program_timeout`: how long the program may run before the backend ends it.
+    /// - `options`: deadline and cancellation of the call. Its default wait is `program_timeout` plus a few
+    ///   seconds, so a program that runs to its limit still reports.
+    ///
+    /// # Returns
+    /// What the program left behind, also when it failed or timed out.
+    ///
+    /// # Errors
+    /// `Protocol` with `InvalidInput` for an empty `argv`; `Unsupported`, `NotFound`, `Transport`, `Timeout`,
+    /// `OutcomeUnknown`.
+    fn exec(
+        &self,
+        machine: &ScopedMachineId,
+        argv: &[String],
+        cwd: Option<&str>,
+        program_timeout: Duration,
+        options: CallOptions,
+    ) -> Result<ExecReply, Error>;
+}
+
+/// How to start a terminal.
+// TEST:herdr_services[a_terminal_is_started_on_a_machine]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOptions {
+    /// The machine to start it on.
+    pub target: ScopedMachineId,
+    /// The program and its arguments; empty starts the machine's own shell.
+    pub argv: Vec<String>,
+    /// The working directory there (the machine's home when absent).
+    pub cwd: Option<String>,
+    /// Environment variables that replace the backend's own for this terminal.
+    pub env: BTreeMap<String, String>,
+    /// Labels to put on the terminal (free text the backend never interprets); a later pair with the same key wins.
+    pub labels: Vec<(String, String)>,
+    /// The size before the first viewer attaches (the backend's headless size when absent).
+    pub size: Option<Size>,
+    /// What the client's terminal looks like, so the program's color queries are answered from its start.
+    pub display: Option<DisplayFacts>,
+    /// Replace a lost program with a shell in place instead of ending the terminal.
+    pub keep: bool,
+}
+
+impl RunOptions {
+    /// Options that start a plain shell on a machine, with nothing else set.
+    ///
+    /// # Parameters
+    /// - `target`: the machine to start it on.
+    pub fn shell(target: ScopedMachineId) -> Self {
+        Self {
+            target,
+            argv: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            labels: Vec::new(),
+            size: None,
+            display: None,
+            keep: false,
+        }
+    }
+}
+
+/// Starting, ending and labelling terminals.
+pub trait TerminalAdmin {
+    /// Starts a terminal.
+    ///
+    /// # Parameters
+    /// - `options`: what to start and where.
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// The new pane's id.
+    ///
+    /// # Errors
+    /// `Unsupported`, `NotFound` for an unknown machine, `Transport` when the machine cannot be reached,
+    /// `OutcomeUnknown` when the reply was lost (the terminal may exist: look at the world before starting
+    /// another).
+    fn run(&self, options: &RunOptions, call: CallOptions) -> Result<PaneId, Error>;
+
+    /// Ends a terminal's program (hangup, then terminate, then kill).
+    ///
+    /// # Parameters
+    /// - `pane`: the terminal.
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Errors
+    /// `NotFound` when it is already gone, plus the errors of [`TerminalAdmin::run`].
+    fn kill(&self, pane: &PaneId, call: CallOptions) -> Result<(), Error>;
+
+    /// Sets and removes labels on a terminal.
+    ///
+    /// # Parameters
+    /// - `pane`: the terminal.
+    /// - `labels`: pairs to set; a pair with an empty value removes that label.
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Errors
+    /// `Protocol` with `InvalidInput` for an empty list, plus the errors of [`TerminalAdmin::kill`].
+    fn set_labels(
+        &self,
+        pane: &PaneId,
+        labels: &[(String, String)],
+        call: CallOptions,
+    ) -> Result<(), Error>;
+}
+
+/// Putting a file next to a terminal, on the terminal's own machine (a pasted picture, a dropped file).
+pub trait FileTransfer {
+    /// Writes bytes to a file beside a live terminal for its program to read. Nothing is typed into the
+    /// terminal: the caller pastes the returned path itself.
+    ///
+    /// The file lands in a folder of its own that is removed with the terminal. The name is kept (with a suffix
+    /// when it is taken), so `.png` stays `.png`. The call is sent as a mutating call.
+    ///
+    /// # Parameters
+    /// - `pane`: the terminal.
+    /// - `name`: the file's name, without a folder.
+    /// - `bytes`: the content.
+    /// - `options`: deadline and cancellation; the wait is for the whole call.
+    ///
+    /// # Returns
+    /// The path of the file as the terminal's machine sees it.
+    ///
+    /// # Errors
+    /// `LimitExceeded` (`UploadBytes`) before anything is sent when the content is larger than the connection's
+    /// upload limit; `Unsupported`, `NotFound`, `OutcomeUnknown`.
+    fn put_file(
+        &self,
+        pane: &PaneId,
+        name: &str,
+        bytes: &[u8],
+        options: CallOptions,
+    ) -> Result<String, Error>;
+}

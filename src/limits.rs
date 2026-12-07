@@ -46,7 +46,7 @@ pub struct Limits {
     pub handshake_timeout: Duration,
     /// How long `close` waits for each of its threads before it reports them as abandoned.
     pub join_wait: Duration,
-    /// The largest file `put_file` accepts.
+    /// The largest file `put_file` accepts in one call. herdr-core itself refuses more than 8 MiB.
     pub upload_bytes: usize,
     /// The most terminal records an event stream or a list may describe.
     pub records: usize,
@@ -63,7 +63,7 @@ impl Default for Limits {
             call_timeout: Duration::from_secs(10),
             handshake_timeout: Duration::from_secs(10),
             join_wait: Duration::from_secs(2),
-            upload_bytes: 256 << 20,
+            upload_bytes: 8 << 20,
             records: 20_000,
         }
     }
