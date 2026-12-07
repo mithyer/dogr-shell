@@ -227,7 +227,11 @@ fn serve(
                     }
                     "doc.get" => {
                         let name = params["on"].as_str().unwrap_or_default();
-                        Ok(json!({"value": s.docs.get(name).cloned().unwrap_or(Value::Null)}))
+                        // The real core always answers with both fields (`DocGetResult`): the reader requires them.
+                        Ok(json!({
+                            "value": s.docs.get(name).cloned().unwrap_or(Value::Null),
+                            "version": 1
+                        }))
                     }
                     other => Err(json!({"code": -32601, "message": format!("no method {other}")})),
                 };
@@ -842,6 +846,40 @@ fn named_documents_are_read_and_follow_changes() {
         matches!(&s.source, SourceKind::NamedDocument(id, _) if id.machine.as_str() == "box-id")
             && !s.healthy
     }));
+    drop(watch);
+    drop(rig);
+}
+
+/// A reply that has no version, or no value, is a damaged read: no document is listed, never version 0 or a deletion,
+/// and the source is marked stale.
+// TEST:herdr_watch[a_damaged_document_reply_is_a_failed_read]
+#[test]
+fn a_damaged_document_reply_is_a_failed_read() {
+    let mut state = State::default();
+    state
+        .named
+        .insert("|notes".into(), json!({"value": {"a": 1}}));
+    state.named.insert("|other".into(), json!({"version": 2}));
+    let (rig, connection) = start(
+        hello(),
+        vec![terminal("t1", "s1", "a")],
+        state,
+        Limits::default(),
+    );
+    let mut config = config();
+    config.documents = vec!["notes".to_owned(), "other".to_owned()];
+    let watch = Watch::start(&connection, config).unwrap();
+
+    let snapshot = watch.documents();
+    assert_eq!(snapshot.entries.len(), 2, "both names keep their entry");
+    assert!(snapshot.entries.iter().all(|e| e.document.is_none()));
+    let unhealthy = watch
+        .status()
+        .sources
+        .iter()
+        .filter(|s| matches!(s.source, SourceKind::NamedDocument(..)) && !s.healthy)
+        .count();
+    assert_eq!(unhealthy, 2);
     drop(watch);
     drop(rig);
 }

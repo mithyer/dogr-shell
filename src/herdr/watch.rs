@@ -17,6 +17,7 @@ use super::channel::{AckMode, ChannelConfig, ChannelEnd, ChannelItem};
 use super::connection::Connection;
 use super::events::EventLines;
 use super::mapping::{self, LAYOUT_DOC, MapInput};
+use super::services;
 use crate::cancel::{CallOptions, CancelToken};
 use crate::change::{Change, ChangeQueue, OwnedActivityChange, activity_changes};
 use crate::error::{Error, ErrorKind};
@@ -509,14 +510,19 @@ impl Worker {
             let key = format!("doc:{}", id.machine.as_str());
             live_keys.push(key.clone());
             match self.connection.call("doc.get", params, self.call_options()) {
-                Ok(answer) => {
-                    if answer["value"].is_null() {
-                        self.docs.remove(&name);
-                    } else {
-                        self.docs.insert(name, answer["value"].clone());
+                // A reply without a usable version or value is a failed read: the old layout stays and the
+                // source is marked stale, never "the document was deleted".
+                Ok(answer) => match services::parse_document(&answer) {
+                    Ok(document) => {
+                        if document.value.is_null() {
+                            self.docs.remove(&name);
+                        } else {
+                            self.docs.insert(name, document.value);
+                        }
+                        self.note(&key, SourceKind::Document(id), true);
                     }
-                    self.note(&key, SourceKind::Document(id), true);
-                }
+                    Err(_) => self.note(&key, SourceKind::Document(id), false),
+                },
                 Err(_) => self.note(&key, SourceKind::Document(id), false),
             }
         }
@@ -563,12 +569,9 @@ impl Worker {
                     live_keys.push(key.clone());
                     let answer = self.connection.call("doc.get", params, self.call_options());
                     let source = SourceKind::NamedDocument(id.clone(), name.clone());
-                    match answer {
-                        Ok(answer) => {
-                            document = Some(Document {
-                                version: answer["version"].as_u64().unwrap_or(0),
-                                value: answer["value"].clone(),
-                            });
+                    match answer.and_then(|answer| services::parse_document(&answer)) {
+                        Ok(read) => {
+                            document = Some(read);
                             self.note(&key, source, true);
                         }
                         Err(_) => self.note(&key, source, false),

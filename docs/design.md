@@ -770,6 +770,21 @@ Tests: `tests/herdr_services.rs` (12 tests, exact parameters against a fake core
 `tests/herdr_watch.rs`, and the base64 unit tests in `src/herdr/base64.rs`. A live check on an isolated herdr-core
 is part of M2e.
 
+**Strict reading of replies (2026-12-07, after the boundary tests of `tests/herdr_boundaries.rs`).** A reply is read
+by the schema of the core's `hc.openrpc.json`, and a field the schema requires is never replaced by a default:
+
+| Where | Rule | Why |
+|---|---|---|
+| Envelope (`check_envelope` in `src/herdr/connection.rs`) | `jsonrpc` must be the string `2.0`, and exactly one of `result` and `error` must be present; a present `null` result is valid. Anything else is `Protocol`, or `OutcomeUnknown` when the call was a write. | A matching id alone must not turn a damaged message into a successful `null`, nor a contradictory one into an ordinary refusal. A write whose reply cannot be read may have been applied, like a lost one. |
+| Documents (`parse_document` in `src/herdr/services.rs`, used by `Documents::get`, the layout read and the named documents of the watch) | `version` must be an unsigned integer and `value` must be present (`null` is a deleted document and keeps its version). Otherwise `Protocol` for the call; the watch lists no document and marks the source stale. | Version 0 means "never written": a missing version taken as 0 would let a later compare-and-set overwrite a real document, and a missing value must not read as a deletion. |
+| Program output (`exec`) | `stdout` and `stderr` must be base64 strings; `truncated` and `timed_out` must be booleans and `ms` an unsigned integer. | A default would hide a cut output or a program that ran out of time. |
+| Attach size (`Connection::attach`) | A grid with no columns or no rows is refused with `InvalidInput` before anything is sent, in both modes. | The same rule as `AttachmentHandle::resize`; the core's schema allows 0 but a zero grid cannot be drawn. |
+| Sending after the end (`ChannelHandle::send_*`) | An empty input, paste or automatic reply is `Closed` once the channel is over, like a non-empty one; it is not counted as queued. | An empty send had nothing to write and so reported success for a stream that no longer exists. |
+
+Tests: `tests/herdr_boundaries.rs` (19 tests on socket-pair fixtures; it never starts a core) and
+`a_damaged_document_reply_is_a_failed_read` in `tests/herdr_watch.rs`. The fake core of `tests/herdr_watch.rs` now
+answers the layout document with a version, as the real one always does.
+
 ### 9.2 Tests that move
 
 About 40 tests exist in `dogr-hc` today. Generic framing, world projection, watch, event and machine-error tests move

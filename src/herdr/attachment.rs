@@ -21,7 +21,7 @@ use super::connection::Connection;
 use super::frame::kind;
 use crate::attachment::{Attachment, AttachmentControl, ItemSource};
 use crate::cancel::CallOptions;
-use crate::error::{Error, ErrorKind};
+use crate::error::{ActionRequired, Error, ErrorKind};
 use crate::model::{Capability, PaneId, Size};
 use crate::stream::{
     AttachMode, AttachOptions, AutomaticOutcome, DisplayFacts, EndReason, Input, InputError,
@@ -51,10 +51,13 @@ impl Connection {
     /// - `call`: the deadline and the cancel token of the attach request.
     ///
     /// # Errors
-    /// `Unsupported` when the core cannot attach; `NotFound` and the other kinds of the core's own refusals as
-    /// [`Connection::call`] maps them; `Timeout` and `Cancelled` as for any call.
+    /// `Protocol` with `ActionRequired::InvalidInput` when `size` has no columns or no rows (nothing is sent: the
+    /// same rule as [`crate::AttachmentHandle::resize`]); `Unsupported` when the core cannot attach; `NotFound` and
+    /// the other kinds of the core's own refusals as [`Connection::call`] maps them; `Timeout` and `Cancelled` as
+    /// for any call.
     // TEST:herdr_attach[attach_sends_the_size_history_and_display_facts, an_observer_changes_nothing,
     // a_refused_attach_is_an_error]
+    // TEST:herdr_boundaries[an_attach_cannot_accept_a_zero_sided_grid]
     pub fn attach(
         &self,
         pane: &PaneId,
@@ -62,6 +65,15 @@ impl Connection {
         options: &AttachOptions,
         call: CallOptions,
     ) -> Result<Attachment, Error> {
+        // A grid with no cells cannot be drawn, and a later resize refuses it too; the observer's size is sent as
+        // well, so the rule holds for both modes.
+        if size.cols == 0 || size.rows == 0 {
+            return Err(Error::new(
+                ErrorKind::Protocol,
+                "a size needs columns and rows above zero",
+            )
+            .with_action(ActionRequired::InvalidInput));
+        }
         if !self.has_method("terminal.attach") {
             return Err(Error::new(
                 ErrorKind::Unsupported,

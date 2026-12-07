@@ -500,6 +500,87 @@ fn program_output_requires_base64_strings_for_both_streams() {
     );
 }
 
+/// The facts that qualify the output are required too: a default would hide a cut output or a timeout.
+// TEST:herdr_boundaries[program_facts_are_required_with_their_types]
+#[test]
+fn program_facts_are_required_with_their_types() {
+    let mut outcomes = Vec::new();
+    for (field, replacement) in [
+        ("truncated", None),
+        ("timed_out", None),
+        ("ms", None),
+        ("truncated", Some(json!("no"))),
+        ("timed_out", Some(Value::Null)),
+        ("ms", Some(json!(-5))),
+    ] {
+        let mut reply = exec_reply();
+        match replacement {
+            Some(value) => reply[field] = value,
+            None => {
+                reply.as_object_mut().unwrap().remove(field);
+            }
+        }
+        let (connection, core) = reply_once("machine.exec", reply.clone());
+        let result = connection
+            .exec(&host(), &["synthetic".into()], None, WAIT, quick())
+            .map(|_| ())
+            .map_err(|error| error.kind);
+        finish(&connection, core);
+        outcomes.push((reply, result));
+    }
+    assert!(
+        outcomes
+            .iter()
+            .all(|(_, result)| *result == Err(ErrorKind::Protocol)),
+        "a missing or mistyped fact must not take a default: {outcomes:?}"
+    );
+}
+
+/// A complete, well-typed answer is still accepted: the stricter reading changes no good reply.
+// TEST:herdr_boundaries[a_complete_program_answer_is_accepted]
+#[test]
+fn a_complete_program_answer_is_accepted() {
+    let (connection, core) = reply_once("machine.exec", exec_reply());
+    let reply = connection
+        .exec(&host(), &["synthetic".into()], None, WAIT, quick())
+        .unwrap();
+    finish(&connection, core);
+
+    assert_eq!(reply.code, Some(0));
+    assert!(reply.stdout.is_empty() && reply.stderr.is_empty());
+    assert!(!reply.truncated && !reply.timed_out);
+    assert_eq!(reply.elapsed, Duration::from_millis(1));
+}
+
+/// A mutating request whose reply cannot be read may have been applied, so the outcome is unknown (not a plain
+/// protocol error that a caller might retry).
+// TEST:herdr_boundaries[an_unreadable_reply_to_a_mutation_is_an_unknown_outcome]
+#[test]
+fn an_unreadable_reply_to_a_mutation_is_an_unknown_outcome() {
+    let (connection, core) = connect(|core| {
+        core.handshake();
+        let (id, method, _) = core.request();
+        assert_eq!(method, "terminal.kill");
+        core.send(
+            0,
+            kind::DATA,
+            json!({"jsonrpc": "2.0", "id": id}).to_string().as_bytes(),
+        );
+        core.drain();
+    });
+    let result = connection.call(
+        "terminal.kill",
+        json!({"terminal": "t1"}),
+        quick().mutating(),
+    );
+    finish(&connection, core);
+
+    assert!(
+        matches!(result, Err(ref error) if error.kind == ErrorKind::OutcomeUnknown),
+        "{result:?}"
+    );
+}
+
 /// Invalid encoded text is refused through the service API, not just by the decoder's private unit tests.
 // TEST:herdr_boundaries[damaged_base64_in_either_program_stream_is_a_protocol_error]
 #[test]

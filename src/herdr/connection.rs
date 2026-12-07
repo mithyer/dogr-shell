@@ -465,9 +465,12 @@ impl Shared {
         let Some(call) = state.pending.remove(&id) else {
             return;
         };
-        let reply = if let Some(error) = message.get("error") {
+        let reply = if let Err(problem) = check_envelope(&message) {
+            Reply::Invalid(problem.to_owned())
+        } else if let Some(error) = message.get("error") {
             Reply::Rpc(error.clone())
         } else {
+            // `check_envelope` has seen the field: an absent result never becomes a `null` one here.
             let result = message.get("result").cloned().unwrap_or(Value::Null);
             match call.open {
                 None => Reply::Result(result),
@@ -600,6 +603,27 @@ fn writer_main(shared: Arc<Shared>, mut writer: Box<dyn Write + Send>) {
             shared.fail(CloseReason::WriterFailed);
             return;
         }
+    }
+}
+
+/// Checks the envelope of a JSON-RPC reply: the version marker, and exactly one of `result` and `error`.
+///
+/// A matching id alone must not turn a damaged message into a successful `null` answer, or a contradictory one into
+/// an ordinary refusal by the core. A present `result` of `null` is valid.
+///
+/// * `message` - the parsed reply.
+///
+/// Returns what is wrong with it, for the error text.
+// TEST:herdr_boundaries[a_reply_requires_a_result_or_an_error, a_reply_requires_the_jsonrpc_v2_marker,
+// a_reply_cannot_have_both_a_result_and_an_error, an_explicit_null_rpc_result_is_valid]
+fn check_envelope(message: &Value) -> Result<(), &'static str> {
+    if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err("the reply does not carry the JSON-RPC version 2.0");
+    }
+    match (message.get("result"), message.get("error")) {
+        (Some(_), Some(_)) => Err("the reply has both a result and an error"),
+        (None, None) => Err("the reply has neither a result nor an error"),
+        _ => Ok(()),
     }
 }
 
@@ -1199,6 +1223,11 @@ impl Connection {
         match reply {
             Reply::Result(_) | Reply::Opened(..) => Ok(reply),
             Reply::Rpc(error) => Err(rpc_error(method, &error)),
+            // A reply that cannot be used leaves a mutating request with an unknown outcome, as a lost one does.
+            Reply::Invalid(text) if options.mutating => Err(Error::new(
+                ErrorKind::OutcomeUnknown,
+                format!("{method}: {text}; the request may have been applied"),
+            )),
             Reply::Invalid(text) => {
                 Err(Error::new(ErrorKind::Protocol, format!("{method}: {text}")))
             }

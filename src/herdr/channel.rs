@@ -189,10 +189,21 @@ impl ChannelHandle {
     /// `Closed` when the channel was detached or the connection ended, `LimitExceeded` when the payload is over
     /// the frame limit or the writer queue is full.
     fn send(&self, kind: u8, payload: &[u8]) -> Result<(), Error> {
+        self.ensure_open()?;
+        self.conn.shared().send_frame(self.id, kind, payload)
+    }
+
+    /// Fails with `Closed` when the channel is over, whatever ended it (a detach, the core's close, a lost line).
+    ///
+    /// Every send asks this first, an empty one included: an empty input has nothing to write, but it must not
+    /// report success for a stream that no longer exists.
+    // TEST:herdr_boundaries[empty_input_cannot_succeed_after_the_attachment_is_dropped,
+    // empty_automatic_reply_cannot_be_queued_after_detach]
+    fn ensure_open(&self) -> Result<(), Error> {
         if self.flow.detached.load(Ordering::SeqCst) {
             return Err(Error::new(ErrorKind::Closed, "the channel was detached"));
         }
-        self.conn.shared().send_frame(self.id, kind, payload)
+        Ok(())
     }
 
     /// Why the channel ended, once it has (the core closed it, the connection dropped, or a side detached it).
@@ -208,18 +219,16 @@ impl ChannelHandle {
     ///
     /// # Parameters
     /// - `kind`: the frame kind (`DATA` or `AUTOMATIC_INPUT`).
-    /// - `bytes`: the bytes; an empty slice sends nothing.
+    /// - `bytes`: the bytes; an empty slice sends nothing, but still fails when the channel is over.
     ///
     /// # Errors
     /// `Closed` when the channel was detached or the connection ended, `LimitExceeded` when the writer queue cannot
     /// take all of it; nothing is queued then.
     // TEST:herdr_attach[a_full_queue_is_an_error_and_nothing_is_split]
     pub(crate) fn send_whole(&self, kind: u8, bytes: &[u8]) -> Result<(), Error> {
+        self.ensure_open()?;
         if bytes.is_empty() {
             return Ok(());
-        }
-        if self.flow.detached.load(Ordering::SeqCst) {
-            return Err(Error::new(ErrorKind::Closed, "the channel was detached"));
         }
         self.conn.shared().send_frames(self.id, kind, bytes)
     }
@@ -227,13 +236,13 @@ impl ChannelHandle {
     /// Sends bytes to the program (typed input).
     ///
     /// # Parameters
-    /// - `bytes`: the bytes; an empty slice sends nothing.
+    /// - `bytes`: the bytes; an empty slice sends nothing, but still fails when the channel is over.
     ///
     /// # Errors
     /// See [`ChannelHandle::send`]'s rules: `Closed` or `LimitExceeded`.
     pub fn send_data(&self, bytes: &[u8]) -> Result<(), Error> {
         if bytes.is_empty() {
-            return Ok(());
+            return self.ensure_open();
         }
         self.send(kind::DATA, bytes)
     }
@@ -244,10 +253,10 @@ impl ChannelHandle {
     /// the attach reply; otherwise the bytes must go as ordinary data.
     ///
     /// # Parameters
-    /// - `bytes`: the reply bytes; an empty slice sends nothing.
+    /// - `bytes`: the reply bytes; an empty slice sends nothing, but still fails when the channel is over.
     pub fn send_automatic(&self, bytes: &[u8]) -> Result<(), Error> {
         if bytes.is_empty() {
-            return Ok(());
+            return self.ensure_open();
         }
         self.send(kind::AUTOMATIC_INPUT, bytes)
     }

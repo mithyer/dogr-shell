@@ -99,6 +99,36 @@ fn label_object(labels: &[(String, String)]) -> Value {
     Value::Object(map)
 }
 
+/// Reads a `doc.get` reply.
+///
+/// Both fields are required: a missing version must not turn into version 0 (a name never written, which a later
+/// compare-and-set would then overwrite), and a missing value must not turn into a deleted document.
+///
+/// * `answer` - the reply's result.
+///
+/// Returns the document; a deleted one has a `null` value and keeps its version. Fails with `Protocol` when
+/// `version` is not an unsigned integer or `value` is absent.
+// TEST:herdr_boundaries[a_document_read_requires_an_unsigned_integer_version,
+// a_document_read_requires_an_explicit_value, a_deleted_document_keeps_its_version_for_the_next_write]
+pub(crate) fn parse_document(answer: &Value) -> Result<Document, Error> {
+    let version = answer
+        .get("version")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::Protocol,
+                "doc.get: the reply has no unsigned integer version",
+            )
+        })?;
+    let value = answer
+        .get("value")
+        .ok_or_else(|| Error::new(ErrorKind::Protocol, "doc.get: the reply has no value"))?;
+    Ok(Document {
+        version,
+        value: value.clone(),
+    })
+}
+
 impl Documents for Connection {
     // TEST:herdr_services[a_document_is_read_and_written_with_its_version]
     fn get(
@@ -111,10 +141,7 @@ impl Documents for Connection {
         let mut params = json!({ "name": name });
         route(self, &mut params, owner);
         let answer = self.call("doc.get", params, options)?;
-        Ok(Document {
-            version: answer["version"].as_u64().unwrap_or(0),
-            value: answer["value"].clone(),
-        })
+        parse_document(&answer)
     }
 
     // TEST:herdr_services[a_stale_document_write_is_a_conflict]
@@ -273,21 +300,42 @@ impl MachineExec for Connection {
         let options = with_default(options, program_timeout + EXEC_SLACK).mutating();
         let reply = self.call("machine.exec", params, options)?;
         let output = |field: &str| {
-            base64::decode(reply[field].as_str().unwrap_or_default()).ok_or_else(|| {
+            let text = reply[field].as_str().ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Protocol,
+                    format!("machine.exec: `{field}` is missing or not a string"),
+                )
+            })?;
+            base64::decode(text).ok_or_else(|| {
                 Error::new(
                     ErrorKind::Protocol,
                     format!("machine.exec: `{field}` is not base64"),
                 )
             })
         };
+        // The three facts below are required too: a default would hide a cut output or a program that ran out of time.
+        let flag = |field: &str| {
+            reply[field].as_bool().ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Protocol,
+                    format!("machine.exec: `{field}` is missing or not a boolean"),
+                )
+            })
+        };
+        let ms = reply["ms"].as_u64().ok_or_else(|| {
+            Error::new(
+                ErrorKind::Protocol,
+                "machine.exec: `ms` is missing or not an unsigned integer",
+            )
+        })?;
         Ok(ExecReply {
             code: reply["code"].as_i64().and_then(|c| i32::try_from(c).ok()),
             signal: reply["signal"].as_i64().and_then(|s| i32::try_from(s).ok()),
             stdout: output("stdout")?,
             stderr: output("stderr")?,
-            truncated: reply["truncated"].as_bool().unwrap_or(false),
-            timed_out: reply["timed_out"].as_bool().unwrap_or(false),
-            elapsed: Duration::from_millis(reply["ms"].as_u64().unwrap_or(0)),
+            truncated: flag("truncated")?,
+            timed_out: flag("timed_out")?,
+            elapsed: Duration::from_millis(ms),
         })
     }
 }
