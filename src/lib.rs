@@ -8,12 +8,19 @@
 #![forbid(unsafe_code)]
 
 pub mod backend;
+pub mod cancel;
 pub mod change;
 pub mod error;
 pub mod fixture;
+#[cfg(feature = "herdr")]
+pub mod herdr;
+pub mod limits;
 pub mod model;
+pub mod transport;
 
 pub use backend::Backend;
+pub use cancel::{CallOptions, CancelToken};
 pub use error::{ActionRequired, Error, ErrorKind};
 pub use fixture::FixtureBackend;
+pub use limits::{LimitKind, Limits};
 pub use model::*;

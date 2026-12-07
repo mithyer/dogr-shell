@@ -27,6 +27,8 @@ pub enum ErrorKind {
     OutcomeUnknown,
     /// The byte stream under the protocol failed.
     Transport,
+    /// The caller cancelled the call (its `CancelToken`). The request may still have been sent.
+    Cancelled,
 }
 
 /// What a person has to do about a machine-admin failure. herdr-core's own reason kinds map onto these.

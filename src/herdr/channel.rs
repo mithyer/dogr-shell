@@ -1,0 +1,390 @@
+//! Byte streams on channels other than 0: terminal attachments and the event subscription (design sections 6.1,
+//! 6.5 and decision D12).
+//!
+//! The reader thread of a connection delivers frames to a channel's queue and must never block on it. The bound
+//! is a byte budget: the core sends only what the viewer has given credit for, so the bytes received and not yet
+//! acknowledged can never legitimately exceed the credit the viewer granted. A stream that goes past its budget is
+//! ended with `LimitExceeded`; no queue drops terminal bytes silently.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::time::Duration;
+
+use serde_json::Value;
+
+use super::connection::{Connection, Shared, closed_error};
+use super::frame::{self, kind};
+use crate::error::{Error, ErrorKind};
+use crate::limits::LimitKind;
+
+/// When credit goes back to the core (decision D12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AckMode {
+    /// Credit is returned when an item is taken from the channel. The benchmark's choice.
+    #[default]
+    OnTake,
+    /// Credit is returned when the consumer calls [`ChannelHandle::acknowledge`], after its terminal parser has
+    /// processed the bytes. The desktop's choice. A consumer that forgets stalls its own stream.
+    Explicit,
+}
+
+/// How a channel is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChannelConfig {
+    /// Credit given to the core at once, on top of its own initial credit. A burst of output then waits in the
+    /// viewer's queue (bounded by the budget) and not in the core, which throws a backlog over 4 MiB away.
+    pub extra_credit: usize,
+    /// When credit goes back to the core.
+    pub ack: AckMode,
+}
+
+impl ChannelConfig {
+    /// The credit every stream starts with, given by the core itself (256 KiB).
+    pub const CORE_CREDIT: usize = 256 << 10;
+    /// Bytes allowed over the credit before a stream is ended: one frame's worth of rounding in the core.
+    const SLACK: usize = 64 << 10;
+
+    /// The most bytes a well-behaved core can have outstanding, plus a little slack: the stream's byte budget.
+    pub(crate) fn budget(&self) -> usize {
+        Self::CORE_CREDIT
+            .saturating_add(self.extra_credit)
+            .saturating_add(Self::SLACK)
+    }
+}
+
+/// Why a channel ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChannelEnd {
+    /// The core closed the channel; the payload is its reason (a program that exited, a removed terminal).
+    Closed(Value),
+    /// The connection to the core dropped. The program most likely still runs: attaching again may work.
+    Lost,
+    /// The caller closed the connection.
+    Detached,
+    /// A limit was exceeded.
+    LimitExceeded(LimitKind),
+    /// The core broke the protocol; the text holds no secrets.
+    Protocol(String),
+}
+
+/// One ordered item of a channel.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChannelItem {
+    /// Stream bytes. Counted against the budget until acknowledged.
+    Data(Vec<u8>),
+    /// The core told an observer that the grid size changed. Ordered with the data around it.
+    Resize {
+        /// Columns.
+        cols: u16,
+        /// Rows.
+        rows: u16,
+    },
+    /// The channel is over; nothing follows.
+    End(ChannelEnd),
+}
+
+/// What the reader thread and the consumer share about one channel's flow.
+pub(crate) struct Flow {
+    /// Bytes received and not yet acknowledged.
+    pub(crate) in_flight: AtomicUsize,
+    /// The most `in_flight` may reach.
+    pub(crate) budget: usize,
+    /// Resize items queued and not yet taken. They carry no stream bytes, so they have their own small bound.
+    pub(crate) resizes: AtomicUsize,
+    /// Set once the channel was detached on purpose or ended.
+    pub(crate) detached: AtomicBool,
+}
+
+/// The most resize items one channel may hold untaken.
+pub(crate) const MAX_PENDING_RESIZES: usize = 1024;
+
+/// The reader thread's end of a channel.
+pub(crate) struct Sink {
+    /// Where items go.
+    pub(crate) tx: Sender<ChannelItem>,
+    /// The flow accounting shared with the consumer.
+    pub(crate) flow: Arc<Flow>,
+}
+
+/// What the reader hands to the caller of `open_channel`: everything but the connection.
+pub(crate) struct ChannelCore {
+    /// The channel number.
+    pub(crate) id: u32,
+    /// The item queue.
+    pub(crate) rx: Receiver<ChannelItem>,
+    /// The flow accounting.
+    pub(crate) flow: Arc<Flow>,
+    /// The configuration it was opened with.
+    pub(crate) config: ChannelConfig,
+}
+
+impl ChannelCore {
+    /// Makes the two ends of a new channel.
+    ///
+    /// # Parameters
+    /// - `id`: the channel number the core chose.
+    /// - `config`: how the channel was opened.
+    pub(crate) fn new(id: u32, config: ChannelConfig) -> (ChannelCore, Sink) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let flow = Arc::new(Flow {
+            in_flight: AtomicUsize::new(0),
+            budget: config.budget(),
+            resizes: AtomicUsize::new(0),
+            detached: AtomicBool::new(false),
+        });
+        (
+            ChannelCore {
+                id,
+                rx,
+                flow: flow.clone(),
+                config,
+            },
+            Sink { tx, flow },
+        )
+    }
+}
+
+/// The sending and control side of a channel. Cheap to clone; every clone refers to the same channel and keeps the
+/// connection alive.
+#[derive(Clone)]
+pub struct ChannelHandle {
+    /// The channel number.
+    id: u32,
+    /// The connection the channel lives on.
+    conn: Connection,
+    /// The flow accounting.
+    flow: Arc<Flow>,
+}
+
+impl ChannelHandle {
+    /// The channel number on the wire.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Queues one frame for the writer thread.
+    ///
+    /// # Errors
+    /// `Closed` when the channel was detached or the connection ended, `LimitExceeded` when the payload is over
+    /// the frame limit or the writer queue is full.
+    fn send(&self, kind: u8, payload: &[u8]) -> Result<(), Error> {
+        if self.flow.detached.load(Ordering::SeqCst) {
+            return Err(Error::new(ErrorKind::Closed, "the channel was detached"));
+        }
+        self.conn.shared().send_frame(self.id, kind, payload)
+    }
+
+    /// Sends bytes to the program (typed input).
+    ///
+    /// # Parameters
+    /// - `bytes`: the bytes; an empty slice sends nothing.
+    ///
+    /// # Errors
+    /// See [`ChannelHandle::send`]'s rules: `Closed` or `LimitExceeded`.
+    pub fn send_data(&self, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.send(kind::DATA, bytes)
+    }
+
+    /// Sends terminal-generated reply bytes that are not human activity (frame kind 6).
+    ///
+    /// The caller must have checked that the core advertised `automatic_input` in its hello **and** confirmed it in
+    /// the attach reply; otherwise the bytes must go as ordinary data.
+    ///
+    /// # Parameters
+    /// - `bytes`: the reply bytes; an empty slice sends nothing.
+    pub fn send_automatic(&self, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.send(kind::AUTOMATIC_INPUT, bytes)
+    }
+
+    /// Tells the core this viewer's grid size.
+    ///
+    /// # Parameters
+    /// - `cols`: columns.
+    /// - `rows`: rows.
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<(), Error> {
+        let mut payload = cols.to_le_bytes().to_vec();
+        payload.extend_from_slice(&rows.to_le_bytes());
+        self.send(kind::RESIZE, &payload)
+    }
+
+    /// Tells the core whether this viewer has focus.
+    ///
+    /// # Parameters
+    /// - `focused`: whether the viewer has focus.
+    pub fn focus(&self, focused: bool) -> Result<(), Error> {
+        self.send(kind::FOCUS, &[u8::from(focused)])
+    }
+
+    /// Sends this viewer's display facts (colors, cell size) as the JSON the core expects.
+    ///
+    /// # Parameters
+    /// - `facts`: the `Display` object of the core's schema.
+    pub fn facts(&self, facts: &Value) -> Result<(), Error> {
+        self.send(kind::FACTS, facts.to_string().as_bytes())
+    }
+
+    /// Gives credit to the core without touching the byte accounting (the extra credit at attach time).
+    ///
+    /// # Parameters
+    /// - `bytes`: how many bytes of credit.
+    pub(crate) fn grant(&self, bytes: usize) -> Result<(), Error> {
+        let mut left = bytes;
+        while left > 0 {
+            let part = left.min(u32::MAX as usize);
+            self.conn.shared().send_credit(self.id, part as u32);
+            left -= part;
+        }
+        Ok(())
+    }
+
+    /// Tells the library that `bytes` of stream data were processed: they leave the in-flight count and the same
+    /// amount of credit goes back to the core (decision D12). With [`AckMode::OnTake`] the channel does this by
+    /// itself and a call is not needed.
+    ///
+    /// # Parameters
+    /// - `bytes`: how many bytes were processed.
+    // TEST:herdr_wire[a_burst_is_held_back_until_acknowledged]
+    pub fn acknowledge(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        // Never go below zero when a consumer acknowledges more than it received.
+        let took = self
+            .flow
+            .in_flight
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                Some(n.saturating_sub(bytes))
+            })
+            .map_or(0, |before| before.min(bytes));
+        if took > 0 && !self.flow.detached.load(Ordering::SeqCst) {
+            let _ = self.grant(took);
+        }
+    }
+
+    /// Bytes received and not yet acknowledged.
+    pub fn in_flight(&self) -> usize {
+        self.flow.in_flight.load(Ordering::SeqCst)
+    }
+
+    /// Ends the channel from this side: the core is told with an empty CLOSE frame and nothing more is delivered.
+    /// Doing it twice does nothing.
+    pub fn detach(&self) {
+        if self.flow.detached.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.conn.shared().remove_channel(self.id);
+        if let Ok(frame) = frame::encode(self.id, kind::CLOSE, &[], 0) {
+            self.conn.shared().send_control(frame);
+        }
+    }
+}
+
+/// The receiving side of a channel. Dropping it detaches the channel.
+pub struct Channel {
+    /// The control side (also used to acknowledge and to detach).
+    handle: ChannelHandle,
+    /// The item queue.
+    rx: Receiver<ChannelItem>,
+    /// When credit goes back.
+    ack: AckMode,
+    /// What the core said when the channel opened (the attach or subscribe reply).
+    reply: Value,
+}
+
+impl Channel {
+    /// Builds a channel from what the reader made.
+    ///
+    /// # Parameters
+    /// - `core`: the reader's end.
+    /// - `conn`: the connection.
+    /// - `reply`: the reply that opened the channel.
+    pub(crate) fn new(core: ChannelCore, conn: Connection, reply: Value) -> Channel {
+        let handle = ChannelHandle {
+            id: core.id,
+            conn,
+            flow: core.flow,
+        };
+        Channel {
+            handle,
+            rx: core.rx,
+            ack: core.config.ack,
+            reply,
+        }
+    }
+
+    /// The control side; clone it to send input from another thread.
+    pub fn handle(&self) -> ChannelHandle {
+        self.handle.clone()
+    }
+
+    /// What the core answered when the channel opened (for `terminal.attach`: the terminal record and which
+    /// features it confirmed).
+    pub fn reply(&self) -> &Value {
+        &self.reply
+    }
+
+    /// Counts a taken item and, in `OnTake` mode, returns its credit.
+    fn taken(&self, item: ChannelItem) -> ChannelItem {
+        match (&item, self.ack) {
+            (ChannelItem::Data(bytes), AckMode::OnTake) => self.handle.acknowledge(bytes.len()),
+            (ChannelItem::Resize { .. }, _) => {
+                let _ = self.handle.flow.resizes.fetch_update(
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                    |n| Some(n.saturating_sub(1)),
+                );
+            }
+            _ => {}
+        }
+        item
+    }
+
+    /// Waits for the next item.
+    ///
+    /// # Parameters
+    /// - `timeout`: the longest wait.
+    ///
+    /// # Returns
+    /// The item, or `Err(Timeout)` when none came, or `Err(Disconnected)` after the `End` item was taken.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<ChannelItem, RecvTimeoutError> {
+        self.rx.recv_timeout(timeout).map(|item| self.taken(item))
+    }
+
+    /// Takes the next item if there is one.
+    ///
+    /// # Returns
+    /// The item, `Err(Empty)` when none is waiting, or `Err(Disconnected)` after the `End` item was taken.
+    pub fn try_recv(&self) -> Result<ChannelItem, TryRecvError> {
+        self.rx.try_recv().map(|item| self.taken(item))
+    }
+
+    /// Waits without a limit for the next item; `None` once the channel is over and its `End` item was taken.
+    pub fn recv(&self) -> Option<ChannelItem> {
+        self.rx.recv().ok().map(|item| self.taken(item))
+    }
+}
+
+impl Drop for Channel {
+    fn drop(&mut self) {
+        self.handle.detach();
+    }
+}
+
+/// The error for a payload the writer queue refused.
+///
+/// # Parameters
+/// - `shared`: the connection's shared state, to find out whether it ended.
+pub(crate) fn queue_error(shared: &Shared, full: bool) -> Error {
+    if full {
+        Error::new(ErrorKind::LimitExceeded, "the writer queue is full")
+    } else {
+        closed_error(&shared.close_reason())
+    }
+}

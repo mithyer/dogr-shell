@@ -1,0 +1,72 @@
+//! Turns herdr-core's JSON-RPC errors into the library's typed [`Error`] (design decision D14).
+//!
+//! A core error looks like `{"code":-32000,"message":"no terminal t9","data":{"kind":"not_found","hint":"..."}}`.
+
+use serde_json::Value;
+
+use crate::error::{ActionRequired, Error, ErrorKind};
+
+/// Maps one JSON-RPC error object.
+///
+/// The core's own message and hint are kept (they contain no secrets of ours; they are the words the core wrote),
+/// its numeric code goes to `backend_code`, and its `data.kind` text to `backend_kind`, so a caller can still branch
+/// on the exact reason.
+///
+/// # Parameters
+/// - `method`: the method that failed, for the message when the core gave none.
+/// - `error`: the `error` member of the reply.
+///
+/// # Returns
+/// The typed error.
+// TEST:herdr_wire[core_errors_map_to_typed_errors]
+pub fn rpc_error(method: &str, error: &Value) -> Error {
+    let code = error.get("code").and_then(Value::as_i64);
+    let kind_text = error.pointer("/data/kind").and_then(Value::as_str);
+    let mut message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+        .map_or_else(|| format!("{method} failed"), str::to_owned);
+    if let Some(hint) = error
+        .pointer("/data/hint")
+        .and_then(Value::as_str)
+        .filter(|h| !h.is_empty())
+    {
+        message = format!("{message} ({hint})");
+    }
+    let (kind, action) = classify(code, kind_text);
+    let mut out = Error::new(kind, message);
+    out.backend_code = code;
+    out.backend_kind = kind_text.map(str::to_owned);
+    out.action = action;
+    out
+}
+
+/// Chooses the error kind and the action a person can take from the core's code and kind text.
+///
+/// # Parameters
+/// - `code`: the JSON-RPC code, when present.
+/// - `kind`: `data.kind`, when present.
+fn classify(code: Option<i64>, kind: Option<&str>) -> (ErrorKind, Option<ActionRequired>) {
+    use ActionRequired as A;
+    match kind {
+        Some("not_found" | "machine_unknown") => (ErrorKind::NotFound, None),
+        Some("conflict") => (ErrorKind::Conflict, None),
+        Some("name_taken") => (ErrorKind::Conflict, Some(A::NameTaken)),
+        Some("already_added") => (ErrorKind::Conflict, Some(A::AlreadyAdded)),
+        Some("hc_missing") => (ErrorKind::Unsupported, Some(A::BackendMissing)),
+        Some("incompatible" | "unsupported_generation") => {
+            (ErrorKind::Unsupported, Some(A::Incompatible))
+        }
+        Some("invalid_params") => (ErrorKind::Protocol, Some(A::InvalidInput)),
+        Some("login_needed") => (ErrorKind::Transport, Some(A::LoginNeeded)),
+        Some("auth_failed") => (ErrorKind::Transport, Some(A::AuthFailed)),
+        Some("host_key") => (ErrorKind::Transport, Some(A::HostKey)),
+        Some("unreachable") => (ErrorKind::Transport, Some(A::Unreachable)),
+        // JSON-RPC's own "method not found" and "invalid params".
+        _ if code == Some(-32601) => (ErrorKind::Unsupported, None),
+        _ if code == Some(-32602) => (ErrorKind::Protocol, Some(A::InvalidInput)),
+        // A refusal the library does not know a name for: the backend understood the request and said no.
+        _ => (ErrorKind::Protocol, None),
+    }
+}

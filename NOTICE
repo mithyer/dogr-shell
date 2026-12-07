@@ -1,0 +1,13 @@
+Dogr Shell
+
+This product includes or is derived from the following software.
+
+herdr-app (https://github.com/herdrdev/herdr-app), Apache License 2.0
+  Used as the reference for the herdr-core client.
+  Derived files:
+    src/herdr/frame.rs and src/herdr/connection.rs  <-  src/hc.rs  (clone of github.com/mithyer/herdr-app at 2d1464e,
+      2026-11-24): the frame layout and kind numbers, the hello request, the reader and writer threads and the
+      request framing. The limits, the cancel token, the outcome rules for lost replies, the byte budget of a stream,
+      the bounded close and the tests are new. Changes are marked `DOGR:` in the file headers.
+    src/herdr/errors.rs  <-  `RpcError` and `connect_error` of src/hc.rs (same clone and commit; the mapping to the
+      typed error is new).
