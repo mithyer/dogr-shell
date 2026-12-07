@@ -63,15 +63,19 @@ dogr-shell/
     change.rs           # activity changes between two worlds and the bounded ChangeQueue of D13 [M1]
     fixture.rs          # FixtureBackend and the synthetic sample worlds [M1]
     limits.rs, cancel.rs  # `Limits` (7.3) and `CancelToken`/`CallOptions` [M2a]
-    stream.rs           # StreamItem, Input, AttachOptions
+    stream.rs           # StreamItem, EndReason, Input, AttachOptions and the results of input calls: no backend detail [M2c]
+    attachment.rs       # `Attachment`, `AttachmentHandle` and the two small traits an adapter implements; the observer rule and
+                        # the input counters live here, once for every backend [M2c]
     backend.rs          # the Backend trait (M1: info and world only) and the connection description
     transport.rs        # unix socket and child stdio so far; tcp+tls and ssh forward later (byte streams only) [M2a]
     herdr/              # frame.rs, errors.rs, channel.rs, connection.rs [M2a]; events.rs (event lines), mapping.rs (records to
-                        # the unified world), watch.rs (`Watch`) [M2b]; attachments, documents, machines (M2c to M2d)
+                        # the unified world), watch.rs (`Watch`) [M2b]; attachment.rs (`Connection::attach`) [M2c];
+                        # documents, machines (M2d)
     rex/                # control socket, data socket, APC filter, snapshot boundary, world mapping
   tests/golden/         # golden unified JSON written from the sample worlds (`UPDATE_GOLDEN=1` rewrites them) [M1]
   tests/herdr_wire.rs   # the herdr wire layer against a fake core over a socket pair [M2a]
   tests/herdr_watch.rs  # the watch (first world, events, changes, stale sources, tick, refresh, limits) against a fake core [M2b]
+  tests/herdr_attach.rs # attachments: request, observer, order, close table, paste, full queue, detach, end reasons [M2c]
   tests/common/         # the fake core shared by the herdr tests [M2a, M2b]
   tests/fixtures/       # synthetic wire transcripts (from M2b on)
   bench/                # package `dogr-shell-bench` (binary `dogr-shell-bench`) and its probe program
@@ -320,10 +324,11 @@ pub enum StreamItem {
     Output(Vec<u8>),
     /// The terminal's effective size changed.
     Resize { cols: u16, rows: u16, cell_px: Option<(u16, u16)> },
-    /// The terminal's colors changed (Rex `theme` message).
+    /// The terminal's colors changed (Rex `theme` message). Added with the Rex adapter (M3); `StreamItem` is
+    /// `#[non_exhaustive]`, so adding it breaks no caller.
     Theme(Theme),
     /// An accepted input failed after it was queued (D15). The ticket is the one `send` returned.
-    InputFailed { ticket: u64, error: InputError },
+    InputFailed { ticket: Ticket, error: InputError },
     /// The program ended; the stream may stay open.
     Exited { exit_code: Option<i32>, signal: Option<i32> },
     /// The attachment is over; nothing follows. The reason says whether attaching again can help.
@@ -381,6 +386,16 @@ pub enum RestoreFormat { GhosttySnapshot { version: u16 } }
 - **Classifying a close.** herdr-core's CLOSE frame carries arbitrary JSON. The adapter maps the reasons it knows
   through a fixture-checked table; an unrecognized payload ends as `Lost` (attaching again may work), never as
   `Closed`, and its text (without secrets) is kept for logs.
+- **As built for herdr (M2c).** `Connection::attach(pane, size, options, call)` returns the `Attachment`; the
+  `Backend` trait gains `attach` when the herdr `Backend` implementation exists (M2d and M2e). The close table is:
+  `exited`, `signaled` and `killed` give `Exited { exit_code, signal }` and then `Ended(Closed)`; `holder_lost`,
+  `server_stop` and `stopped_by_restart` give `Ended(Lost)` (a kept terminal may come back); an empty or unreadable
+  payload (the line to a remote machine was lost, or the machine was removed) and any other word give `Ended(Lost)`
+  with a note of at most 200 characters, read with `Attachment::end_note()`. After the consumer detached, nothing
+  but `Ended(Detached)` is handed out, even when output was still queued. herdr never emits `Restore`, and it does
+  not emit `InputFailed` either: the one writer queue accepts or refuses an input at once, and a write that fails
+  later ends the whole attachment as `Lost`, so the ticket of an accepted input stays valid until then.
+  `Resize` items reach only an observer that asked for `resize_notifications` and was confirmed.
 - **Adopting a `Restore`.** Building a terminal from a snapshot is a fallible step of the client: a bad snapshot fails
   the attachment and never half-initializes a terminal. It runs on the thread that owns the terminal. Parser state that
   lives outside the terminal library (input-mode watchers, synchronized-update tails, picture filters) must be
@@ -435,10 +450,18 @@ input is written later by one ordered executor per attachment, and a failure aft
 caller sees. A caller that must press Enter right after a paste today sends one `Bytes` call with the text and the
 return; a batch call is a possible later addition.
 
+**As built (M2c).** The calls live on `AttachmentHandle` (`Attachment::handle()`, cheap to clone and usable from any
+thread), because the `Attachment` itself is read by one thread and needs `&mut self`. The attach mode is enforced once, in
+the handle, for every backend: an observer's `send` and `set_focus` are refused with `Unsupported`, its `send_automatic`
+is `Suppressed`, and its `resize` is `ResizeOutcome::Unsupported`; `counters()` shows the queued, suppressed and
+refused calls. An input is cut into frames of at most 1 MiB that are queued together or not at all, so a full queue
+never leaves half an input behind; an input larger than the whole writer queue is `Unsupported`, a full queue is
+`Full`. When the stream is over, a call fails with `Ended(reason)` and the reason is the one the stream ended with.
+
 | Topic | herdr-core | Rex | Unified behavior |
 |---|---|---|---|
 | Keys and text | The viewer encodes keys to bytes (win32-input-mode when `?9001` is on); the core never encodes. | `com.superlogical.terminal.write` with `data` (a JSON string, so UTF-8 only; escape sequences allowed). Structured key events (`client.key`, W3C key codes) also exist. | `Input::Bytes`. Rex: valid UTF-8 only (D11); otherwise `InputError::Unsupported`. Structured keys are not part of milestone 1. |
-| Paste | Bytes. With `bracketed_hint` the adapter first removes any embedded end marker (`ESC [ 201 ~`) from the text and then wraps it in the markers; without it, line breaks (CRLF or LF) become CR. This is what the desktop's terminal does today, so behavior stays the same. | `block.event` with a `paste` event (`{"text": ...}`); the server applies the terminal's own modes. | `Input::Paste`. The Rex adapter ignores the hint. To paste and then press Enter without another input landing between them, Rex has a one-call form (the terminal's `input` method with `parts`); the library does not need it for milestone 1. |
+| Paste | Bytes. With `bracketed_hint` the adapter first removes any embedded end marker (`ESC [ 201 ~`) from the text, repeating until none is left (removing one can join the pieces around it into a new marker, which the desktop's single pass missed), and then wraps it in the markers; without it, line breaks (CRLF or LF) become CR. This is what the desktop's terminal does today, so behavior stays the same. | `block.event` with a `paste` event (`{"text": ...}`); the server applies the terminal's own modes. | `Input::Paste`. The Rex adapter ignores the hint. To paste and then press Enter without another input landing between them, Rex has a one-call form (the terminal's `input` method with `parts`); the library does not need it for milestone 1. |
 | Automatic replies | Separate frame kind 6 (`AUTOMATIC_INPUT`). Both `hello.features` and the attach reply must confirm it; otherwise the bytes go as ordinary DATA (and then count as activity and may take size ownership). | **Unverified** (Q11). The server hosts the terminal and answers queries itself, so replies from the client's own terminal would be duplicates. | A separate call `Attachment::send_automatic(bytes)`, never inferred by looking at bytes. It returns `Queued` or `Suppressed` (or an error), and counts both. herdr: tagged frame when confirmed, DATA otherwise. Rex: `Suppressed` and counted until Q11 is settled. A full queue is an error the caller counts, never a silent loss, and replies are never replayed after a reattach. |
 | Focus, mouse | `FOCUS` frame; mouse as bytes. | `block.event` supports `key`, `paste`, `mouse`, `wheel`, `focus`. | `Attachment::set_focus(bool)`. Mouse is `Input::Bytes` in milestone 1. |
 | Ordering | Frames on one connection are in order. | `client.key`, `client.action`, `block.event` run in order on one connection; **every block method**, including `terminal.write`, can run concurrently with them and with each other. | The Rex adapter waits for each response before it sends the next dependent input call, or merges adjacent `Bytes` into one call. Documented advice: "wait for the first call's response before you send the second, or send all the text in one call". |
@@ -873,7 +896,7 @@ benchmark. A result named `first_byte`, `live_ready` or `ready_offset` must neve
 |---|---|---|
 | M0 | This document. | Reviewed by the owner. |
 | M1 (done 2026-12-07) | Workspace skeleton, model types with serde, fixture harness, `info` and `world` commands with a stub backend. M1 also holds the typed `Error`, the `Backend` trait (info and world only), `World::validate`, `World::redacted` and the change queue; the service traits of section 9.1 and the stream types are left to M2. | The cross-backend model fixtures of section 13 pass (25 tests, golden files in `tests/golden`). The field-by-field audit of `dogr-hc` is done; its findings are in sections 5 and 9, and `ScopedMachineId`, `TabId` and `label` versus `name` are in the types. |
-| M2 (M2a done 2026-12-07: wire layer with frames, connection, channels and the D12 burst test; M2b done 2026-12-07: event lines, world mapping and `Watch`; M2c to M2e open) | herdr adapter: move the connection code out of `dogr-hc`; `dogr-hc` uses it. Documents and machine services included. | The inventory of section 9 is complete; `NOTICE` is in place; no private dependency remains; the desktop behaves as before; moved tests pass; a live test on an isolated core passes; the endpoint context and start policy of section 8 are implemented; the sketches of section 9.1 are types; every queue is bounded and the acknowledgment rule (D12) passes the 32 MiB burst test; connecting and calls are cancellable; the desktop's saved-file migration (section 9.3) is done; the live tests are split. |
+| M2 (M2a done 2026-12-07: wire layer with frames, connection, channels and the D12 burst test; M2b done 2026-12-07: event lines, world mapping and `Watch`; M2c done 2026-12-07: attachments, input, observer rule, close table; M2d and M2e open) | herdr adapter: move the connection code out of `dogr-hc`; `dogr-hc` uses it. Documents and machine services included. | The inventory of section 9 is complete; `NOTICE` is in place; no private dependency remains; the desktop behaves as before; moved tests pass; a live test on an isolated core passes; the endpoint context and start policy of section 8 are implemented; the sketches of section 9.1 are types; every queue is bounded and the acknowledgment rule (D12) passes the 32 MiB burst test; connecting and calls are cancellable; the desktop's saved-file migration (section 9.3) is done; the live tests are split. |
 | M3 | Rex adapter, local: control and data sockets, APC filter, snapshot boundary, world mapping, input with D11, resize and ownership. | The parser and protocol fixtures pass; an **offline snapshot restore spike** in the desktop's test tree restores a synthetic snapshot (alternate screen, Unicode, scrollback, a non-ground parser continuation) with libghostty 1.0.2; a live test on an isolated Rex attaches, types and resizes. The spike includes a kitty image, a bounded decode and a peak-memory reading; the D11 fixtures pass; resize evidence arrives in order; the automatic-reply policy (Q11) is decided. |
 | M4 | Rex over SSH, and the scenarios `first_byte`, `live_ready`, `ready_offset`, `echo_latency`, `resize_settle` on both backends. | The probe protocol is published; loss accounting is in every record; `compare` rejects incompatible configurations. |
 | M5 | Desktop integration: backend choice when a machine is created; the client reads `Restore`. | One machine of each backend works in the same UI. |

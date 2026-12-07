@@ -68,6 +68,8 @@ impl CallOptions {
     }
 
     /// Whether the call was cancelled.
+    // Only the backend adapters ask; a build without any adapter feature has no caller.
+    #[cfg_attr(not(feature = "herdr"), allow(dead_code))]
     pub(crate) fn cancelled(&self) -> bool {
         self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
     }

@@ -139,7 +139,7 @@ impl State {
         let Some(sink) = self.channels.remove(&id) else {
             return false;
         };
-        sink.flow.detached.store(true, Ordering::SeqCst);
+        sink.flow.finish(&end);
         let _ = sink.tx.send(ChannelItem::End(end));
         true
     }
@@ -188,6 +188,26 @@ impl WriterQueue {
             wake: Condvar::new(),
             limit,
         }
+    }
+
+    /// Adds several encoded frames together: all of them or, when they do not fit, none (an input must never be
+    /// queued in half).
+    ///
+    /// # Parameters
+    /// - `frames`: the encoded frames, in the order they go out.
+    fn push_all(&self, frames: Vec<Vec<u8>>) -> Result<(), PushError> {
+        let total: usize = frames.iter().map(Vec::len).sum();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return Err(PushError::Closed);
+        }
+        if state.bytes.saturating_add(total) > self.limit {
+            return Err(PushError::Full);
+        }
+        state.bytes += total;
+        state.items.extend(frames);
+        self.wake.notify_one();
+        Ok(())
     }
 
     /// Adds one encoded frame.
@@ -307,7 +327,7 @@ impl Shared {
             CloseReason::LimitExceeded(limit) => ChannelEnd::LimitExceeded(*limit),
         };
         for (_, sink) in channels {
-            sink.flow.detached.store(true, Ordering::SeqCst);
+            sink.flow.finish(&end);
             let _ = sink.tx.send(ChannelItem::End(end.clone()));
         }
         self.queue.close();
@@ -339,6 +359,37 @@ impl Shared {
                 )
             })?;
         match self.queue.push(frame, false) {
+            Ok(()) => Ok(()),
+            Err(PushError::Full) => Err(super::channel::queue_error(self, true)),
+            Err(PushError::Closed) => Err(super::channel::queue_error(self, false)),
+        }
+    }
+
+    /// Queues bytes as one unit: cut into frames of at most 1 MiB that are queued together or not at all, so a
+    /// large input is never half sent.
+    ///
+    /// # Parameters
+    /// - `channel`: the channel.
+    /// - `kind`: the frame kind.
+    /// - `bytes`: the bytes.
+    ///
+    /// # Errors
+    /// `LimitExceeded` when the writer queue cannot take all of it, `Closed` (or the connection's own failure) when
+    /// the connection ended.
+    pub(crate) fn send_frames(&self, channel: u32, kind: u8, bytes: &[u8]) -> Result<(), Error> {
+        let piece = self.limits.frame_payload.clamp(1, 1 << 20);
+        let mut frames = Vec::with_capacity(bytes.len() / piece + 1);
+        for part in bytes.chunks(piece) {
+            frames.push(
+                frame::encode(channel, kind, part, self.limits.frame_payload).map_err(|_| {
+                    Error::new(
+                        ErrorKind::LimitExceeded,
+                        format!("a frame of {} bytes is over the limit", part.len()),
+                    )
+                })?,
+            );
+        }
+        match self.queue.push_all(frames) {
             Ok(()) => Ok(()),
             Err(PushError::Full) => Err(super::channel::queue_error(self, true)),
             Err(PushError::Closed) => Err(super::channel::queue_error(self, false)),

@@ -17,6 +17,10 @@ herdr-app (https://github.com/herdrdev/herdr-app), Apache License 2.0
     src/herdr/mapping.rs  <-  `src/world.rs` of the desktop's dogr-hc crate, itself derived from herdr-app at the same
       commit: the grouping of terminals into spaces and tabs by their labels and the layout document. It now builds
       the unified model; the machine list, link states and unplaced terminals are new.
+    src/herdr/attachment.rs  <-  `attach`, `automatic_input`, the resize and display-facts frames and the reading of a
+      terminal's CLOSE payload in src/hc.rs (same clone and commit), and the paste rules of the desktop's
+      `dogr-term` crate (same origin). The attach modes, the ordered all-or-nothing input queue, the close table, the
+      end reasons and the counters are new.
     src/herdr/watch.rs  <-  `src/watch.rs` of the desktop's dogr-hc crate (same origin): the worker that follows the
       event stream and reads the machine list and documents again. The slot, the ordered change queue, source status
       and the stop rules are new.

@@ -6,9 +6,9 @@
 //! acknowledged can never legitimately exceed the credit the viewer granted. A stream that goes past its budget is
 //! ended with `LimitExceeded`; no queue drops terminal bytes silently.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -18,16 +18,8 @@ use super::frame::{self, kind};
 use crate::error::{Error, ErrorKind};
 use crate::limits::LimitKind;
 
-/// When credit goes back to the core (decision D12).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AckMode {
-    /// Credit is returned when an item is taken from the channel. The benchmark's choice.
-    #[default]
-    OnTake,
-    /// Credit is returned when the consumer calls [`ChannelHandle::acknowledge`], after its terminal parser has
-    /// processed the bytes. The desktop's choice. A consumer that forgets stalls its own stream.
-    Explicit,
-}
+// The acknowledgement mode is a backend-neutral type (it is part of `AttachOptions`); it stays reachable here.
+pub use crate::stream::AckMode;
 
 /// How a channel is opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -94,6 +86,33 @@ pub(crate) struct Flow {
     pub(crate) resizes: AtomicUsize,
     /// Set once the channel was detached on purpose or ended.
     pub(crate) detached: AtomicBool,
+    /// Why the channel ended, set together with `detached` by whoever ended it first. A sender that finds the
+    /// channel gone reads it to say why.
+    pub(crate) end: Mutex<Option<ChannelEnd>>,
+}
+
+impl Flow {
+    /// Marks the channel as over and remembers why. Only the first reason is kept.
+    ///
+    /// # Parameters
+    /// - `end`: why the channel ended.
+    ///
+    /// # Returns
+    /// `true` when this call ended the channel, `false` when it was over already (its reason is unchanged).
+    pub(crate) fn finish(&self, end: &ChannelEnd) -> bool {
+        let first = {
+            let mut slot = self.end.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(end.clone());
+                true
+            } else {
+                false
+            }
+        };
+        // After the reason, so a sender that sees the flag finds the reason too.
+        self.detached.store(true, Ordering::SeqCst);
+        first
+    }
 }
 
 /// The most resize items one channel may hold untaken.
@@ -132,6 +151,7 @@ impl ChannelCore {
             budget: config.budget(),
             resizes: AtomicUsize::new(0),
             detached: AtomicBool::new(false),
+            end: Mutex::new(None),
         });
         (
             ChannelCore {
@@ -173,6 +193,35 @@ impl ChannelHandle {
             return Err(Error::new(ErrorKind::Closed, "the channel was detached"));
         }
         self.conn.shared().send_frame(self.id, kind, payload)
+    }
+
+    /// Why the channel ended, once it has (the core closed it, the connection dropped, or a side detached it).
+    pub fn ended(&self) -> Option<ChannelEnd> {
+        self.flow
+            .end
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Sends bytes to the program as one unit: split into frames that are queued together or not at all.
+    ///
+    /// # Parameters
+    /// - `kind`: the frame kind (`DATA` or `AUTOMATIC_INPUT`).
+    /// - `bytes`: the bytes; an empty slice sends nothing.
+    ///
+    /// # Errors
+    /// `Closed` when the channel was detached or the connection ended, `LimitExceeded` when the writer queue cannot
+    /// take all of it; nothing is queued then.
+    // TEST:herdr_attach[a_full_queue_is_an_error_and_nothing_is_split]
+    pub(crate) fn send_whole(&self, kind: u8, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if self.flow.detached.load(Ordering::SeqCst) {
+            return Err(Error::new(ErrorKind::Closed, "the channel was detached"));
+        }
+        self.conn.shared().send_frames(self.id, kind, bytes)
     }
 
     /// Sends bytes to the program (typed input).
@@ -276,7 +325,7 @@ impl ChannelHandle {
     /// Ends the channel from this side: the core is told with an empty CLOSE frame and nothing more is delivered.
     /// Doing it twice does nothing.
     pub fn detach(&self) {
-        if self.flow.detached.swap(true, Ordering::SeqCst) {
+        if !self.flow.finish(&ChannelEnd::Detached) {
             return;
         }
         self.conn.shared().remove_channel(self.id);

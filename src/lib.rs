@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod attachment;
 pub mod backend;
 pub mod cancel;
 pub mod change;
@@ -16,11 +17,17 @@ pub mod fixture;
 pub mod herdr;
 pub mod limits;
 pub mod model;
+pub mod stream;
 pub mod transport;
 
+pub use attachment::{Attachment, AttachmentControl, AttachmentHandle, ItemSource};
 pub use backend::Backend;
 pub use cancel::{CallOptions, CancelToken};
 pub use error::{ActionRequired, Error, ErrorKind};
 pub use fixture::FixtureBackend;
 pub use limits::{LimitKind, Limits};
 pub use model::*;
+pub use stream::{
+    AckMode, AttachMode, AttachOptions, AttachmentCounters, AutomaticOutcome, DisplayFacts,
+    EndReason, Input, InputError, ResizeOutcome, Restore, RestoreFormat, StreamItem, Ticket,
+};
