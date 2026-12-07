@@ -10,6 +10,13 @@ readme = "README.md"
 license = "Apache-2.0"
 publish = false
 
+[dependencies]
+# The unified model is serialized as JSON (design decision D6).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
 # Keep this crate rooted here, even when it is nested in another Cargo workspace.
+# `bench` is the command-line tool of design decision D1; the library never depends on it.
 [workspace]
 resolver = "3"
+members = ["bench"]

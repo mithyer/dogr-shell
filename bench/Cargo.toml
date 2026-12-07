@@ -1,0 +1,21 @@
+# The command-line tool built on the library (design decision D1). It carries the
+# command-line dependencies so that the library itself stays free of them.
+[package]
+name = "dogr-shell-bench"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+description = "Command-line tool that shows and measures terminal backends through dogr-shell."
+repository = "https://github.com/mithyer/dogr-shell"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "dogr-shell-bench"
+path = "src/main.rs"
+
+[dependencies]
+dogr-shell = { path = ".." }
+clap = { version = "4", features = ["derive"] }
+serde = "1"
+serde_json = "1"

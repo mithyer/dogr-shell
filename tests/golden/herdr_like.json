@@ -1,0 +1,361 @@
+{
+  "schema": "dogr-shell.world/1",
+  "epoch": 1,
+  "seq": 1,
+  "backend": {
+    "kind": "herdr",
+    "version": "0.0.0-fixture",
+    "generation": 1,
+    "capabilities": [
+      {
+        "capability": "terminal_attach",
+        "scope": "connection"
+      },
+      {
+        "capability": "binary_input",
+        "scope": "connection"
+      },
+      {
+        "capability": "observe_only",
+        "scope": "connection"
+      },
+      {
+        "capability": "documents",
+        "scope": "connection"
+      },
+      {
+        "capability": "machine_admin",
+        "scope": "connection"
+      },
+      {
+        "capability": "machine_exec",
+        "scope": "connection"
+      },
+      {
+        "capability": "terminal_admin",
+        "scope": "connection"
+      },
+      {
+        "capability": "agent_status",
+        "scope": "connection"
+      },
+      {
+        "capability": "file_transfer",
+        "scope": "connection"
+      },
+      {
+        "capability": "automatic_replies",
+        "scope": "attachment"
+      },
+      {
+        "capability": "resize_notifications",
+        "scope": "attachment"
+      },
+      {
+        "capability": "machine_exec",
+        "scope": {
+          "machine": {
+            "connection": "local",
+            "machine": "core-bbbb"
+          }
+        }
+      }
+    ]
+  },
+  "machines": [
+    {
+      "id": {
+        "connection": "local",
+        "machine": "core-aaaa"
+      },
+      "name": "studio",
+      "origin": "host",
+      "link": "connected",
+      "version": "0.0.0-fixture",
+      "temporary": false,
+      "workspaces": [
+        {
+          "id": {
+            "machine": {
+              "connection": "local",
+              "machine": "core-aaaa"
+            },
+            "native": "herdr-core"
+          },
+          "label": "herdr-core",
+          "implicit": true,
+          "tabs": [
+            {
+              "id": {
+                "workspace": {
+                  "machine": {
+                    "connection": "local",
+                    "machine": "core-aaaa"
+                  },
+                  "native": "herdr-core"
+                },
+                "native": "herdr-core.1"
+              },
+              "label": "herdr-core.1",
+              "panes": [
+                {
+                  "id": {
+                    "machine": {
+                      "connection": "local",
+                      "machine": "core-aaaa"
+                    },
+                    "native": "t1"
+                  },
+                  "cwd": "/work",
+                  "foreground": {
+                    "name": "zsh",
+                    "argv": [
+                      "-zsh"
+                    ],
+                    "cwd": "/work",
+                    "pid": 1001
+                  },
+                  "activity": {
+                    "state": "idle",
+                    "failed": false
+                  },
+                  "size": {
+                    "cols": 80,
+                    "rows": 24
+                  },
+                  "size_owner": "unknown"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": {
+            "machine": {
+              "connection": "local",
+              "machine": "core-aaaa"
+            },
+            "native": "demo"
+          },
+          "name": "demo",
+          "label": "demo",
+          "implicit": false,
+          "folder": "/work/demo",
+          "tabs": [
+            {
+              "id": {
+                "workspace": {
+                  "machine": {
+                    "connection": "local",
+                    "machine": "core-aaaa"
+                  },
+                  "native": "demo"
+                },
+                "native": "main"
+              },
+              "name": "main",
+              "label": "main",
+              "panes": [
+                {
+                  "id": {
+                    "machine": {
+                      "connection": "local",
+                      "machine": "core-aaaa"
+                    },
+                    "native": "t2"
+                  },
+                  "name": "builder",
+                  "title": "building the demo",
+                  "cwd": "/work/demo",
+                  "program": "agent-x",
+                  "activity": {
+                    "state": "working",
+                    "failed": false,
+                    "since": 1700000000000
+                  },
+                  "size": {
+                    "cols": 80,
+                    "rows": 24
+                  },
+                  "size_owner": "me",
+                  "labels": {
+                    "herdr.space": "demo",
+                    "herdr.tab": "main"
+                  }
+                }
+              ]
+            },
+            {
+              "id": {
+                "workspace": {
+                  "machine": {
+                    "connection": "local",
+                    "machine": "core-aaaa"
+                  },
+                  "native": "demo"
+                },
+                "native": "logs"
+              },
+              "name": "logs",
+              "label": "logs",
+              "panes": [
+                {
+                  "id": {
+                    "machine": {
+                      "connection": "local",
+                      "machine": "core-aaaa"
+                    },
+                    "native": "t3"
+                  },
+                  "cwd": "/work/demo",
+                  "activity": {
+                    "state": "idle",
+                    "failed": false
+                  },
+                  "size": {
+                    "cols": 80,
+                    "rows": 24
+                  },
+                  "size_owner": "unknown",
+                  "labels": {
+                    "dogr.float": "",
+                    "herdr.space": "demo",
+                    "herdr.tab": "logs"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "unplaced": [
+        {
+          "id": {
+            "machine": {
+              "connection": "local",
+              "machine": "core-aaaa"
+            },
+            "native": "t9"
+          },
+          "title": "quick command",
+          "activity": {
+            "state": "done",
+            "failed": false
+          },
+          "size": {
+            "cols": 80,
+            "rows": 24
+          },
+          "size_owner": "unknown",
+          "exited": {
+            "exit_code": 0
+          },
+          "labels": {
+            "dogr.float": "1"
+          }
+        }
+      ]
+    },
+    {
+      "id": {
+        "connection": "local",
+        "machine": "core-bbbb"
+      },
+      "name": "box",
+      "host": "box.example.invalid",
+      "origin": "proxied",
+      "route": {
+        "target": "box.example.invalid",
+        "kind": "ssh"
+      },
+      "link": "connected",
+      "version": "0.0.0-fixture",
+      "temporary": false,
+      "workspaces": [
+        {
+          "id": {
+            "machine": {
+              "connection": "local",
+              "machine": "core-bbbb"
+            },
+            "native": "herdr-core"
+          },
+          "label": "herdr-core",
+          "implicit": true,
+          "tabs": [
+            {
+              "id": {
+                "workspace": {
+                  "machine": {
+                    "connection": "local",
+                    "machine": "core-bbbb"
+                  },
+                  "native": "herdr-core"
+                },
+                "native": "herdr-core.1"
+              },
+              "label": "herdr-core.1",
+              "panes": [
+                {
+                  "id": {
+                    "machine": {
+                      "connection": "local",
+                      "machine": "core-bbbb"
+                    },
+                    "native": "box/t7"
+                  },
+                  "cwd": "/srv",
+                  "activity": {
+                    "state": "blocked",
+                    "failed": true
+                  },
+                  "size": {
+                    "cols": 80,
+                    "rows": 24
+                  },
+                  "size_owner": "unknown"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "unplaced": []
+    },
+    {
+      "id": {
+        "connection": "local",
+        "machine": "core-cccc"
+      },
+      "name": "far",
+      "host": "far.example.invalid",
+      "origin": "proxied",
+      "route": {
+        "target": "far.example.invalid",
+        "kind": "ssh"
+      },
+      "link": "needs_login",
+      "link_detail": "login required",
+      "temporary": false,
+      "workspaces": [],
+      "unplaced": []
+    },
+    {
+      "id": {
+        "connection": "local",
+        "machine": "core-dddd"
+      },
+      "name": "off",
+      "origin": "proxied",
+      "route": {
+        "target": "tunnel-command --to off",
+        "kind": "command"
+      },
+      "link": "unreachable",
+      "link_detail": "connection refused",
+      "temporary": true,
+      "workspaces": [],
+      "unplaced": []
+    }
+  ]
+}

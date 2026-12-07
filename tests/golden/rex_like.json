@@ -1,0 +1,216 @@
+{
+  "schema": "dogr-shell.world/1",
+  "epoch": 1,
+  "seq": 7,
+  "backend": {
+    "kind": "rex",
+    "version": "0.0.0-fixture",
+    "revision": 19,
+    "capabilities": [
+      {
+        "capability": "terminal_attach",
+        "scope": "connection"
+      },
+      {
+        "capability": "restore_snapshot",
+        "scope": "connection"
+      },
+      {
+        "capability": "observe_only",
+        "scope": "connection"
+      },
+      {
+        "capability": "stream_resume",
+        "scope": "connection"
+      },
+      {
+        "capability": "resize_notifications",
+        "scope": "connection"
+      },
+      {
+        "capability": "layout_server_owned",
+        "scope": "connection"
+      },
+      {
+        "capability": "agent_status",
+        "scope": "connection"
+      },
+      {
+        "capability": "file_transfer",
+        "scope": "connection"
+      }
+    ]
+  },
+  "machines": [
+    {
+      "id": {
+        "connection": "rex-local",
+        "machine": "rex-server-1"
+      },
+      "name": "studio",
+      "origin": "host",
+      "link": "connected",
+      "version": "0.0.0-fixture",
+      "temporary": false,
+      "workspaces": [
+        {
+          "id": {
+            "machine": {
+              "connection": "rex-local",
+              "machine": "rex-server-1"
+            },
+            "native": "session:s1"
+          },
+          "name": "main",
+          "label": "main",
+          "implicit": false,
+          "tabs": [
+            {
+              "id": {
+                "workspace": {
+                  "machine": {
+                    "connection": "rex-local",
+                    "machine": "rex-server-1"
+                  },
+                  "native": "session:s1"
+                },
+                "native": "window:w1"
+              },
+              "label": "window 1",
+              "panes": [
+                {
+                  "id": {
+                    "machine": {
+                      "connection": "rex-local",
+                      "machine": "rex-server-1"
+                    },
+                    "native": "block:b1"
+                  },
+                  "activity": {
+                    "state": "working",
+                    "failed": false
+                  },
+                  "size": {
+                    "cols": 80,
+                    "rows": 24
+                  },
+                  "size_owner": "unknown"
+                },
+                {
+                  "id": {
+                    "machine": {
+                      "connection": "rex-local",
+                      "machine": "rex-server-1"
+                    },
+                    "native": "block:b2"
+                  },
+                  "cwd": "/work",
+                  "activity": {
+                    "state": "idle",
+                    "failed": false
+                  },
+                  "size": {
+                    "cols": 80,
+                    "rows": 24
+                  },
+                  "size_owner": "unknown"
+                },
+                {
+                  "id": {
+                    "machine": {
+                      "connection": "rex-local",
+                      "machine": "rex-server-1"
+                    },
+                    "native": "block:b3"
+                  },
+                  "activity": {
+                    "state": "idle",
+                    "failed": false
+                  },
+                  "size": {
+                    "cols": 60,
+                    "rows": 12
+                  },
+                  "size_owner": "unknown"
+                }
+              ],
+              "layout": {
+                "layers": [
+                  {
+                    "kind": "tiled",
+                    "minimized": false,
+                    "tree": {
+                      "type": "split",
+                      "axis": "horizontal",
+                      "first_permille": 500,
+                      "first": {
+                        "type": "pane",
+                        "pane": {
+                          "machine": {
+                            "connection": "rex-local",
+                            "machine": "rex-server-1"
+                          },
+                          "native": "block:b1"
+                        }
+                      },
+                      "second": {
+                        "type": "pane",
+                        "pane": {
+                          "machine": {
+                            "connection": "rex-local",
+                            "machine": "rex-server-1"
+                          },
+                          "native": "block:b2"
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "kind": "floating",
+                    "minimized": false,
+                    "bounds": {
+                      "x": 600,
+                      "y": 100,
+                      "width": 300,
+                      "height": 400
+                    },
+                    "tree": {
+                      "type": "pane",
+                      "pane": {
+                        "machine": {
+                          "connection": "rex-local",
+                          "machine": "rex-server-1"
+                        },
+                        "native": "block:b3"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "unplaced": [
+        {
+          "id": {
+            "machine": {
+              "connection": "rex-local",
+              "machine": "rex-server-1"
+            },
+            "native": "block:b4"
+          },
+          "activity": {
+            "state": "unknown",
+            "failed": false
+          },
+          "size": {
+            "cols": 80,
+            "rows": 24
+          },
+          "size_owner": "unknown"
+        }
+      ]
+    }
+  ]
+}
