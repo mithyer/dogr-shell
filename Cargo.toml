@@ -9,3 +9,7 @@ repository = "https://github.com/mithyer/dogr-shell"
 readme = "README.md"
 license = "Apache-2.0"
 publish = false
+
+# Keep this crate rooted here, even when it is nested in another Cargo workspace.
+[workspace]
+resolver = "3"
