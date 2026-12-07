@@ -1,0 +1,11 @@
+# A standalone library; the desktop application is not required to build it.
+[package]
+name = "dogr-shell"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+description = "A Rust library for terminal session backends, starting with herdr-core and Rex."
+repository = "https://github.com/mithyer/dogr-shell"
+readme = "README.md"
+license = "Apache-2.0"
+publish = false
