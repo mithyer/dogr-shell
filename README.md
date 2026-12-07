@@ -16,6 +16,10 @@ The goal is to let Dogr use the same machine, workspace, tab, and pane model wit
 The first integration check will attach to a local Rex terminal, restore its initial Ghostty snapshot,
 follow live output, and verify input and resize behavior. The client remains responsible for terminal rendering.
 
+## Design
+
+The design draft, decisions, unified model, output format and benchmark plan are in [docs/design.md](docs/design.md).
+
 ## Development
 
 The pinned Rust toolchain is declared in `rust-toolchain.toml`. The library builds on its own; it does not require a Dogr Desktop checkout.

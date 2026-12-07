@@ -1,0 +1,901 @@
+# Dogr Shell design
+
+Status: design draft, revision 4, 2026-12-07. Revision 2 answered an independent review (2 blockers, 16 major, 3 minor
+findings). Revision 3 merged three source audits of the desktop's current code (world model, services and
+lifecycle, terminal stream and input) and listed seven proposals; revision 4 records that the owner accepted all of
+them as D12 to D18. The audit findings that are not decisions are open questions (section 15) or milestone gates
+(section 14).
+Nothing described here is implemented yet; the crate is still a skeleton. Facts are marked **verified** (read in
+documentation or source, with the source named) or **unverified** (an assumption that a fixture or a live check must
+settle before code depends on it).
+
+## 1. Purpose
+
+Dogr Shell lets one client (Dogr Desktop) work with different terminal backends through one model and one
+output format, and lets us measure the backends against each other.
+
+| Goal | What it means |
+|---|---|
+| G1. One interface for the UI | When a machine is created, the person picks a backend (first herdr-core, then Rex). Everything above Dogr Shell sees the same machines, workspaces, tabs, panes, terminal stream and input API. The UI never branches on the backend's name; it reads the backend's information and its capabilities. |
+| G2. Comparable performance | A command-line tool built on the same library measures each backend through the same code path, so the numbers can be compared. |
+
+Non-goals: rendering, terminal emulation, desktop UI, machine configuration storage, installing backends, and
+Dogr-specific policy (agent names and icons, floating-window rules, the contents of Dogr's own documents).
+The client stays responsible for drawing a terminal.
+
+## 2. Decisions
+
+All decisions of 2026-12-07 (owner). D11 was added after the first review; D12 to D18 come from the second audit round (revision 3) and were accepted by the owner as recommended. "Recommended" means the owner accepted the recommendation.
+
+| # | Decision | Reason | Cost |
+|---|---|---|---|
+| D1 | **Workspace of two crates**: the library `dogr-shell` and a benchmark tool `dogr-shell-bench`. | The library stays free of command-line dependencies; both consumers share the same types, and the tool's JSON is the library's own types serialized. | AGENTS.md commit commands must change to `--workspace` when the second crate lands. |
+| D2 | **Input is bytes plus paste**: `Input::Bytes` and `Input::Paste`. Automatic terminal replies have their own call (section 6.3). | `Paste` lets Rex use its own paste event so the server applies bracketed paste by its own terminal modes. | The herdr adapter cannot know terminal modes, so a paste carries a hint from the client's terminal state. Rex limits `Bytes` (D11). |
+| D3 | **World updates are whole snapshots with an epoch and a sequence number**, published through a latest-wins slot. | Matches how the desktop already consumes the world; simple to test and to serialize; a slow consumer cannot make the adapter queue worlds. | More data than diffs on large worlds; the adapter must coalesce events. |
+| D4 | **The herdr-core connection moves from `dogr-hc` into `dogr-shell`** (framing, JSON-RPC, terminal streams, world mapping, the generic document and machine services). `dogr-hc` keeps what is not connection code and uses `dogr-shell` for the connection (section 9). | One implementation of the connection for the desktop and for the benchmark. | A larger first migration. Copied code keeps its license headers and gets a `NOTICE` entry **in this repository**, because the notice in the private parent does not travel with a public library (Apache-2.0). |
+| D5 | **Rex milestone 1 is local plus SSH.** | Local proves the protocol and snapshot handling; SSH is how most people reach a Rex machine (Rex's own recommendation). | A slower first milestone than local only. |
+| D6 | **One set of Rust types, serialized as JSON** is the unified output, in process and on the command line. | One source of truth; golden fixtures check raw backend data against the unified JSON. | Types need a stable, versioned serde shape from the start. |
+| D7 | **Initial terminal state is a stream item** (`Restore`), not hidden in output bytes. One attachment has at most one `Restore`; a new initial state means a new attachment (section 6.1). | Rex starts a data stream with a Ghostty snapshot, herdr with plain VT bytes; one ordered item stream keeps resize and theme messages in order. | The client needs an "init from snapshot" entry in its terminal code. |
+| D8 | **Rex is spoken directly over its WebSocket protocol.** The `rex` command is used only to find a remote server's socket and to install. | The protocol is public and self-describing (section 10); a wrapper process in the hot path would distort measurements. | We implement and maintain a protocol client. |
+| D9 | **herdr-core locally connects to the core's Unix socket**, not through a child `hc connect`. The endpoint rules and the "start the core if nobody listens" policy are specified in section 8. Remote machines are still reached by the core itself. | One hop fewer; the benchmark must use equal hop counts. | We must copy the core's endpoint rules and keep them in step; starting a core is a policy the caller chooses. |
+| D10 | **No async runtime**: threads and channels, as `dogr-hc` does today. | The desktop uses GPUI's executor; a second runtime would be a dependency only for this crate. | Blocking WebSocket client, manual timeouts; ownership and cancellation rules must be explicit (section 7). |
+| D11 | **Rex accepts `Input::Bytes` only when the bytes are valid UTF-8.** Anything else fails with `InputError::Unsupported`; the capability `BinaryInput` is absent for Rex and present for herdr-core. No lossy conversion, no buffering of a partial sequence. A binary-safe route was searched for in the documentation and not found (section 10); the question stays open (Q9) until the server's own method schemas can be read. | Rex's control channel is text-only: a binary message closes the connection (1003) and invalid UTF-8 text closes it (1007), and `terminal.write` takes a JSON string. Pretending to carry arbitrary bytes would corrupt input silently. | Legacy X10 mouse reports cannot be sent once the column or row is 96 or more (the coordinate byte is the value plus 32, so it reaches 0x80); the extended mouse formats are ASCII or valid UTF-8 and are fine. The client must send whole UTF-8 sequences in one `Input::Bytes`. |
+| D12 | **Credit and queue space come back when the consumer acknowledges bytes it has processed** (`Attachment::acknowledge`). `AckMode::OnTake` (default, used by the benchmark) acknowledges when an item is taken; `AckMode::Explicit` (the desktop) acknowledges after its terminal parser has consumed the bytes. One in-flight byte budget bounds queued plus unacknowledged bytes (section 6.5). | The desktop's renderer keeps its own backlog and returns credit only after parsing. "Return credit when an item is taken" would let that backlog grow without a limit and would change what a 32 MiB burst does. | The desktop makes one more call. A consumer in `Explicit` mode that forgets to acknowledge stalls its stream. Alternative not chosen: keep "on take" only and let the desktop bound its own backlog; simpler API, but the library can no longer promise a bound. |
+| D13 | **A bounded, ordered change channel next to the latest-world slot** (`WorldWatch::changes()`): per-pane activity transitions, with `Gap` and `Resync` markers, and a `WatchState` (Live, Resyncing, Ended). | The desktop's memory of "finished but not yet seen" needs the Working-to-Done transition; a newest-only slot can skip it (a queued Working that becomes Done again before the consumer looks). Today every queued world is applied. | A second consumer path and a defined overflow rule. Alternative not chosen: a bounded queue of whole worlds; simpler to explain, but more copying and memory on large worlds. |
+| D14 | **One typed error**: kind, backend code, the backend's own kind text, a safe message and an optional `ActionRequired` reason (section 7.2). | Callers branch on nine concrete herdr reasons (login needed, host key, name taken, ...) and retry a compare-and-set only on a conflict. Coarse kinds would lose the help text the machine-add page shows. | A wider public enum that has to stay stable. |
+| D15 | **Input has a ticket**: `send` returns a `Ticket` when the input is accepted into the queue; a failure after acceptance arrives as `StreamItem::InputFailed`. Nothing is replayed. | Today input is fire-and-forget over one unbounded queue; an accepted input can still fail later (lost connection, closed attachment). Without a ticket the client cannot tell. | A new stream item and bookkeeping. Alternative not chosen: report only `Full` and `Unsupported` at once and end the attachment on any later failure; simpler, but a lost keystroke is invisible. |
+| D16 | **The caller owns reconnecting.** A herdr connection never reconnects by itself (as today); it reports `Connection::state()` and ends visibly. A new connection has a new `epoch`, and attachments get new generations. Rex continues a stream inside the adapter only when it can resume the exact byte stream. | Keeps backoff and the offline display with the app, which already shows offline machines; no hidden state in the library. | Every caller writes a reconnect loop; a helper can be added later. |
+| D17 | **An explicit `EndpointContext`** (session name plus an environment map given by the caller; `from_process_env()` is a separate, explicit call) instead of reading the process environment inside the library (section 8). | Today a scratch test session sets only four `XDG_*` variables. With the rule "`HC_SOCKET` wins", an inherited `HC_SOCKET` would send an isolated test to the owner's real core. | The desktop passes its environment once at startup. |
+| D18 | **A `TerminalAdmin` capability** (`run`, `kill`, `set_labels`), herdr-core only for now, and `FileTransfer::put_file` (section 9.1). | The desktop starts, kills and labels terminals and uploads files today; the draft had no operation for them, so the desktop could not move onto the library. | Rex starts blocks through its session methods; how to unify that with layout editing is Q1, so Rex has no `TerminalAdmin` yet. |
+
+## 3. Packaging
+
+```text
+dogr-shell/
+  Cargo.toml            # package `dogr-shell` (the library) and [workspace] members = ["bench"]
+  NOTICE                # attribution for code adapted from Apache-2.0 projects
+  src/
+    lib.rs
+    model/              # ids, world, capabilities, backend info (serde types, no I/O)
+    stream.rs           # StreamItem, Input, AttachOptions, errors
+    backend.rs          # the Backend trait and the connection description
+    transport/          # unix socket, child stdio, tcp+tls, ssh forward (byte streams only)
+    herdr/              # frames, JSON-RPC, world mapping, terminal stream, documents, machines
+    rex/                # control socket, data socket, APC filter, snapshot boundary, world mapping
+  tests/fixtures/       # synthetic wire transcripts and their golden unified JSON
+  bench/                # package `dogr-shell-bench` (binary `dogr-shell-bench`) and its probe program
+  docs/design.md
+```
+
+- The library root stays `dogr-shell` so a path dependency keeps working. The root `Cargo.toml` keeps its own
+  `[workspace]` section (the crate must still build when nested in another workspace) and gains `members`.
+- Backends sit behind cargo features `herdr` and `rex`, both on by default. The bench crate enables both. Features
+  decide which adapters exist; what a running server can do is discovered at run time (section 4.2).
+- The library must not depend on the private Dogr Desktop repository or on a UI toolkit. Things the desktop
+  customizes (for example how a child process is spawned on each OS) are injected through a small `Spawner`
+  trait with a plain `std::process::Command` default.
+- Why not a long-running daemon: an extra IPC hop would pollute the measurements and defeat the point of G2.
+
+## 4. Layers
+
+```text
+  desktop / bench
+        |  unified types (model, StreamItem, Input)         <- the only API the UI sees
+  +-----+-------------------------------+
+  | Backend trait: herdr adapter | rex adapter |            protocol + mapping + reconnect policy
+  +-----+-------------------------------+
+        |  duplex byte stream
+  Transport: unix socket | child stdio | tcp+tls | ssh forward
+```
+
+Backends and transports are separate on purpose: a protocol is spoken over any duplex byte stream.
+The desktop's "add machine" flow therefore chooses a backend and a connection method separately.
+
+### 4.1 Three different things
+
+| Thing | Meaning | herdr-core | Rex |
+|---|---|---|---|
+| Address-book entry | An address the backend knows about. It is not connected by itself. | A machine in `machine.list` that is not connected | A host in the home server's host list |
+| Connection | One endpoint this library dialed, with its own `BackendInfo`, epoch and threads. | One core (socket, or `hc connect` stdio) | One Rex server (Unix socket, SSH-forwarded socket, TLS) |
+| Machine | A participant in a `World` that has terminals. | The core itself, and machines it reached for us (their terminals are named like `box/t7`) | The server of a connection |
+
+Each `Connection` publishes its own `World`. Aggregating several connections into one list is the caller's job in
+milestones M1 to M4; every id carries a `ConnectionId`, so merging is a plain concatenation. **Unverified:**
+whether a Rex home server proxies terminals of the hosts in its list, or the client must open a second connection to
+each host (Q2). Until that is known the Rex adapter treats a host-list entry as an address-book entry only.
+
+### 4.2 Backend information and capabilities
+
+```rust
+/// Which kind of backend a connection talks to.
+pub enum BackendKind { Herdr, Rex }
+
+/// What a connected backend is, as read from the backend itself during the handshake.
+pub struct BackendInfo {
+    /// The backend kind.
+    pub kind: BackendKind,
+    /// The backend's own version text (herdr-core version, Rex server version).
+    pub version: String,
+    /// The protocol generation or major line, when the backend has one (herdr-core's generation).
+    pub generation: Option<u32>,
+    /// The negotiated protocol revision, when the backend has one (Rex `api_revision`).
+    pub revision: Option<u32>,
+    /// What this connection can do, each with the scope it was confirmed for.
+    pub capabilities: Vec<ScopedCapability>,
+}
+
+/// A capability and the level at which the backend confirmed it.
+pub struct ScopedCapability { pub capability: Capability, pub scope: CapabilityScope }
+
+/// Where a capability was confirmed: the whole connection, one machine, or one attachment.
+pub enum CapabilityScope { Connection, Machine(ScopedMachineId), Attachment }
+```
+
+Discovery happens at run time, never from cargo features: herdr-core from its `hello` reply (generation, version,
+advertised methods and features) and, for path-dependent features, again from each `terminal.attach` reply; Rex
+from `welcome` (negotiated revision, features) and, where needed, from the method and creator listings
+(`help.all`, `block_creator.list`). A capability confirmed only for an attachment (for example herdr's
+`automatic_input` and `resize_notifications`, which a relay may lose on reconnect) is reported with scope
+`Attachment` and is withdrawn when the attachment ends.
+
+| Capability | herdr-core | Rex | Meaning |
+|---|---|---|---|
+| `TerminalAttach` | yes | yes | Live terminal stream with input and resize. |
+| `RestoreSnapshot` | no | yes | The stream begins with a `Restore` item. |
+| `BinaryInput` | yes | no (D11) | `Input::Bytes` may hold any bytes. |
+| `AutomaticReplies` | yes, confirmed per attachment | unverified policy (Q11) | The client's automatic terminal replies reach the program. |
+| `ResizeNotifications` | optional, per attachment | yes (APC `resize`) | Effective size changes arrive in order with output. |
+| `StreamResume` | no | yes (token plus exact byte count, 60 s) | A lost stream can continue without a new snapshot. |
+| `ObserveOnly` | yes (`observe` viewer) | yes (viewer that owns nothing) | Attach without driving the terminal size. |
+| `LayoutServerOwned` | no | yes | The backend owns splits; with herdr-core the client keeps its own layout document. |
+| `Documents` | yes (`doc.get`, `doc.set` with a version check) | no | Opaque named JSON documents with compare-and-set. |
+| `MachineAdmin` | yes (`machine.add`, `machine.rm`, `machine.connect`) | no | Add, remove and connect machines. |
+| `MachineExec` | yes (`machine.exec`) | no | Run a command on the machine and read the result. |
+| `TerminalAdmin` | yes (`terminal.run`, `terminal.kill`, `terminal.label`) | not yet (Q1) | Start, close and label terminals (D18). |
+| `AgentStatus` | yes (events) | partial (`program_status`) | Idle, working, blocked, done. |
+| `FileTransfer` | yes (upload methods) | yes (`upload_begin`, `download_begin`) | Move files to and from the machine. |
+
+The table is **verified** from the herdr-core schema notes and Rex's API reference as documented today; it states
+documented support, not a guarantee about every installed server. The capability names are a proposal.
+
+## 5. Unified model
+
+### 5.1 Identity
+
+```rust
+/// Chosen by the caller; opaque to the library.
+pub struct ConnectionId(String);
+/// A machine's identity inside one connection; never an editable display name.
+pub struct MachineId(String);
+/// A machine anywhere: the connection it was read from plus its id there. Every reference to a machine uses this.
+pub struct ScopedMachineId { pub connection: ConnectionId, pub machine: MachineId }
+/// Where an object lives plus the backend's own text for it.
+pub struct ObjectId { pub machine: ScopedMachineId, pub native: String }
+// WorkspaceId and PaneId wrap ObjectId so kinds cannot be mixed up.
+/// A tab's native id is unique only inside its workspace (herdr-core: `herdr-core.1`), so the id carries the workspace.
+pub struct TabId { pub workspace: WorkspaceId, pub native: String }
+```
+
+- herdr-core reuses native ids across machines (every machine has a workspace `herdr-core` and a tab
+  `herdr-core.1` for terminals without labels), so a native id alone is never unique; `machine` is part of every id.
+- `MachineId` for herdr-core is the core's persistent id (the one remote routing accepts), not its name, because
+  names can be reused by another machine. For Rex the stable server identity is **unverified** (Q12); until it is
+  found the id is derived from the endpoint and documented as unstable across moves.
+- Ids keep the backend's own text in `native` (`t7`, `block:<uuid>`), which is also what routing needs.
+- Stability: ids survive reconnects as far as the backend's native ids do (Rex ids are never reused; herdr terminal
+  ids belong to one core process run and are unverified across a core restart, which is why `epoch` exists).
+- `ConnectionId` is stable for the caller's own bookkeeping; `epoch` marks one incarnation of the source. After an
+  epoch change a native id such as `t7` may name a different terminal, so any cache keyed by native ids is dropped
+  on an epoch change, and a preference that must outlive it is keyed by something stable (a machine's persistent id,
+  or the caller's own key), never by a terminal id.
+- The library never asks a caller to parse an id or to look for a `/` in one. Where a caller needs to know whether a
+  machine is the connection's own host, it reads `Machine.origin` (section 5.2).
+
+### 5.2 Types
+
+```text
+World     { epoch, seq, backend: BackendInfo, machines: [Machine] }
+Machine   { id: ScopedMachineId, name, host?, origin: Host | Proxied, route?: Route, link: LinkState,
+            link_detail?, version?, temporary, workspaces: [Workspace], unplaced: [Pane] }
+Route     { target, kind: Ssh | Command | Other(text) }
+Workspace { id, name?, label, implicit, folder?, tabs: [Tab] }
+Tab       { id: TabId, name?, label, panes: [Pane], layout?: Layout }
+Pane      { id, name?, title?, cwd?, program?, foreground?, activity: Activity,
+            size?, size_owner, exited?, labels: {text: text} }
+Activity  { state: Idle | Working | Blocked | Done | Unknown, failed: bool, since?: timestamp }
+LinkState { Connected | Connecting | NeedsLogin | Unreachable | Other(text) }
+Layout    { layers: [Layer] }       Layer { kind: Tiled | Floating, minimized, zoomed?, bounds?, tree? }
+```
+
+Why these fields: they are what the desktop reads today from `dogr-hc`'s world code (the agent word and its status,
+the failed flag, the user-given name versus the printed title, the working folder, the foreground process, the age,
+the grid size, the machine's link state and the core's own words for why it is not connected). Notes:
+
+- `program` is the application name the program itself reported (herdr: `status.app`), exactly as reported, not
+  normalized through any alias table. `foreground` is the foreground process (name, argv, cwd, pid) where the backend
+  gives it, and is independent of `program`. Resolving an agent name or icon stays in the desktop (the agent list and
+  aliases are Dogr policy); because the two fields are separate, the desktop can keep its present rule (a reported
+  program wins, and an unknown reported program does not fall back to the foreground process). Unknown values are
+  `None`, never invented.
+- `Activity.state` is the backend's state as reported, mapped to the enum. Whether a state counts for a given pane
+  (the desktop trusts it today only for a recognized reported program) is the client's policy.
+- `name` is set only when the backend's own document names the object. `label` is the effective display text: the
+  name when there is one, else a text the adapter derives (for herdr-core: the `where` component, then the first
+  pane's folder name or an ordinal; the exact rules are fixture-checked). A client tells "named by a person" from
+  "derived" by `name.is_some()`.
+- `Workspace.implicit` is true for a group the adapter made because a terminal lacks a grouping label (herdr-core:
+  the workspace `herdr-core`). A client must not recognize it by comparing id text.
+- `Machine.origin` is `Host` for the machine the connection itself runs on and `Proxied` for a machine the
+  connection's host reaches (herdr-core: added with `machine.add`). Whether a machine is local is never inferred from
+  its name or host. `Machine.route` gives the target and kind of a proxied machine (`Ssh`, `Command`, `Other`);
+  `link_detail` is only the reason a link is down and never a route.
+- `LinkState::Other(text)` is a state this library does not know. A client must not read it as "away" or "broken".
+- `cwd` is the effective current directory: the foreground process's directory when it is not empty, else the
+  directory the terminal started in. `size` is `None` when the backend reports no grid (a zero is not a size).
+- Projection rules of the herdr adapter, fixture-checked: panes appear in the core's terminal order inside their
+  tab; only live terminals become panes; a terminal that lacks either grouping label goes to the implicit workspace,
+  which is listed last; tabs follow the layout document's order and then unknown tabs in terminal order; empty
+  groups that exist only in the document are not listed. Workspaces and tabs are recomputed whenever labels or the
+  document change.
+- `Activity.since` is a time in milliseconds since the Unix epoch: when the program last reported its state, else
+  when the terminal was created, else `None` (the desktop's old convention of 0 for "unknown" is not carried over; an
+  absent value means unknown and `null` has no second meaning). `failed` is the backend's error state, which the
+  state enum shows as `Blocked`. Rex's `program_status` words are mapped to the same enum; whether Rex "waiting" is
+  `Blocked` is **unverified** (Q10).
+- `labels` are the backend's raw labels. The herdr adapter itself reads the labels `herdr.space` and `herdr.tab`
+  and the layout document `herdr-app` to build workspaces and tabs, as `dogr-hc` and Collie do today.
+  Other labels, such as Dogr's own float label, are left for the desktop's policy.
+- `unplaced` holds panes that exist but are in no tab: Rex blocks that are detached (`session.list_blocks`, absent
+  from `session.view`), and herdr-core terminals carrying a label that the caller named in the adapter options
+  (`unplaced_label`; the desktop passes its float label, the library does not know it). A label counts only when its
+  text is not empty; a key with an empty value is an ordinary pane.
+- `Layout` is `None` for herdr-core. For Rex it carries the layers of a window (tiled and floating, bounds,
+  minimized and zoomed state). Reading it is enough for milestone 1; editing is open (Q1).
+- Per-machine failure and version information lives in `Machine.link`, `link_detail` and `version`; connection-level
+  information lives in `World.backend`.
+
+### 5.3 Mapping
+
+| Unified | herdr-core | Rex | Notes |
+|---|---|---|---|
+| Workspace | label `herdr.space` plus a layout document (grouping done by the client, as Collie does) | session (`session:<uuid>`) | |
+| Tab | label `herdr.tab` | window (`window:<uuid>`) | |
+| Pane | core terminal (`t7`, `box/t7`) | block (`block:<uuid>`) of a terminal flavor | |
+| Layout | none (the client's own document) | server-owned layers and splits | Asymmetric on purpose (`LayoutServerOwned`). |
+| Activity | terminal status (`idle`, `working`, `blocked`, `error`, `done`) | `program_status` | |
+
+### 5.4 Keeping the world current
+
+`epoch` changes whenever the sequence of the underlying source restarts: the connection is rebuilt, the control
+channel reconnects, or herdr-core's own process restarts (its event sequence restarts with it). `seq` rises within
+an epoch. A consumer discards a world whose `(epoch, seq)` is not newer than the one it holds; a late result from an
+older epoch is discarded by the adapter before it reaches the slot.
+
+| Step | herdr-core | Rex |
+|---|---|---|
+| Start | `events.subscribe` returns a snapshot with `seq`, then notifications | `session.bootstrap` (or attach), buffer events that arrive meanwhile, apply those with `seq` above the response's `seq` |
+| Structure changes | notifications | `session_view_changed` carries only a revision; refetch the view only when the revision is higher than the one held; ignore older ones |
+| Content changes (cwd, process, status, title) | notifications (`status`, `title`, `foreground`, `size`, ...) | **Unverified** which events or calls give them (Q10); `session.view` describes structure only |
+| Documents | document changes arrive as notifications; the adapter refreshes the document it holds | not applicable |
+| Resync triggers | `missed` (fresh snapshot), reconnect | reconnect (sequence restarts, a fresh read is required), `event_dropped`, a gap in `seq` |
+
+The world is published through a slot that keeps only the newest value; the adapter coalesces bursts so the
+consumer never needs an unbounded queue.
+
+- **Content changes wake the watcher.** A change of title, working folder, foreground process, status, size,
+  labels, a document or a machine's link publishes a new world, not only a change of structure.
+- **Transitions (D13).** A newest-only slot cannot show a Working-to-Done change that happened between two reads.
+  `WorldWatch::changes()` is a bounded, ordered channel of per-pane activity changes with the `(epoch, seq)` of the
+  world they belong to; when the consumer falls behind, the channel delivers one `Gap` marker and the client reads
+  the slot. A `Resync` marker follows every fresh snapshot.
+- **Watch state.** `WatchState` is `Live`, `Resyncing` or `Ended(reason)`, with the time of the last good read per
+  source (machine list, each document). A source that fails is shown as stale with its time, never as healthy.
+- **Documents.** A document has its own read and watch (section 9.1) so a client sees `{version, value}` for the
+  documents it named, correlated with the world by epoch; the library holds no Dogr document schema.
+
+## 6. Terminal stream
+
+### 6.1 Items and attachments
+
+An **attachment** is one stream of one terminal for one consumer. `Backend::attach(pane, size, options)` returns an
+`Attachment` with a `generation` number and an item receiver. Dropping the attachment detaches.
+
+```rust
+/// One ordered item of an attachment's stream.
+pub enum StreamItem {
+    /// The terminal's state at attach time in a backend-specific format. At most once, and only first.
+    Restore(Restore),
+    /// Program output bytes, in order.
+    Output(Vec<u8>),
+    /// The terminal's effective size changed.
+    Resize { cols: u16, rows: u16, cell_px: Option<(u16, u16)> },
+    /// The terminal's colors changed (Rex `theme` message).
+    Theme(Theme),
+    /// An accepted input failed after it was queued (D15). The ticket is the one `send` returned.
+    InputFailed { ticket: u64, error: InputError },
+    /// The program ended; the stream may stay open.
+    Exited { exit_code: Option<i32>, signal: Option<i32> },
+    /// The attachment is over; nothing follows. The reason says whether attaching again can help.
+    Ended(EndReason),
+}
+
+/// Why an attachment ended.
+pub enum EndReason {
+    /// The caller detached.
+    Detached,
+    /// The terminal is gone for good (herdr: the terminal was removed; Rex: block closed, close code 4000). Do not reattach.
+    Closed,
+    /// The backend ended the stream normally (Rex close code 1000).
+    StreamEnded,
+    /// The connection was lost and the adapter could not continue the same stream. Attaching again may work and
+    /// produces a new attachment with a new `Restore`.
+    Lost,
+    /// The consumer fell too far behind and the backend dropped the stream (Rex close code 1013). Attach again.
+    Overrun,
+    /// A configured limit was exceeded (section 7.3).
+    LimitExceeded(LimitKind),
+    /// The backend broke its protocol; the text has no secrets.
+    Protocol(String),
+}
+
+/// The initial state of a terminal.
+pub struct Restore {
+    /// How to read `bytes`.
+    pub format: RestoreFormat,
+    /// The complete encoded state.
+    pub bytes: Vec<u8>,
+}
+
+/// Formats of an initial state.
+pub enum RestoreFormat { GhosttySnapshot { version: u16 } }
+```
+
+- **Generations.** A new initial state always means a new attachment with a higher `generation`; the client resets
+  its terminal state when it opens one. The old attachment is over (`Ended`), so "at most once, and only first"
+  holds for every attachment. An optional reattach policy in `AttachOptions` may open the next attachment
+  automatically; it is the caller's choice, and the new attachment is still delivered as a new object.
+- **Invisible resumption.** The adapter continues the same attachment without any item only when it can continue
+  the byte stream exactly: Rex `RESUME` within its window. Otherwise the attachment ends with `Lost`.
+- herdr-core never emits `Restore`: its first paint is plain VT bytes at the head of the data stream (current
+  screen, optional history, status, `CSI ?9001h/l`), which is ordinary `Output`. A repaint after overrun is
+  also in-stream (it starts with CAN) and needs no item.
+- Rex emits `Restore` once, then `Output`, with Rex's APC messages turned into `Resize`, `Theme` and `Exited`
+  and removed from the output (section 6.2).
+- **Order is a contract.** Items are applied in order at the consumer's parser. `Resize`, `Theme`, `Exited` and
+  `Ended` must not overtake `Output` that the consumer has taken but not yet parsed (herdr-core sends an ordered
+  `RESIZE` frame and then an authoritative repaint). A consumer that defers parsing defers the controls with it. A
+  new generation resets the consumer's backlog, render state and input state.
+- **Ending.** `Ended` retires the attachment, not the pane. A late result from an older generation (an attach reply,
+  a reader) is discarded by the adapter. Input the client typed before a `Lost` is never replayed.
+- **Classifying a close.** herdr-core's CLOSE frame carries arbitrary JSON. The adapter maps the reasons it knows
+  through a fixture-checked table; an unrecognized payload ends as `Lost` (attaching again may work), never as
+  `Closed`, and its text (without secrets) is kept for logs.
+- **Adopting a `Restore`.** Building a terminal from a snapshot is a fallible step of the client: a bad snapshot fails
+  the attachment and never half-initializes a terminal. It runs on the thread that owns the terminal. Parser state that
+  lives outside the terminal library (input-mode watchers, synchronized-update tails, picture filters) must be
+  initialized explicitly. Replaying the terminal's history as plain output never stands in for a snapshot.
+
+### 6.2 Snapshot and APC handling (Rex)
+
+- **Snapshot boundary (verified, Ghostty `src/terminal/snapshot/main.zig` and `record.zig` at tag `vt-1.0.2`):**
+  a snapshot is a 10-byte envelope (`GHOSTSNP` plus a `u16` version) followed by records
+  `[tag u16][payload_len u32][crc32c u32][payload]`, ending with an empty record of tag 6 (`FINISH`); tag 5 is
+  `READY`, the point at which the terminal is renderable. The CRC covers the first six header bytes and the
+  payload. The adapter finds the end by walking records, without libghostty, checking lengths before allocating
+  and verifying each CRC. Everything after `FINISH` is live output.
+- **Risk (verified):** the snapshot format is documented as "work in progress ... we intended to continue to
+  break until we can promise binary compatibility". A header that walks correctly is not proof that our libghostty
+  can restore it. `Restore` carries the snapshot version, the benchmark records it, and an offline restore spike
+  (section 14, M3) runs before the Rex adapter is called usable.
+- **APC messages:** `ESC _ rex1;<nonce>;<json> ESC \`, where the nonce is the decimal nonce from `WELCOME`.
+  **A message whose nonce does not match is skipped (documented: "Skip one whose nonce doesn't match, because a
+  program printed it"); an unknown type is skipped.** The filter must handle introducers and terminators split
+  across reads and a partial message at the end of the stream.
+- **Byte accounting for resume:** the count for `RESUME` covers every raw stream byte after `WELCOME`, including the
+  snapshot and the APC bytes that the filter removes, and excludes WebSocket read-ahead that was not consumed. The
+  count is taken before filtering.
+- A later optimization: the client can paint after `READY` and take history afterwards. That needs a progressive
+  `Restore`; the first version delivers the whole snapshot (within the limits of section 7.3).
+- **Decode cost (not measured yet).** Wire-size limits do not bound what decoding allocates or how long it runs. The
+  client sets the decoder's own options (continuation size, history compression, image storage limit), checks a
+  per-screen cap before decoding, and the M3 spike records time and peak memory with long history and a kitty
+  graphics image. A snapshot's native images bypass any picture-store policy of the client; the spike decides
+  whether to import them.
+- **Compatibility record.** Every result records the snapshot format version, the Rex server version that produced
+  it and the client's libghostty revision. Synthetic fixtures do not replace one real capture from a current Rex
+  server, taken under the rule of Q6.
+
+### 6.3 Input
+
+```rust
+/// Input a client sends to an attached terminal.
+pub enum Input {
+    /// Bytes as the terminal would receive them from a keyboard or a mouse. See D11 for Rex.
+    Bytes(Vec<u8>),
+    /// Pasted text. `bracketed_hint` is the client's own view of whether the program turned on bracketed paste.
+    Paste { text: String, bracketed_hint: bool },
+}
+```
+
+Submission is non-blocking: `send` validates the whole input, queues it on a bounded per-attachment queue and returns
+a `Ticket`, or `InputError::Full` or `Unsupported` with nothing sent. **Acceptance is not completion** (D15): the
+input is written later by one ordered executor per attachment, and a failure after acceptance arrives as
+`StreamItem::InputFailed` with the ticket. Every producer shares that one queue, which is the only ordering the
+caller sees. A caller that must press Enter right after a paste today sends one `Bytes` call with the text and the
+return; a batch call is a possible later addition.
+
+| Topic | herdr-core | Rex | Unified behavior |
+|---|---|---|---|
+| Keys and text | The viewer encodes keys to bytes (win32-input-mode when `?9001` is on); the core never encodes. | `com.superlogical.terminal.write` with `data` (a JSON string, so UTF-8 only; escape sequences allowed). Structured key events (`client.key`, W3C key codes) also exist. | `Input::Bytes`. Rex: valid UTF-8 only (D11); otherwise `InputError::Unsupported`. Structured keys are not part of milestone 1. |
+| Paste | Bytes. With `bracketed_hint` the adapter first removes any embedded end marker (`ESC [ 201 ~`) from the text and then wraps it in the markers; without it, line breaks (CRLF or LF) become CR. This is what the desktop's terminal does today, so behavior stays the same. | `block.event` with a `paste` event (`{"text": ...}`); the server applies the terminal's own modes. | `Input::Paste`. The Rex adapter ignores the hint. To paste and then press Enter without another input landing between them, Rex has a one-call form (the terminal's `input` method with `parts`); the library does not need it for milestone 1. |
+| Automatic replies | Separate frame kind 6 (`AUTOMATIC_INPUT`). Both `hello.features` and the attach reply must confirm it; otherwise the bytes go as ordinary DATA (and then count as activity and may take size ownership). | **Unverified** (Q11). The server hosts the terminal and answers queries itself, so replies from the client's own terminal would be duplicates. | A separate call `Attachment::send_automatic(bytes)`, never inferred by looking at bytes. It returns `Queued` or `Suppressed` (or an error), and counts both. herdr: tagged frame when confirmed, DATA otherwise. Rex: `Suppressed` and counted until Q11 is settled. A full queue is an error the caller counts, never a silent loss, and replies are never replayed after a reattach. |
+| Focus, mouse | `FOCUS` frame; mouse as bytes. | `block.event` supports `key`, `paste`, `mouse`, `wheel`, `focus`. | `Attachment::set_focus(bool)`. Mouse is `Input::Bytes` in milestone 1. |
+| Ordering | Frames on one connection are in order. | `client.key`, `client.action`, `block.event` run in order on one connection; **every block method**, including `terminal.write`, can run concurrently with them and with each other. | The Rex adapter waits for each response before it sends the next dependent input call, or merges adjacent `Bytes` into one call. Documented advice: "wait for the first call's response before you send the second, or send all the text in one call". |
+
+**Rex and non-UTF-8 input (D11).** Each `Input::Bytes` call is validated as a whole. A call that fails validation
+sends nothing (`Unsupported`), and the library never holds back half of a UTF-8 sequence, so a client does not split a
+character over two calls. The practical case is the legacy X10 mouse report: its coordinate bytes are the value plus
+32, so a column or row of 96 or more gives a byte of 0x80 or more, which is not valid UTF-8 on its own (wheel buttons
+4 to 7 are affected the same way when a program asks for mouse reporting without an extended format). The UTF-8
+format and the extended formats are ASCII or valid UTF-8 and pass. Typed keys, IME text, paste and quick-command text
+are valid UTF-8 by construction. The adapter counts rejected inputs (`input_rejected` in the benchmark output) and
+never rewrites a program's mouse mode.
+
+**Uncertain outcomes.** A lost connection can lose a response although the server applied the request. The adapter
+never replays input, paste or any other non-idempotent request after an ambiguous failure; it reports
+`InputError::OutcomeUnknown` and lets the caller decide.
+
+```rust
+/// Why an input call failed.
+pub enum InputError {
+    /// The queue is full; nothing was queued.
+    Full,
+    /// The backend cannot carry this input (for example non-UTF-8 bytes on Rex); nothing was sent.
+    Unsupported(String),
+    /// The attachment is over.
+    Ended(EndReason),
+    /// The request may or may not have been applied; do not blindly repeat it.
+    OutcomeUnknown,
+}
+```
+
+### 6.4 Resize and ownership
+
+| Topic | herdr-core | Rex |
+|---|---|---|
+| Who sets the size | The last active viewer (attached, typed, resized or focused); `observe` viewers never type or resize. | The block's owner (`session.own_block`, modes `take` and `request`); a viewer that owns nothing does not drive the size. |
+| Telling the client | Observers that opt in with `resize_notifications` get an ordered `RESIZE` frame followed by an authoritative repaint; confirmed per attachment. Without it, size is tracked through size events. | An APC `resize` right after the snapshot and on every size change. A change of owner alone sends **no** notification. |
+| Unified | `Attachment::resize(cols, rows)` returns `Accepted`, `NotOwner` or `Unsupported`; it does **not** promise an effective-size change. Effective size arrives as `StreamItem::Resize` (and in `Pane.size`). Who controls it is `Pane.size_owner` (`Me`, `Other`, `Nobody`, `Unknown`) in the world, updated from ownership events. `AttachMode::Observe` is enforced in the adapter, not left to the backend. |
+
+The benchmark never waits for an acknowledgment that may not come (section 12).
+
+- **Requested versus effective.** `resize(cols, rows, cell_px)` is a request; the effective grid is only what
+  `Resize` items and `Pane.size` say. A client that gets `NotOwner` does not reflow its screen locally; it waits for
+  a `Resize` item.
+- **Pixel facts.** `Attachment::set_display_facts` carries the cell size in pixels (herdr-core's FACTS frame, also
+  sent at attach time). A measured value that does not fit the wire's 16 bits is refused, not truncated.
+- **Ownership.** `size_owner` is `Unknown` until the backend shows evidence, and it is relative to this attachment
+  (another attachment of the same terminal may own the size). Focus never takes Rex ownership by itself; taking it is
+  an explicit call. `AttachMode::Observe` refuses every call that could change the terminal: input, resize, focus and
+  ownership. While the owner is `Unknown` the desktop keeps its own time rule for showing that another window sets
+  the size.
+
+### 6.5 Flow control and resume
+
+| Topic | herdr-core | Rex |
+|---|---|---|
+| Flow control | 256 KiB initial credit; the viewer sends `CREDIT` for what it has written out; more than 4 MiB behind gets a fresh repaint instead of the backlog; a stalled stream never blocks channel 0 or other streams. | None at the application level; WebSocket back-pressure. The control connection is closed when more than 8 MiB of events are pending (close 1008). The data stream's own overflow shows up as close code 1013 ("reconnect required"). |
+| Resume | None (attach again). | `RESUME` with the latest token and the exact byte count, within 60 s. |
+| Unified | Credit is returned when the consumer **acknowledges** bytes (D12): when it takes an item (`AckMode::OnTake`, the default and the benchmark's choice) or after it has processed them (`AckMode::Explicit`, the desktop's choice). One in-flight byte budget (the core's 256 KiB plus the viewer's own extra credit) is the queue bound, so the shared reader never blocks. | The data reader stops reading when its in-flight budget is used, which applies TCP back-pressure; 1013 ends the attachment with `Overrun`. |
+
+**Burst and history policy.** `AttachOptions` carries `history_lines`, `extra_credit` and the in-flight budget, and the
+benchmark states what it used. The desktop's profile today is 2000 lines of history and 32 MiB of extra credit: a
+program that redraws more than about 10 MiB at once, or a core with more than 4 MiB pending, makes the core send a
+fresh repaint in which pictures are lost, so the core's 256 KiB window alone is not equivalent.
+
+**Unverified:** the exact Rex behavior with a deliberately stalled consumer (how much the server keeps, which close
+code arrives). A synthetic flood test records it (section 12).
+
+## 7. Lifecycle, limits and errors
+
+### 7.1 Ownership and threads
+
+| Object | Owns | Ends when |
+|---|---|---|
+| `Connection` | The transport, one reader thread, one writer thread, the pending-call table, and, for stdio transports, the child process. | `close()` or drop. It shuts the socket down so blocked reads return, kills only the child it started, fails every pending call with `Closed`, and joins its threads with a bounded wait. |
+| `WorldWatch` | A slot with the newest `World` and the thread or reader that feeds it. | Dropped, or its connection closes. |
+| `Attachment` | Its item queue, its input queue, credit accounting, and for Rex its own data socket and reader thread. | Dropped (detaches), `Ended`, or its connection closes. |
+| Documents, machine services | Only calls on the connection. | Not applicable. |
+
+Rules: the shared herdr reader demultiplexes replies and streams and **must never block** on one attachment's queue
+(the in-flight byte budget of D12 bounds the queue; channel 0 is never blocked). The UI thread never blocks on the
+library: input and world reads are non-blocking, and connecting (handshake, first world) is cancellable and runs off
+the UI thread (the desktop does it synchronously at startup today, which the move must fix). Cancelling a call must
+not leave a thread waiting on a socket that nobody will close.
+
+- **Connecting.** The handshake has a deadline and so has the whole startup; `close()` while connecting stops it; an
+  attach reply that arrives after the caller gave up is disposed of (the attachment is closed), not leaked.
+- **Closing.** `close()` is idempotent. Handles share the connection through `Arc`; the last drop closes it. Thread
+  joins have a bounded wait, and the outcome (joined or abandoned) is reported.
+- **Failure of the writer.** A failed write marks the connection closed, fails every pending call with `Closed` and
+  ends every attachment with `Lost`.
+- **Status and reconnect (D16).** `Connection::state()` reads `Connecting`, `Ready` or `Closed(reason)`, and a signal
+  fires when it ends. The caller reconnects; a new connection has a new `epoch` and new attachment generations.
+- **Every queue is bounded:** the writer queue, pending calls, frames for channels not yet known (a frame for a
+  channel that never appears is dropped after a byte and time limit), event forwarding, partial event lines, the
+  latest-world slot (one value) and the change and document channels. No queue drops terminal bytes silently: when a
+  limit is hit the attachment ends with `LimitExceeded`.
+- **Polling.** The machine list and documents are refreshed with an explicit cadence and coalesced; dropping a watch
+  stops its threads with a bounded join.
+
+### 7.2 Errors
+
+All public calls return one typed error (D14), a sketch of which is:
+
+```rust
+/// What a public call returns on failure.
+pub struct Error {
+    /// The stable kind: Closed, Timeout, Unsupported, NotFound, Conflict, Protocol, LimitExceeded, OutcomeUnknown, Transport.
+    pub kind: ErrorKind,
+    /// The backend's own numeric code (JSON-RPC code or close code), for logs.
+    pub backend_code: Option<i64>,
+    /// The backend's own kind text (herdr `data.kind`), kept so a caller can branch on it.
+    pub backend_kind: Option<String>,
+    /// A text with no secrets in it.
+    pub message: String,
+    /// What the person can do about it, when the backend says so.
+    pub action: Option<ActionRequired>,
+}
+/// Machine-admin outcomes a person has to act on (herdr's nine kinds map onto these).
+pub enum ActionRequired { NameTaken, AlreadyAdded, BackendMissing, Incompatible, InvalidInput, LoginNeeded, AuthFailed, HostKey, Unreachable, Other(String) }
+```
+
+A timeout and a dead channel are different kinds (today both read as "no reply"). A mutating request whose reply was
+lost fails with `OutcomeUnknown` and is never replayed by the library (a document write is never repeated); a
+compare-and-set that loses the race fails with `Conflict`, and retrying it is the caller's decision. Backend codes are
+kept for logs, never shown as the only explanation.
+
+### 7.3 Resource limits
+
+Every limit is an explicit field of a `Limits` value with a default chosen when fixtures exist, and each is checked
+before memory is allocated, with checked arithmetic:
+
+| Limit | Applies to |
+|---|---|
+| Record payload size | A snapshot record (`payload_len` is a `u32`, so a hostile value of 0xFFFF_FFFF must be refused, not allocated). |
+| Total snapshot size and assembly deadline | A whole `Restore`; a truncated or never-finishing snapshot ends the attachment with `LimitExceeded`. |
+| APC message size and deadline | One Rex message and an unterminated `ESC _` introducer. |
+| Frame payload size | herdr frames (the protocol's own maximum is 16 MiB), checked when a frame is read, before anything is allocated, and when one is written. |
+| Queued bytes | Per attachment item queue and input queue. |
+| Control message size | A Rex control message, also after WebSocket decompression. |
+| Pending calls and call timeout | Per connection. |
+| Line size | The hello reply, control replies and event lines (partial lines included). |
+| Diagnostic output | A child process's error output, capped where it is read. |
+| Decode work | Memory, image bytes and time of turning a `Restore` into a terminal (section 6.2). |
+| In-flight bytes | One budget per attachment and one aggregate across attachments (D12). |
+
+Exceeding a limit yields `EndReason::LimitExceeded(kind)` or `LimitExceeded` from a call. The snapshot is delivered
+whole in the first version, so memory per attachment is bounded by the snapshot limit, not by the channel size. The
+wire limits do not bound decoding; the decode row above does.
+
+## 8. Connections and transports
+
+| Backend | Local | Remote |
+|---|---|---|
+| herdr-core | Unix socket (named pipe on Windows), endpoint chosen by the rules below | The local core reaches the other machine itself (`machine.add`); the client sees one connection. For a client-managed remote core: `ssh host hc connect` over stdio. |
+| Rex | Unix socket (named pipe on Windows) | **SSH, as Rex's own CLI and rexy do (verified):** run `ssh host 'rex server status --json'` (with `~/.local/bin` first on `PATH`) to read the server's socket path, then `ssh -L <local.sock>:<remote.sock> host cat` and connect to the local socket. Direct TLS to a Rex built-in Tailscale address or plain HTTP are possible later. |
+
+**herdr-core endpoint rules (verified, herdr-core `docs/security.md`, "State and endpoints"):** `HC_SOCKET`
+overrides the client endpoint; else the `socket` setting in the core's config; else on Unix
+`$XDG_RUNTIME_DIR/herdr-core/<session>.sock` when `XDG_RUNTIME_DIR` is set, else `/run/user/<uid>/herdr-core/` when
+that directory exists, else the session's state directory (`~/.local/state/herdr-core/<session>/`, moved by
+`XDG_STATE_HOME`). On Windows the pipe name includes the account name and the session. Socket paths must be short.
+The library implements this precedence and takes the session name as a parameter.
+
+**Starting the core.** The official client connects, and if nobody is listening it takes a lock
+(`core.lock` in the state directory) and starts the core. The library never does this by itself: `Connect` takes an
+explicit `StartPolicy` (`Never`, or `StartWith(command)`), supplied by the caller. A production desktop passes the
+official `hc` program once; the benchmark passes `Never` and always connects to an instance it owns. The protocol on
+the socket is the same as through `hc connect` (documented: plain mode "any language or socat works").
+
+- `StartPolicy::Never` means never: no lock is taken, no process is started, and a refused connection is an error.
+- `StartWith(CommandSpec { program, args, env })` runs the caller's command; the exact algorithm (lock file,
+  readiness wait, retry budget, environment precedence) is written down from the official client's source before M2
+  (Q4).
+- **Endpoint context (D17).** The endpoint rules read an `EndpointContext`: the session name plus an environment map
+  (`HC_SOCKET`, `XDG_RUNTIME_DIR`, `XDG_STATE_HOME`, the home folder). `EndpointContext::from_process_env()` is a
+  separate, explicit call, and test helpers build a clean map, so an inherited `HC_SOCKET` can never send an isolated
+  test to a real core. The library validates the session name, checks the socket path against the OS length limit,
+  and refuses a socket directory that another user can write to.
+
+**SSH and security rules:**
+
+- Options on every `ssh` run: `BatchMode=yes` (never prompt), `ConnectTimeout`, `ServerAliveInterval` and
+  `ServerAliveCountMax`, `ControlMaster=no`, `ControlPath=none` (a shared connection from the user's configuration
+  would outlive the forward), `ExitOnForwardFailure=yes`. Host-key verification stays on.
+- Targets and forward arguments are validated (no option injection through a host name starting with `-`; arguments
+  after `--`).
+- The local forward socket is created in a directory that only this user can enter, with mode 0600 semantics
+  (`StreamLocalBindMask`), and is removed with the tunnel. Local sockets of herdr-core are in a 0700 directory;
+  the library refuses to connect to a socket in a directory that others can write to.
+- The error text of a child process (ssh or `hc connect`) is drained so a pipe never fills, capped, redacted and
+  reported only as an error message, never forwarded verbatim into a log.
+- **Secrets never appear in logs, `Debug` output or serialized JSON:** Rex tickets and reconnect tokens, pairing
+  material and passwords are held in a type whose `Debug` prints a placeholder and which has no `Serialize`.
+
+## 9. Extraction boundary (what moves from `dogr-hc`)
+
+Inventory after the second audit round (world model, services and lifecycle, stream and input; 2026-12-07). The
+signatures in section 9.1 are sketches that M1 turns into types.
+
+| Part of `dogr-hc` | Decision | Replacement / note |
+|---|---|---|
+| `hc.rs` framing, JSON-RPC, `Core` (connect, call, subscribe, attach, credit, resize, input, automatic input, detach) | Moves | `herdr::Connection` and `Attachment`; the spawn of `hc connect` becomes one transport among others. |
+| `world.rs` mapping of terminals, labels and machines into spaces, tabs, panes | Moves (generic part) | Unified `World`; the float rule becomes `unplaced_label`; agent-name resolution stays in the desktop. |
+| `watch.rs` events and refreshes | Moves | `WorldWatch`, including document refreshes and `missed` recovery. |
+| `layout.rs` transport for the opaque Dogr document (`doc.get`/`doc.set`, version check, persistent core id) | Moves (transport only) | A `Documents` service; the contents and merge logic of Dogr's document stay private. |
+| `machines.rs` add, remove, connect and their errors | Moves | A `MachineAdmin` service with typed errors. |
+| `exec.rs`, `git.rs`, `agents.rs`, `worktree.rs`, `programs.rs`, `folder.rs` | Stays in `dogr-hc` | They use `machine.exec` through a thin call on the connection (`MachineExec`). |
+| `core_bin.rs`, `install.rs`, `update.rs`, `scratch.rs` | Stays | Install, update and test-instance logic of the desktop; `scratch` may be reused for live tests. |
+| `dogr_platform::spawn::command` | Replaced | The `Spawner` trait (section 3) with a plain default. |
+| Terminal start, close and label calls (`terminal.run`, `terminal.kill`, `terminal.label`) | Moves | `TerminalAdmin` (D18); the desktop's choice of labels, environment and window rules stays in the desktop. |
+| Upload of a file to a terminal's machine (`terminal.put`) | Moves | `FileTransfer::put_file`; which files, quoting and what is typed afterwards stay in the desktop. |
+| Runtime cell-size update (the FACTS frame) and attach options (history, display facts) | Moves | `Attachment::set_display_facts` and `AttachOptions` (sections 6.4 and 6.5). |
+| Version floor, the list of methods the desktop uses, launch environment, the add-machine command line, the SSH-host picker | Stays in `dogr-hc` | They are desktop policy. The library only reports `BackendInfo`. |
+| `Attached.terminal`, `Core::closed()`, the event-line `take_seen` test aid | Not carried | No production caller; `take_seen` is a herdr-private test extra. |
+
+### 9.1 Service sketches
+
+Sketches only; M1 turns them into types and fixtures.
+
+```rust
+/// Per-call options: a deadline and a way to cancel. Defaults come from the service (see below).
+pub struct CallOptions { pub timeout: Option<Duration>, pub cancel: Option<CancelToken> }
+
+/// One versioned document. A document that does not exist is `version 0` with a null value, not an error.
+pub struct Document { pub version: u64, pub value: serde_json::Value }
+
+pub trait Documents {
+    /// Read a named document of a machine. Routed by the machine's persistent id on the herdr side.
+    fn get(&self, owner: &ScopedMachineId, name: &str, opts: CallOptions) -> Result<Document, Error>;
+    /// Write when the stored version equals `expected`. A lost race fails with `Conflict`; a lost reply with `OutcomeUnknown`.
+    fn compare_set(&self, owner: &ScopedMachineId, name: &str, expected: u64, value: &serde_json::Value, opts: CallOptions) -> Result<Document, Error>;
+    /// Follow the named documents; each change carries the world's epoch so a client can correlate.
+    fn watch(&self, names: &[String]) -> Result<DocumentWatch, Error>;
+}
+
+pub trait MachineAdmin {
+    /// Defaults: list 3 s, add 90 s, remove 10 s, connect 90 s.
+    fn list(&self, opts: CallOptions) -> Result<Vec<Machine>, Error>;
+    fn add(&self, spec: AddMachine, opts: CallOptions) -> Result<Machine, Error>;
+    fn remove(&self, id: &ScopedMachineId, opts: CallOptions) -> Result<(), Error>;
+    fn connect(&self, id: &ScopedMachineId, opts: CallOptions) -> Result<(), Error>;
+}
+
+pub trait MachineExec {
+    /// Run a command on a machine. `argv` is never joined into a shell line. A program that runs too long is a
+    /// result (`timed_out`), not an error; the call is never retried.
+    fn exec(&self, target: &ScopedMachineId, argv: &[String], cwd: Option<&str>, program_timeout: Duration, opts: CallOptions) -> Result<ExecReply, Error>;
+}
+
+pub trait TerminalAdmin {
+    fn run(&self, options: RunOptions) -> Result<PaneId, Error>;
+    fn kill(&self, pane: &PaneId) -> Result<(), Error>;
+    fn set_labels(&self, pane: &PaneId, labels: &[(String, String)]) -> Result<(), Error>;
+}
+
+pub trait FileTransfer {
+    /// Put bytes into a file on the terminal's machine and return the path there. Has size limits and a cancel
+    /// token; a lost reply is `OutcomeUnknown`.
+    fn put_file(&self, pane: &PaneId, name: &str, bytes: &[u8], opts: CallOptions) -> Result<String, Error>;
+}
+```
+
+`RunOptions` holds the program and arguments (omitted means the machine's shell), working folder, environment,
+labels, target machine and the initial size and display facts. The Dogr document merge, its outbox and its schema
+stay in the desktop; the library only transports opaque documents.
+
+### 9.2 Tests that move
+
+About 40 tests exist in `dogr-hc` today. Generic framing, world projection, watch, event and machine-error tests move
+with the code and become fixtures. The live tests use private pieces (the desktop's terminal screen type and Dogr's
+own documents), so they are split first: the connection parts move, the rest stay. Tests of command execution, git,
+worktrees, agent detection, finding the core binary, install, update, SSH-config parsing, the document merge and the
+outbox stay in the desktop.
+
+### 9.3 What the desktop must do for itself
+
+Not library work, but a gate for M2:
+
+- The desktop keys machines by display name (empty for its own computer) and panes by their full address in its own
+  saved file, decides "remote" by looking for a `/` in an address, and removes a machine's panes by a name prefix.
+  Each of these moves to `ScopedMachineId` and `Machine.origin`, with a one-time migration of the saved file
+  (a name that no longer resolves is kept, not guessed).
+- It keeps agent names and icons, urgency, agent dots, "finished but unseen" memory, notification timing, the owner
+  rules of floating windows, groups, git and worktree lines and empty parent cards.
+
+Licensing: the connection code originates from herdr-app (Apache-2.0). It keeps its headers and gets an entry in
+this repository's `NOTICE` with the source path and the upstream commit; the `DOGR:` change marks stay. Code from
+rexy (MIT) may be adapted with its notice. Nothing is copied from rex-linux (no license).
+
+## 10. Backend facts used by this design
+
+| Fact | Backend | Status | Source |
+|---|---|---|---|
+| Plain mode is JSON-RPC 2.0, one message per line; framed mode (`hello {framed:true}`) is required for `terminal.attach` and uploads. The same protocol runs on the socket and through `hc connect`. | herdr-core | verified | `schema/README.md` |
+| Frame header: channel `u32` LE, kind `u8`, length `u32` LE; payload at most 16 MiB; kinds DATA 0, CREDIT 1, CLOSE 2, RESIZE 3, FOCUS 4, FACTS 5, AUTOMATIC_INPUT 6. | herdr-core | verified | same, and `dogr-hc/src/hc.rs` |
+| 256 KiB initial credit; more than 4 MiB behind gives a fresh repaint. `automatic_input` and `resize_notifications` need confirmation in both the hello and the attach reply. | herdr-core | verified | same |
+| `hc schema` prints OpenRPC; the schema is compatibility-tested; the API only grows within a generation. | herdr-core | verified | same |
+| Endpoint rules and connect-or-start with a lock file. | herdr-core | verified | `docs/security.md`, client source |
+| The server publishes its own protocol text (`GET /llms.txt`, API revision 19) and every method with JSON Schemas (`GET /api/help`); it speaks revisions 0 to 19 and translates for older clients. | Rex | verified | Rex "API reference" |
+| Control socket: `GET /api/control`, subprotocol `rex.control.v1`, one JSON message per text message. **A binary message closes the connection (1003); text that is not valid UTF-8 closes it (1007).** | Rex | verified | API reference, "When the Server Closes the Connection" |
+| Data socket: `data.connect` returns a single-use ticket (60 s); `GET /api/data`; HELLO 17 bytes, WELCOME 32 bytes, REJECT 2 bytes, RESUME 25 bytes; then one Ghostty snapshot followed by output with APC messages; close codes 1000, 1001, 1008, 1011, 1013, 4000. | Rex | verified | same |
+| `com.superlogical.terminal.write` takes `data` as a string that may hold escape sequences; no other documented method takes raw bytes (`block.event` takes `key`, `paste`, `mouse`, `wheel`, `focus`; the terminal `input` method takes `parts` of paste and key; `rex send` takes text). | Rex | verified (documentation only) | API reference; see Q9 |
+| Ordered methods on one connection: `block.event`, `client.key`, `client.action` and a list of focus and layout methods. Every block method, such as `terminal.write`, is not ordered with them or with each other. | Rex | verified | API reference, "Order of Requests" |
+| Events carry a `seq`; `session.view` carries a `revision` and describes structure only; ids are never reused. After a control reconnect the sequence restarts and a fresh read is required. | Rex | verified | same |
+| Terminal block methods include `process`, `pwd`, `ports`, `program_status`, `list_dir`, `upload_begin`, `download_begin`; there is no generic command execution. | Rex | verified | Lua reference |
+| `rex server run` documents `--listen`, `--state-dir` and `--config`; `server.version` returns the server's version. | Rex | verified | CLI reference, API reference |
+| Rex for macOS and iOS and the Linux, FreeBSD and Windows servers are available to everyone; Rex is closed source; Rex for Windows is alpha. Availability is not a statement about price or license. | Rex | verified | "Installation" page |
+| `rexy` (MIT) may be adapted with attribution; `rex-linux` has no license and must not be copied. | Rex clients | verified for rexy's README; the licence files were not re-read | the two repositories |
+| An isolated Rex instance (own socket, state and configuration) behaves as isolated in practice. | Rex | **unverified** | live check needed (Q5) |
+| A single `ssh -L` forward of the server socket serves both the control and the data connections. | Rex | verified for rexy's approach, not exercised by us | rexy `src/ssh.rs` |
+
+## 11. Command-line tool and JSON output
+
+The tool lives in the `bench` crate. Output on a terminal is a table; `--json` switches to JSON.
+
+| Command | Output |
+|---|---|
+| `info` | One JSON object: `BackendInfo`. |
+| `world` | One JSON object: `World`. Contains the user's own names, folders and titles; `--redact` replaces them with stable placeholders so the output can be shared. |
+| `watch` | JSON Lines, one `World` per change (also with `--redact`). |
+| `run <scenario>` | JSON Lines: one `sample` per measurement as it happens, then one `summary`. A cut-off run keeps what it measured. |
+| `compare <a.jsonl> <b.jsonl>` | A table (or JSON) comparing the summaries of two runs; it refuses runs with incompatible configurations unless `--force` is given. |
+
+Benchmark records share one envelope so results from different backends compare directly:
+
+```json
+{
+  "schema": "dogr-shell.bench/1",
+  "type": "sample",
+  "run_id": "2026-12-07T10:30:00Z-3f9a",
+  "scenario": "echo_latency",
+  "config": { "history_lines": 0, "grid": [80, 24], "credit_policy": "<text>", "hops": 1, "probe": "dogr-shell-probe/1" },
+  "backend": { "kind": "rex", "version": "<text>", "revision": 19 },
+  "transport": "unix",
+  "snapshot_version": 1,
+  "env": { "os": "macos", "arch": "aarch64", "cpu": "<text>" },
+  "index": 17,
+  "unit": "us",
+  "value": 812,
+  "censored": false
+}
+```
+
+A `summary` record has the same envelope with `count`, `warmup`, `censored`, `min`, `p50`, `p95`, `p99`, `max`.
+The `schema` string is bumped when a field changes meaning. **Benchmark records never contain terminal text, paths,
+host names or user names**; probe programs print generated data. This guarantee covers `sample` and `summary`
+records and log lines, not `world` and `watch`, which show the user's own data on purpose.
+
+## 12. Benchmarks
+
+### 12.1 The probe program
+
+The benchmark crate ships `dogr-shell-probe`, a tiny deterministic program that runs inside the terminal under test.
+It puts the terminal in raw mode with echo off (so the tty's own echo is not mistaken for a program response) and
+supports: `echo` (answers each request with a reply framed by a nonce and a sequence number), `flood N`
+(prints N bytes in numbered records so gaps and repaints are detectable), and `history N` (prints N lines and waits).
+Its protocol is versioned and its version is part of every record.
+
+### 12.2 Scenarios
+
+| Scenario | Measures | Notes |
+|---|---|---|
+| `first_byte` | Time from `attach` to the first byte of any item. | Both backends. |
+| `live_ready` | Time from `attach` until a nonce typed right after attach is echoed. | The common endpoint: stream order guarantees the whole initial state has arrived before live output, on both backends. Run with an empty terminal, 10 000 and 100 000 lines of history. |
+| `ready_offset` | Rex only: when the snapshot's `READY` record completed (renderable prefix), and the snapshot size and boundary-walk time. | Reported as extra, `n/a` for herdr. Not a latency of painting. |
+| `echo_latency` | Time from submitting a request to receiving its framed reply at the library boundary: p50, p95, p99. | |
+| `input_integrity` | Sends byte sequences (ASCII, multi-byte UTF-8, a character split over two calls, a mouse report with a high byte) and checks what the probe received. | Records `Unsupported` and rejected counts. Rex is expected to reject non-UTF-8 and the split call; herdr-core to pass everything. |
+| `flood` | Bytes per second of the **generated** sequence delivered at the boundary, plus gaps, repaints and queue behavior with a slow consumer. | Replacement repaints can hide loss, so records report generated and delivered counts. |
+| `resize_settle` | Time from a resize request to the effective `Resize` item and to output that reflects it. | Uses `Accepted` and the item; a request that changes nothing or is refused is recorded as such, not waited for. |
+| `reconnect` | Time to a usable stream after the connection is cut, and whether output was lost. | Rex resume against herdr reattach. |
+| `world_latency` | Time from creating or closing a pane to a `World` that shows it. | |
+| `scale` | Time and memory with N attached panes. | |
+| `transport` | The same scenarios over a local socket and over a loopback SSH forward. | Needs a scratch `sshd`. |
+
+Snapshot decode time and paint time are **not** measured here: they need libghostty and belong to the client's own
+benchmark. A result named `first_byte`, `live_ready` or `ready_offset` must never be reported as "first paint".
+
+### 12.3 Fairness and validity rules
+
+1. Each backend runs in an isolated instance with scratch state and its own socket. Never the owner's running
+   session or app.
+2. Hop counts are recorded in `config.hops` and kept equal where possible (D9 exists for this reason).
+3. Timestamps come from one local monotonic clock in the benchmark process, taken at the library's submission and
+   receipt boundaries. No cross-machine clocks: for remote runs only client-side timestamps are used.
+4. The configuration that changes results is recorded and compared: requested and actual history, grid, credit
+   policy, queue limits, probe version, transport, versions. The desktop's own attach settings (history request,
+   extra credit) are not neutral defaults, so the tool states what it used.
+5. Warm-up samples are recorded as warm-up and excluded; each scenario has a minimum sample count; a timeout is
+   recorded as a censored sample, never silently dropped.
+6. Local runs come before SSH runs; the results of the two are never mixed in one summary.
+7. A throughput number without the delivered-versus-generated accounting is invalid.
+
+## 13. Testing and safety
+
+- **Fixtures before live tests.** Each backend gets synthetic transcripts (herdr frames; Rex control messages, a data
+  stream with a snapshot of synthetic content, APC messages, resume and reject cases) and golden unified JSON.
+  Transcripts contain no real terminal history, credentials or tokens. Whether recorded Rex traffic may be kept in a
+  public repository is open (Q6); until then fixtures are hand-built from the documented formats.
+- **Cross-backend model fixtures before M1 is accepted:** repeated machine-local ids, tab ids that repeat in
+  different workspaces, a core that appears on two connections, floating and detached panes, an empty-valued
+  unplaced label, explicit names versus derived labels, the implicit workspace, `origin` and `route`, the metadata the
+  desktop needs, per-attachment capabilities, and a Working-to-Done change delivered through the change channel.
+- **Parser and protocol tests:** split reads, a partial APC introducer and terminator, mismatched nonce, unknown
+  message type, adjacent genuine output, CRC mismatch, unknown record tags, a record length of 0xFFFF_FFFF, a
+  missing `FINISH`, an oversized history or image record, interruption inside a snapshot or APC, cancellation during
+  assembly, non-UTF-8 input on Rex, input split inside a Unicode character, owner-only changes, no-op resizes,
+  control bootstrap races, event resync and exact resume counters, an X10 mouse report with a high byte, a UTF-8
+  character split over two calls, an acknowledgment-gated burst of 32 MiB, an unknown CLOSE payload, an attach reply
+  that arrives after a cancel, a frame header with a length of 16 MiB plus one, a writer failure with pending calls,
+  and a lost connection with queued input (which is never replayed).
+- **Live tests** are `#[ignore]` and start their own isolated instance, then stop only what they started (by
+  process id, never an unqualified `rex server stop` or a `pkill` pattern):
+  - herdr-core: scratch session name, scratch `XDG_*` and `HOME`, an owned socket directory (mode 0700), and an
+    `EndpointContext` built from a clean map (no inherited `HC_SOCKET`).
+  - Rex: its own `--listen` socket, `--state-dir` **and** `--config`, scratch `HOME` and `XDG_*`, an owned socket
+    directory; the process identity is checked before it is signalled.
+  - SSH: a scratch `sshd` on a spare port with a scratch host key, and a **controlled client**: scratch ssh
+    configuration (`-F`), explicit identity (`-i`, `IdentitiesOnly=yes`) and scratch `UserKnownHostsFile`, because
+    `ssh` ignores `$HOME` and would otherwise read the owner's real keys and known hosts.
+- No live test ever connects to a running user session, and none touches the owner's Rex or herdr.
+- Before a commit: `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`,
+  `cargo test --locked` (with `--workspace` once the second crate exists), `git diff --check`.
+
+## 14. Milestones
+
+| Step | Content | Gate before it counts as done |
+|---|---|---|
+| M0 | This document. | Reviewed by the owner. |
+| M1 | Workspace skeleton, model types with serde, fixture harness, `info` and `world` commands with a stub backend. | The cross-backend model fixtures of section 13 pass. The field-by-field audit of `dogr-hc` is done; its findings are in sections 5 and 9, and `ScopedMachineId`, `TabId` and `label` versus `name` are in the types. |
+| M2 | herdr adapter: move the connection code out of `dogr-hc`; `dogr-hc` uses it. Documents and machine services included. | The inventory of section 9 is complete; `NOTICE` is in place; no private dependency remains; the desktop behaves as before; moved tests pass; a live test on an isolated core passes; the endpoint context and start policy of section 8 are implemented; the sketches of section 9.1 are types; every queue is bounded and the acknowledgment rule (D12) passes the 32 MiB burst test; connecting and calls are cancellable; the desktop's saved-file migration (section 9.3) is done; the live tests are split. |
+| M3 | Rex adapter, local: control and data sockets, APC filter, snapshot boundary, world mapping, input with D11, resize and ownership. | The parser and protocol fixtures pass; an **offline snapshot restore spike** in the desktop's test tree restores a synthetic snapshot (alternate screen, Unicode, scrollback, a non-ground parser continuation) with libghostty 1.0.2; a live test on an isolated Rex attaches, types and resizes. The spike includes a kitty image, a bounded decode and a peak-memory reading; the D11 fixtures pass; resize evidence arrives in order; the automatic-reply policy (Q11) is decided. |
+| M4 | Rex over SSH, and the scenarios `first_byte`, `live_ready`, `ready_offset`, `echo_latency`, `resize_settle` on both backends. | The probe protocol is published; loss accounting is in every record; `compare` rejects incompatible configurations. |
+| M5 | Desktop integration: backend choice when a machine is created; the client reads `Restore`. | One machine of each backend works in the same UI. |
+| M6 | The remaining scenarios: `flood`, `reconnect`, `world_latency`, `scale`, `transport`. | Delivered-versus-generated accounting exists; the slow-consumer behavior of Rex is recorded. |
+
+M3 and M4 together are the owner's "local plus SSH" first milestone for Rex.
+
+## 15. Open questions
+
+| # | Question | Why it matters | Plan |
+|---|---|---|---|
+| Q1 | Who edits layout when the backend owns it (Rex) and when the client owns it (herdr-core)? | Splits, tab moves and swaps differ per backend. | Read only in M1 to M4; decide with the desktop's layout code in view. |
+| Q2 | Does a Rex home server proxy a remote host's terminals, or does the client connect to each host? | Changes what a "machine" is on Rex and whether one connection serves several machines. | Live check with two isolated servers. |
+| Q3 | Will snapshots from newer Rex versions stay readable by libghostty 1.0.2? | The format is declared unstable. | Record `snapshot_version` per run; run the restore spike for each Rex version before recommending it. |
+| Q4 | Does a direct herdr socket behave exactly like `hc connect` for endpoint discovery and a restarted core? | Local hop count and startup. | Fixture and live check in M2. |
+| Q5 | Does a Rex instance with its own `--listen`, `--state-dir` and `--config` stay fully isolated from the owner's? | Safe live tests. | Read `rex server run --help`; try with scratch directories; compare process lists before and after. |
+| Q6 | May recorded Rex traffic be kept in this public repository? | Rex is closed source. | Hand-built fixtures only; check Rex's terms before publishing transcripts. |
+| Q7 | Mouse and wheel as structured Rex events? | Rex has `mouse` and `wheel` events with schemas the server publishes. | Out of scope until the desktop needs it; also the likely answer for Rex mouse input beyond ASCII. |
+| Q8 | Windows named pipes for both backends. | The desktop targets Windows later. | One `transport` module per OS; test on Windows. |
+| Q9 | Does the server's own method schema (`GET /api/help`) show any binary-safe input route beyond `terminal.write`? | D11 limits Rex input to UTF-8. Rex is not installed on this machine, so only the published documentation was searched. | Read `/api/help` from an isolated instance before M3. If a route exists, add it behind `BinaryInput`. |
+| Q10 | Which Rex events or calls give cwd, foreground process, title and program status changes, and is "waiting" the same as `Blocked`? | The desktop's pane rows need them. | Read the event and block-method schemas; fixture the mapping. |
+| Q11 | Should the client's automatic terminal replies reach a Rex program? | The Rex server hosts the terminal and answers queries itself. Dropping the client's replies is right only if the server answers every query class; a duplicate reply can confuse a program. | Live check in M3 with each query class; until then dropped and counted, never replayed after a reattach. |
+| Q12 | What is a Rex server's stable identity for `MachineId`? | Ids must survive an endpoint change. | Look for an instance id in `server.version` or the server status. |
+| Q13 | Who answers a program's color queries, and when does a `Theme` update replace the client's own theme? | A Rex snapshot and `theme` messages carry colors; the client has its own theme. Two authorities would disagree. | Decide with the desktop's theme code in view, before M3 ends. |
+| Q14 | Does the client need a call that sends a paste and the Enter key as one unit? | Today the quick-command text and its return go as one `Bytes` call, which works, but a paste with Enter differs on Rex (native paste event). | Add a batch input only if the desktop needs it. |
+
+## 16. Sources
+
+- herdr-core: `schema/README.md`, `docs/security.md` ("State and endpoints"), `schema/hc.openrpc.json`, and the
+  client's connect-or-start code.
+- Rex: the API reference and the documentation published by the server (`/llms.txt`, `/api/help`), the Lua
+  reference for terminal block methods, the CLI reference (`rex server run`, `rex send`), "Remote access" and
+  "Installation".
+- Ghostty snapshot format: `src/terminal/snapshot/main.zig`, `record.zig`, `envelope.zig` and the guide
+  `snapshots.md` (libghostty-vt tag `vt-1.0.2`).
+- Third-party Rex clients: rexy (MIT, read for SSH tunnelling) and rex-linux (no license, read for design only,
+  nothing copied).
+- Second-round source audits of the desktop's current code (world model, services and lifecycle, terminal stream and
+  input), 2026-12-07. Their findings are merged into sections 2, 5, 6, 7, 8, 9, 13, 14 and 15. The reports are
+  working notes outside this repository.
