@@ -22,6 +22,8 @@ pub enum LimitKind {
     InFlightBytes,
     /// A whole file upload.
     UploadBytes,
+    /// Terminal records (or machines) a stream or a list describes.
+    Records,
 }
 
 /// The limits of one connection. [`Limits::default`] holds the values the desktop works with today.
@@ -46,6 +48,8 @@ pub struct Limits {
     pub join_wait: Duration,
     /// The largest file `put_file` accepts.
     pub upload_bytes: usize,
+    /// The most terminal records an event stream or a list may describe.
+    pub records: usize,
 }
 
 impl Default for Limits {
@@ -60,6 +64,7 @@ impl Default for Limits {
             handshake_timeout: Duration::from_secs(10),
             join_wait: Duration::from_secs(2),
             upload_bytes: 256 << 20,
+            records: 20_000,
         }
     }
 }

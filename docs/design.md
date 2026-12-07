@@ -66,10 +66,13 @@ dogr-shell/
     stream.rs           # StreamItem, Input, AttachOptions
     backend.rs          # the Backend trait (M1: info and world only) and the connection description
     transport.rs        # unix socket and child stdio so far; tcp+tls and ssh forward later (byte streams only) [M2a]
-    herdr/              # frame.rs, errors.rs, channel.rs, connection.rs [M2a]; world mapping, attachments, documents, machines (M2b to M2d)
+    herdr/              # frame.rs, errors.rs, channel.rs, connection.rs [M2a]; events.rs (event lines), mapping.rs (records to
+                        # the unified world), watch.rs (`Watch`) [M2b]; attachments, documents, machines (M2c to M2d)
     rex/                # control socket, data socket, APC filter, snapshot boundary, world mapping
   tests/golden/         # golden unified JSON written from the sample worlds (`UPDATE_GOLDEN=1` rewrites them) [M1]
   tests/herdr_wire.rs   # the herdr wire layer against a fake core over a socket pair [M2a]
+  tests/herdr_watch.rs  # the watch (first world, events, changes, stale sources, tick, refresh, limits) against a fake core [M2b]
+  tests/common/         # the fake core shared by the herdr tests [M2a, M2b]
   tests/fixtures/       # synthetic wire transcripts (from M2b on)
   bench/                # package `dogr-shell-bench` (binary `dogr-shell-bench`) and its probe program
   docs/design.md
@@ -640,7 +643,7 @@ signatures in section 9.1 are sketches that M1 turns into types.
 |---|---|---|
 | `hc.rs` framing, JSON-RPC, `Core` (connect, call, subscribe, attach, credit, resize, input, automatic input, detach) | Moves | `herdr::Connection` and `Attachment`; the spawn of `hc connect` becomes one transport among others. |
 | `world.rs` mapping of terminals, labels and machines into spaces, tabs, panes | Moves (generic part) | Unified `World`; the float rule becomes `unplaced_label`; agent-name resolution stays in the desktop. |
-| `watch.rs` events and refreshes | Moves | `WorldWatch`, including document refreshes and `missed` recovery. |
+| `watch.rs` events and refreshes | Moves (done in M2b) | `herdr::Watch`: the first world is ready when `start` returns; `wait_newer`, `next_change`, `status` and `refresh`; document refreshes and `missed` recovery (a `Resync` change); a failed read keeps the old value and marks the source stale (`SourceStatus`); an oversize line or too many records (`Limits::records`) ends the watch with `LimitExceeded`. |
 | `layout.rs` transport for the opaque Dogr document (`doc.get`/`doc.set`, version check, persistent core id) | Moves (transport only) | A `Documents` service; the contents and merge logic of Dogr's document stay private. |
 | `machines.rs` add, remove, connect and their errors | Moves | A `MachineAdmin` service with typed errors. |
 | `exec.rs`, `git.rs`, `agents.rs`, `worktree.rs`, `programs.rs`, `folder.rs` | Stays in `dogr-hc` | They use `machine.exec` through a thin call on the connection (`MachineExec`). |
@@ -870,7 +873,7 @@ benchmark. A result named `first_byte`, `live_ready` or `ready_offset` must neve
 |---|---|---|
 | M0 | This document. | Reviewed by the owner. |
 | M1 (done 2026-12-07) | Workspace skeleton, model types with serde, fixture harness, `info` and `world` commands with a stub backend. M1 also holds the typed `Error`, the `Backend` trait (info and world only), `World::validate`, `World::redacted` and the change queue; the service traits of section 9.1 and the stream types are left to M2. | The cross-backend model fixtures of section 13 pass (25 tests, golden files in `tests/golden`). The field-by-field audit of `dogr-hc` is done; its findings are in sections 5 and 9, and `ScopedMachineId`, `TabId` and `label` versus `name` are in the types. |
-| M2 (M2a done 2026-12-07: wire layer with frames, connection, channels and the D12 burst test; M2b to M2e open) | herdr adapter: move the connection code out of `dogr-hc`; `dogr-hc` uses it. Documents and machine services included. | The inventory of section 9 is complete; `NOTICE` is in place; no private dependency remains; the desktop behaves as before; moved tests pass; a live test on an isolated core passes; the endpoint context and start policy of section 8 are implemented; the sketches of section 9.1 are types; every queue is bounded and the acknowledgment rule (D12) passes the 32 MiB burst test; connecting and calls are cancellable; the desktop's saved-file migration (section 9.3) is done; the live tests are split. |
+| M2 (M2a done 2026-12-07: wire layer with frames, connection, channels and the D12 burst test; M2b done 2026-12-07: event lines, world mapping and `Watch`; M2c to M2e open) | herdr adapter: move the connection code out of `dogr-hc`; `dogr-hc` uses it. Documents and machine services included. | The inventory of section 9 is complete; `NOTICE` is in place; no private dependency remains; the desktop behaves as before; moved tests pass; a live test on an isolated core passes; the endpoint context and start policy of section 8 are implemented; the sketches of section 9.1 are types; every queue is bounded and the acknowledgment rule (D12) passes the 32 MiB burst test; connecting and calls are cancellable; the desktop's saved-file migration (section 9.3) is done; the live tests are split. |
 | M3 | Rex adapter, local: control and data sockets, APC filter, snapshot boundary, world mapping, input with D11, resize and ownership. | The parser and protocol fixtures pass; an **offline snapshot restore spike** in the desktop's test tree restores a synthetic snapshot (alternate screen, Unicode, scrollback, a non-ground parser continuation) with libghostty 1.0.2; a live test on an isolated Rex attaches, types and resizes. The spike includes a kitty image, a bounded decode and a peak-memory reading; the D11 fixtures pass; resize evidence arrives in order; the automatic-reply policy (Q11) is decided. |
 | M4 | Rex over SSH, and the scenarios `first_byte`, `live_ready`, `ready_offset`, `echo_latency`, `resize_settle` on both backends. | The probe protocol is published; loss accounting is in every record; `compare` rejects incompatible configurations. |
 | M5 | Desktop integration: backend choice when a machine is created; the client reads `Restore`. | One machine of each backend works in the same UI. |

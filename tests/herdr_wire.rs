@@ -11,7 +11,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use dogr_shell::herdr::errors::rpc_error;
@@ -28,131 +27,10 @@ use dogr_shell::{
     ActionRequired, CallOptions, CancelToken, Capability, CapabilityScope, ErrorKind, LimitKind,
     Limits,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 
-/// A hello result like the one a current core sends.
-fn std_hello() -> Value {
-    json!({
-        "framed": true, "generation": 1, "version": "9.9.9",
-        "core": {"id": "core-1", "name": "fake"},
-        "methods": ["hello", "terminal.run", "terminal.list", "terminal.attach", "terminal.put_begin", "doc.get",
-                    "doc.set", "events.subscribe", "machine.add", "machine.exec"],
-        "features": ["automatic_input", "resize_notifications"]
-    })
-}
-
-/// The hello reply line a core writes in plain mode.
-fn hello_line(result: Value) -> Vec<u8> {
-    format!("{}\n", json!({"jsonrpc": "2.0", "id": 0, "result": result})).into_bytes()
-}
-
-/// The other end of a connection: reads and writes real frames.
-struct FakeCore {
-    /// What the library wrote.
-    reader: BufReader<UnixStream>,
-    /// Where the fake core writes.
-    writer: UnixStream,
-}
-
-impl FakeCore {
-    /// Reads the hello line and answers it like a current core.
-    fn handshake(&mut self) {
-        let line = frame::read_line(&mut self.reader, 4096)
-            .unwrap()
-            .expect("a hello line");
-        let hello: Value = serde_json::from_slice(&line).unwrap();
-        assert_eq!(hello["method"], "hello");
-        assert_eq!(hello["params"]["framed"], true);
-        self.writer.write_all(&hello_line(std_hello())).unwrap();
-    }
-
-    /// Reads the next frame, `None` when the connection is gone.
-    fn next_frame(&mut self) -> Option<Frame> {
-        frame::read_frame(&mut self.reader, 16 << 20).ok().flatten()
-    }
-
-    /// Reads the next request of channel 0.
-    ///
-    /// Returns the request id, the method and the parameters.
-    fn request(&mut self) -> (u64, String, Value) {
-        let frame = self.next_frame().expect("a request");
-        assert_eq!((frame.channel, frame.kind), (0, kind::DATA));
-        let message: Value = serde_json::from_slice(&frame.payload).unwrap();
-        (
-            message["id"].as_u64().unwrap(),
-            message["method"].as_str().unwrap().to_owned(),
-            message["params"].clone(),
-        )
-    }
-
-    /// Writes one frame.
-    fn send(&mut self, channel: u32, kind: u8, payload: &[u8]) {
-        let bytes = frame::encode(channel, kind, payload, 16 << 20).unwrap();
-        self.writer.write_all(&bytes).unwrap();
-    }
-
-    /// Answers a request with a result.
-    fn reply(&mut self, id: u64, result: Value) {
-        let body = json!({"jsonrpc": "2.0", "id": id, "result": result});
-        self.send(0, kind::DATA, body.to_string().as_bytes());
-    }
-
-    /// Answers a request with an error object.
-    fn reply_error(&mut self, id: u64, error: Value) {
-        let body = json!({"jsonrpc": "2.0", "id": id, "error": error});
-        self.send(0, kind::DATA, body.to_string().as_bytes());
-    }
-
-    /// Answers an attach request with a channel number.
-    fn attach_reply(&mut self, id: u64, channel: u32) {
-        self.reply(
-            id,
-            json!({"channel": channel, "terminal": {"id": "t1"}, "automatic_input": true}),
-        );
-    }
-
-    /// Reads frames until the connection ends.
-    fn drain(&mut self) {
-        while self.next_frame().is_some() {}
-    }
-}
-
-/// Starts a fake core running `script` and returns the transport that reaches it.
-fn start(
-    script: impl FnOnce(&mut FakeCore) + Send + 'static,
-) -> (Box<dyn Transport>, JoinHandle<()>) {
-    let (near, far) = UnixStream::pair().unwrap();
-    let handle = std::thread::spawn(move || {
-        let mut core = FakeCore {
-            reader: BufReader::new(far.try_clone().unwrap()),
-            writer: far,
-        };
-        script(&mut core);
-    });
-    (Box::new(UnixTransport::from_stream(near)), handle)
-}
-
-/// Opens a connection to a fake core with the default limits.
-fn connect(script: impl FnOnce(&mut FakeCore) + Send + 'static) -> (Connection, JoinHandle<()>) {
-    connect_with(Limits::default(), script)
-}
-
-/// Opens a connection to a fake core with these limits.
-fn connect_with(
-    limits: Limits,
-    script: impl FnOnce(&mut FakeCore) + Send + 'static,
-) -> (Connection, JoinHandle<()>) {
-    let (transport, handle) = start(script);
-    let connection = Connection::open(
-        transport,
-        OpenOptions {
-            limits,
-            cancel: None,
-        },
-    )
-    .expect("connect");
-    (connection, handle)
-}
+mod common;
+use common::{FakeCore, connect, connect_with, hello_line, std_hello};
 
 /// A transport built from scripted bytes, for the cases a real socket cannot make.
 struct Scripted {

@@ -11,3 +11,12 @@ herdr-app (https://github.com/herdrdev/herdr-app), Apache License 2.0
       the bounded close and the tests are new. Changes are marked `DOGR:` in the file headers.
     src/herdr/errors.rs  <-  `RpcError` and `connect_error` of src/hc.rs (same clone and commit; the mapping to the
       typed error is new).
+    src/herdr/events.rs  <-  `EventLines` of src/hc.rs (same clone and commit): the event lines and how each event
+      changes a terminal record. Lines and the record count are bounded; the `herdr.seen` test aid and the rewriting
+      of parent addresses are not carried.
+    src/herdr/mapping.rs  <-  `src/world.rs` of the desktop's dogr-hc crate, itself derived from herdr-app at the same
+      commit: the grouping of terminals into spaces and tabs by their labels and the layout document. It now builds
+      the unified model; the machine list, link states and unplaced terminals are new.
+    src/herdr/watch.rs  <-  `src/watch.rs` of the desktop's dogr-hc crate (same origin): the worker that follows the
+      event stream and reads the machine list and documents again. The slot, the ordered change queue, source status
+      and the stop rules are new.
