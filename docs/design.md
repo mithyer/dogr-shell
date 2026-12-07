@@ -5,7 +5,9 @@ findings). Revision 3 merged three source audits of the desktop's current code (
 lifecycle, terminal stream and input) and listed seven proposals; revision 4 records that the owner accepted all of
 them as D12 to D18. The audit findings that are not decisions are open questions (section 15) or milestone gates
 (section 14).
-Nothing described here is implemented yet; the crate is still a skeleton. Facts are marked **verified** (read in
+Milestone 1 is implemented (2026-12-07): the model types with serde, the typed error, the `Backend` trait with a
+fixture backend, the pure change detection of D13, redaction, and the `info` and `world` commands. Everything else
+in this document is still a plan; no backend adapter exists. Facts are marked **verified** (read in
 documentation or source, with the source named) or **unverified** (an assumption that a fixture or a live check must
 settle before code depends on it).
 
@@ -29,7 +31,7 @@ All decisions of 2026-12-07 (owner). D11 was added after the first review; D12 t
 
 | # | Decision | Reason | Cost |
 |---|---|---|---|
-| D1 | **Workspace of two crates**: the library `dogr-shell` and a benchmark tool `dogr-shell-bench`. | The library stays free of command-line dependencies; both consumers share the same types, and the tool's JSON is the library's own types serialized. | AGENTS.md commit commands must change to `--workspace` when the second crate lands. |
+| D1 | **Workspace of two crates**: the library `dogr-shell` and a benchmark tool `dogr-shell-bench`. | The library stays free of command-line dependencies; both consumers share the same types, and the tool's JSON is the library's own types serialized. | The commit commands use `--workspace` (done in M1: `AGENTS.md`, `README.md`). |
 | D2 | **Input is bytes plus paste**: `Input::Bytes` and `Input::Paste`. Automatic terminal replies have their own call (section 6.3). | `Paste` lets Rex use its own paste event so the server applies bracketed paste by its own terminal modes. | The herdr adapter cannot know terminal modes, so a paste carries a hint from the client's terminal state. Rex limits `Bytes` (D11). |
 | D3 | **World updates are whole snapshots with an epoch and a sequence number**, published through a latest-wins slot. | Matches how the desktop already consumes the world; simple to test and to serialize; a slow consumer cannot make the adapter queue worlds. | More data than diffs on large worlds; the adapter must coalesce events. |
 | D4 | **The herdr-core connection moves from `dogr-hc` into `dogr-shell`** (framing, JSON-RPC, terminal streams, world mapping, the generic document and machine services). `dogr-hc` keeps what is not connection code and uses `dogr-shell` for the connection (section 9). | One implementation of the connection for the desktop and for the benchmark. | A larger first migration. Copied code keeps its license headers and gets a `NOTICE` entry **in this repository**, because the notice in the private parent does not travel with a public library (Apache-2.0). |
@@ -56,13 +58,17 @@ dogr-shell/
   NOTICE                # attribution for code adapted from Apache-2.0 projects
   src/
     lib.rs
-    model/              # ids, world, capabilities, backend info (serde types, no I/O)
-    stream.rs           # StreamItem, Input, AttachOptions, errors
-    backend.rs          # the Backend trait and the connection description
+    model/              # ids, world, capabilities, backend info, validation, redaction (serde types, no I/O) [M1]
+    error.rs            # the typed Error of D14 [M1]
+    change.rs           # activity changes between two worlds and the bounded ChangeQueue of D13 [M1]
+    fixture.rs          # FixtureBackend and the synthetic sample worlds [M1]
+    stream.rs           # StreamItem, Input, AttachOptions
+    backend.rs          # the Backend trait (M1: info and world only) and the connection description
     transport/          # unix socket, child stdio, tcp+tls, ssh forward (byte streams only)
     herdr/              # frames, JSON-RPC, world mapping, terminal stream, documents, machines
     rex/                # control socket, data socket, APC filter, snapshot boundary, world mapping
-  tests/fixtures/       # synthetic wire transcripts and their golden unified JSON
+  tests/golden/         # golden unified JSON written from the sample worlds (`UPDATE_GOLDEN=1` rewrites them) [M1]
+  tests/fixtures/       # synthetic wire transcripts (from M2 on)
   bench/                # package `dogr-shell-bench` (binary `dogr-shell-bench`) and its probe program
   docs/design.md
 ```
@@ -742,7 +748,11 @@ rexy (MIT) may be adapted with its notice. Nothing is copied from rex-linux (no 
 
 ## 11. Command-line tool and JSON output
 
-The tool lives in the `bench` crate. Output on a terminal is a table; `--json` switches to JSON.
+The tool lives in the `bench` crate. Output on a terminal is a table; `--json` switches to JSON, and so does a pipe or
+a file, so a script always gets JSON (one line per object, indented only on a terminal). Until a real adapter exists
+the source is a stub: `--stub herdr|rex` selects a built-in synthetic world, and `--fixture <file>` reads a world
+written by `world --json` (checked by `World::validate`; the error never repeats the file's text). A failure prints
+`error: <kind>: <message>` on standard error and exits with status 1.
 
 | Command | Output |
 |---|---|
@@ -850,14 +860,14 @@ benchmark. A result named `first_byte`, `live_ready` or `ready_offset` must neve
     `ssh` ignores `$HOME` and would otherwise read the owner's real keys and known hosts.
 - No live test ever connects to a running user session, and none touches the owner's Rex or herdr.
 - Before a commit: `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`,
-  `cargo test --locked` (with `--workspace` once the second crate exists), `git diff --check`.
+  `cargo test --locked`, each with `--workspace`, and `git diff --check`.
 
 ## 14. Milestones
 
 | Step | Content | Gate before it counts as done |
 |---|---|---|
 | M0 | This document. | Reviewed by the owner. |
-| M1 | Workspace skeleton, model types with serde, fixture harness, `info` and `world` commands with a stub backend. | The cross-backend model fixtures of section 13 pass. The field-by-field audit of `dogr-hc` is done; its findings are in sections 5 and 9, and `ScopedMachineId`, `TabId` and `label` versus `name` are in the types. |
+| M1 (done 2026-12-07) | Workspace skeleton, model types with serde, fixture harness, `info` and `world` commands with a stub backend. M1 also holds the typed `Error`, the `Backend` trait (info and world only), `World::validate`, `World::redacted` and the change queue; the service traits of section 9.1 and the stream types are left to M2. | The cross-backend model fixtures of section 13 pass (25 tests, golden files in `tests/golden`). The field-by-field audit of `dogr-hc` is done; its findings are in sections 5 and 9, and `ScopedMachineId`, `TabId` and `label` versus `name` are in the types. |
 | M2 | herdr adapter: move the connection code out of `dogr-hc`; `dogr-hc` uses it. Documents and machine services included. | The inventory of section 9 is complete; `NOTICE` is in place; no private dependency remains; the desktop behaves as before; moved tests pass; a live test on an isolated core passes; the endpoint context and start policy of section 8 are implemented; the sketches of section 9.1 are types; every queue is bounded and the acknowledgment rule (D12) passes the 32 MiB burst test; connecting and calls are cancellable; the desktop's saved-file migration (section 9.3) is done; the live tests are split. |
 | M3 | Rex adapter, local: control and data sockets, APC filter, snapshot boundary, world mapping, input with D11, resize and ownership. | The parser and protocol fixtures pass; an **offline snapshot restore spike** in the desktop's test tree restores a synthetic snapshot (alternate screen, Unicode, scrollback, a non-ground parser continuation) with libghostty 1.0.2; a live test on an isolated Rex attaches, types and resizes. The spike includes a kitty image, a bounded decode and a peak-memory reading; the D11 fixtures pass; resize evidence arrives in order; the automatic-reply policy (Q11) is decided. |
 | M4 | Rex over SSH, and the scenarios `first_byte`, `live_ready`, `ready_offset`, `echo_latency`, `resize_settle` on both backends. | The probe protocol is published; loss accounting is in every record; `compare` rejects incompatible configurations. |

@@ -5,7 +5,7 @@ The first planned backends are [herdr-core](https://github.com/herdrdev/herdr-co
 and [Rex](https://www.superlogical.com/rex/docs/reference/api).
 The goal is to let Dogr use the same machine, workspace, tab, and pane model with either backend.
 
-**Status:** Repository and build skeleton only. There are no backend adapters, stable APIs, or releases yet.
+**Status:** Milestone 1. The unified model, the typed error, a fixture backend and the `dogr-shell-bench` commands `info` and `world` exist. There are no backend adapters, stable APIs, or releases yet.
 
 ## Scope
 
@@ -25,9 +25,17 @@ The design draft, decisions, unified model, output format and benchmark plan are
 The pinned Rust toolchain is declared in `rust-toolchain.toml`. The library builds on its own; it does not require a Dogr Desktop checkout.
 
 ```sh
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+```
+
+Try the command-line tool on its built-in synthetic worlds (no backend is contacted):
+
+```sh
+cargo run -p dogr-shell-bench -- world              # a table on a terminal, JSON when piped
+cargo run -p dogr-shell-bench -- info --stub rex --json
+cargo run -p dogr-shell-bench -- world --redact --json
 ```
 
 ## License
