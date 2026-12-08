@@ -2,12 +2,15 @@
 
 Dogr Shell is an early-stage Rust library for connecting to terminal session backends.
 The first backend is [herdr-core](https://github.com/herdrdev/herdr-core); [Rex](https://www.superlogical.com/rex/docs/reference/api)
-is planned next. The goal is to let Dogr use the same machine, workspace, tab, and pane model with either backend.
+is the second. The goal is to let Dogr use the same machine, workspace, tab, and pane model with either backend.
 
 **Status:** Milestones 1 and 2 are done: the unified model, the typed error, a fixture backend, the herdr-core adapter
 (connection, world watch, terminal attachments with input and resize) and the services a desktop needs (documents,
-machine administration, running a program, starting and killing terminals, file transfer). The Rex adapter, a stable
-API and releases do not exist yet. Until the first tag the API may change at any time.
+machine administration, running a program, starting and killing terminals, file transfer). Milestone 3, the Rex adapter
+for a server on this computer, is built (control connection, world watch, terminal attachments with snapshot restore,
+input, resize and size ownership) and checked against a real Rex on an isolated socket; Rex over SSH and the
+command-line flag for it are still to do. A stable API and releases do not exist yet. Until the first tag the API may
+change at any time.
 
 ## Scope
 
@@ -23,7 +26,7 @@ API and releases do not exist yet. Until the first tag the API may change at any
 | As a library in your own program | A git dependency with a release tag, `dogr-shell = { git = "https://github.com/mithyer/dogr-shell", tag = "vX.Y.Z" }`. Not on crates.io yet (`publish = false`; see the design, D20). | No tag exists yet. |
 | As a command-line tool | One program, `dgr`, to look at a backend's world (`info`, `world`, `watch`) and to measure backends against each other (`bench`). | Planned (milestone M2f). Today the tool is still called `dogr-shell-bench` and has `info` and `world`, on built-in synthetic worlds only. |
 
-Cargo features: `herdr` (the herdr-core adapter, on by default); `rex` will join it with milestone 3.
+Cargo features: `herdr` (the herdr-core adapter) and `rex` (the Rex adapter; it brings in `tungstenite` for the WebSocket framing), both on by default.
 
 ## Design
 
@@ -45,6 +48,13 @@ the `hc` program of a herdr-core installation:
 
 ```sh
 DOGR_SHELL_HC=$(command -v hc) cargo test --test herdr_live -- --ignored --test-threads=1
+```
+
+The Rex live tests (`tests/rex_live.rs`) do the same with a scratch Rex server (own socket, state folder and `HOME`, under
+`/tmp`). They need the `rex` program of a Rex installation, and there is deliberately no default for it:
+
+```sh
+DOGR_SHELL_REX="/path/to/Rex Server.rex/Contents/MacOS/rex" cargo test --test rex_live -- --ignored --test-threads=1
 ```
 
 Try the command-line tool on its built-in synthetic worlds (no backend is contacted):

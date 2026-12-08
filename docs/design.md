@@ -29,7 +29,7 @@ The client stays responsible for drawing a terminal.
 
 ## 2. Decisions
 
-All decisions of 2026-12-07 (owner). D11 was added after the first review; D12 to D18 come from the second audit round (revision 3) and were accepted by the owner as recommended. D19 to D21 (revision 5, 2026-12-08) are the packaging decisions; for each the owner chose the option marked as recommended. "Recommended" means the owner accepted the recommendation.
+All decisions of 2026-12-07 (owner). D11 was added after the first review; D12 to D18 come from the second audit round (revision 3) and were accepted by the owner as recommended. D19 to D21 (revision 5, 2026-12-08) are the packaging decisions; for each the owner chose the option marked as recommended. "Recommended" means the owner accepted the recommendation. D22 to D24 (2026-12-08) were made while the Rex adapter was built (M3); they follow D8, D10 and section 6.4, are listed here so they can be reviewed, and have not been confirmed one by one.
 
 | # | Decision | Reason | Cost |
 |---|---|---|---|
@@ -54,6 +54,9 @@ All decisions of 2026-12-07 (owner). D11 was added after the first review; D12 t
 | D19 | **One command-line tool, named `dgr`**: package `dogr-shell-cli` in `cli/`, one binary with the subcommands `info`, `world`, `watch`, `bench run`, `bench compare` and a hidden `probe` (sections 11 and 12). It replaces the benchmark-only tool `dogr-shell-bench`. | Looking at a world and measuring a backend are the same tool over the same library, so there is one thing to install and one set of output rules. `dgr` is short enough to type all day. | The rename touches this document, `README.md` and the crate's tests. `cargo install dogr-shell` would install the library crate, which has no program; the install name is `dogr-shell-cli` (section 3.1). Whether another program called `dgr` is on a user's `PATH` has not been checked. Alternatives not chosen: keep `dogr-shell-bench` and add `watch` (the name says benchmark only), or two programs, one to look and one to measure (two installs and a shared third crate). |
 | D20 | **The library is distributed by git address and tag; `publish = false` stays until after M4.** Release tags are `vX.Y.Z`; before 1.0 a minor version may break the API and a patch version does not. | The API is still moving: Rex adds a backend, and the desktop is the first real user. A tag is enough for the desktop (a path dependency) and for early outside users. | A crate that depends on a git address cannot itself be published to crates.io, so outside libraries cannot build on `dogr-shell` yet. Alternative not chosen: publish to crates.io now (easiest to depend on, but needs an API promise, a free crate name that has not been checked, and the API will change with Rex). |
 | D21 | **Safe defaults for the tool.** The read-only commands (`info`, `world`, `watch`) may connect to any instance, including a person's running one. A command that attaches to a terminal, resizes, or writes (`bench run`) runs only on an instance the tool creates itself; connecting it to an existing instance needs an explicit address and the flag `--allow-attach`. | Looking is harmless, so the tool is useful on a real session; measuring attaches and resizes, and the owner's terminals must never be disturbed by a benchmark. | The tool needs a helper that creates an isolated instance (Q15). Alternative not chosen: require an isolated instance for every command (safest, but a person could not look at their own world with it). |
+| D22 | **Rex WebSocket framing is done by `tungstenite`, behind the cargo feature `rex`.** The crate only reads and checks the frames of the peer and encodes ours (no TLS, no compression, no handshake helper beyond the HTTP upgrade); the library moves the bytes itself on two threads per link with a bounded writer queue (`src/rex/ws.rs`), so a slow peer never blocks a sender. | Masking, fragmentation, ping and the close handshake are easy to get subtly wrong; a framer that is not ours costs one small dependency and keeps D10 (threads, no async runtime) and the limits of section 7.3. | A new dependency for outside users who turn `rex` on (it is on by default). Alternative not chosen: write the framing ourselves (no dependency, but a second protocol implementation to audit). |
+| D23 | **Rex structure is event driven, Rex content is polled.** The watch calls `session.attach_all` once and reads a session again when an event says it changed (`session_created`, `session_destroyed` and `session_moved` read the list again; `session_view_changed` reads the session only when its revision is higher than the one held; `block_created`, `block_closed` and `block_owner_changed` read the session's blocks; `event_dropped` reads everything it names). Title, folder, foreground process, program status and size have no event in Rex 1.0.1, so the worker asks the block methods again on a slow tick (default 3 s, `WatchConfig::tick`), a block with no answer yet at once; a read that fails keeps the old value and marks its source stale. | It is the only way to get those values without parsing every terminal stream, which belongs to the attachment and not to the world (Q10). | A change of title or folder shows up to one tick late, and an idle server costs a few small calls per terminal every tick. Alternative not chosen: read the same facts from the terminal stream of every pane (fast, but needs an attachment per pane). |
+| D24 | **Taking and giving up the size is an explicit, queued call.** `AttachmentHandle::claim_size(SizeClaim::Take or Request)` and `release_size()` return `OwnershipOutcome::Accepted` or `Unsupported` (an observer, and every herdr-core attachment: its last-active-viewer rule has nothing to claim). The call is ordered with the input and the resizes of the attachment, so a resize that follows a claim is the owner's resize. Who owns the size afterwards is read from `Pane.size_owner` in the world, never from the reply. | Every call of the trait is non-blocking (section 7.1), and Rex answers a claim only after the server has queued it (`request` waits for the current owner). A reply that said "granted" would be a promise the library cannot keep. | A caller that needs to know has to watch the world. A refused claim has no ticket and is silent, like a refused resize. Alternative not chosen: a blocking call that waits for the owner (simple to read, but it breaks the rule that no call blocks). |
 
 ## 3. Packaging
 
@@ -78,13 +81,20 @@ dogr-shell/
     herdr/              # frame.rs, errors.rs, channel.rs, connection.rs [M2a]; events.rs (event lines), mapping.rs (records to
                         # the unified world), watch.rs (`Watch`) [M2b]; attachment.rs (`Connection::attach`) [M2c];
                         # services.rs (the traits of `src/services.rs` on a `Connection`), base64.rs [M2d]
-    rex/                # control socket, data socket, APC filter, snapshot boundary, world mapping
+    rex/                # ws.rs (WebSocket link, D22), control.rs (`RexConnection`: calls, events, attach helpers), handshake.rs (HELLO,
+                        # WELCOME, RESUME, REJECT), snapshot.rs (where the Ghostty snapshot ends), apc.rs (Rex messages in the stream),
+                        # terminal.rs (stream to items), attachment.rs (`RexConnection::attach_block`, input executor, ownership calls),
+                        # mapping.rs (answers to the unified world), watch.rs (`Watch`, D23), errors.rs [M3]
   tests/golden/         # golden unified JSON written from the sample worlds (`UPDATE_GOLDEN=1` rewrites them) [M1]
   tests/herdr_wire.rs   # the herdr wire layer against a fake core over a socket pair [M2a]
   tests/herdr_watch.rs  # the watch (first world, events, changes, stale sources, tick, refresh, limits) against a fake core [M2b]
   tests/herdr_attach.rs # attachments: request, observer, order, close table, paste, full queue, detach, end reasons [M2c]
   tests/herdr_services.rs # the services: exact parameters, routing by machine, errors, limits, unsupported cores [M2d]
   tests/common/         # the fake core shared by the herdr tests [M2a, M2b]
+  tests/rexcommon/      # the fake Rex server (real WebSocket, `tungstenite` server side) shared by the Rex tests, and `isolated.rs`, the
+                        # scratch Rex server of the live tests [M3]
+  tests/rex_wire.rs, rex_data.rs, rex_watch.rs  # the control connection, the data stream and attachments, and the watch against the fake server [M3]
+  tests/rex_live.rs     # `#[ignore]` checks against a real Rex on an isolated socket (section 13) [M3]
   tests/fixtures/       # synthetic wire transcripts (from M2b on)
   cli/                  # package `dogr-shell-cli` (binary `dgr`, D19): the commands of section 11 and the benchmark probe
                         # (`dgr probe`). Until M2f it is still `bench/` with the binary `dogr-shell-bench` and the commands `info`, `world`.
@@ -120,7 +130,7 @@ What is still to do before the first tag (milestone M2g, section 14):
 | Continuous checks | There is no `.github` folder. Add one workflow that runs the commands of section 13 without the `#[ignore]` live tests. |
 | Growing enums | About 92 public enums and structs, 3 marked `#[non_exhaustive]`. Mark the ones that will grow (`ErrorKind`, `Capability`, `StreamItem`, `EndReason` and the like), or every new member breaks an outside `match`. The desktop then needs a wildcard arm. |
 | Lowest Rust version | `rust-version` is 1.98.1, the newest compiler. Find out whether the library really needs it (Q16). |
-| Feature list | `herdr` is on by default; `rex` joins it in M3. Document both in `README.md` and in the crate's documentation. |
+| Feature list | `herdr` and `rex` are both on by default (`rex` since M3). Document both in `README.md` and in the crate's documentation (`README.md` done 2026-12-08). |
 | Build output | Never commit a machine's path. The desktop's `tools/install-external-target.py` writes an ignored `.cargo/config.toml` in its own checkout of the library (target on the external disk); a standalone clone builds into `./target` or uses `CARGO_TARGET_DIR`. |
 
 ## 4. Layers
@@ -226,8 +236,8 @@ pub struct TabId { pub workspace: WorkspaceId, pub native: String }
 - herdr-core reuses native ids across machines (every machine has a workspace `herdr-core` and a tab
   `herdr-core.1` for terminals without labels), so a native id alone is never unique; `machine` is part of every id.
 - `MachineId` for herdr-core is the core's persistent id (the one remote routing accepts), not its name, because
-  names can be reused by another machine. For Rex the stable server identity is **unverified** (Q12); until it is
-  found the id is derived from the endpoint and documented as unstable across moves.
+  names can be reused by another machine. For Rex it is the server's `host_id` from `server.status` (Q12, answered
+  2026-12-08): it survives a restart and a move of the endpoint while the state directory stays the same.
 - Ids keep the backend's own text in `native` (`t7`, `block:<uuid>`), which is also what routing needs.
 - Stability: ids survive reconnects as far as the backend's native ids do (Rex ids are never reused; herdr terminal
   ids belong to one core process run and are unverified across a core restart, which is why `epoch` exists).
@@ -310,6 +320,8 @@ the grid size, the machine's link state and the core's own words for why it is n
 | Pane | core terminal (`t7`, `box/t7`) | block (`block:<uuid>`) of a terminal flavor | |
 | Layout | none (the client's own document) | server-owned layers and splits | Asymmetric on purpose (`LayoutServerOwned`). |
 | Activity | terminal status (`idle`, `working`, `blocked`, `error`, `done`) | `program_status` | |
+| Machine | the core's own machine (its id comes from the hello), and the machines the core proxies | the server, identified by `host_id` of `server.status` (Q12), origin `Host`, link always `Connected` | One Rex connection is one machine (Q2). |
+| Size owner (`Pane.size_owner`) | the last active viewer (not visible as an owner) | the `owner` of the block in `session.list_blocks` compared with this connection's `client_id`: `Me`, `Other` or `Nobody` | A block made by `session.create` has no owner. |
 
 ### 5.4 Keeping the world current
 
@@ -322,7 +334,7 @@ older epoch is discarded by the adapter before it reaches the slot.
 |---|---|---|
 | Start | `events.subscribe` returns a snapshot with `seq`, then notifications | `session.bootstrap` (or attach), buffer events that arrive meanwhile, apply those with `seq` above the response's `seq` |
 | Structure changes | notifications | `session_view_changed` carries only a revision; refetch the view only when the revision is higher than the one held; ignore older ones |
-| Content changes (cwd, process, status, title) | notifications (`status`, `title`, `foreground`, `size`, ...) | **Unverified** which events or calls give them (Q10); `session.view` describes structure only |
+| Content changes (cwd, process, status, title) | notifications (`status`, `title`, `foreground`, `size`, ...) | No event in Rex 1.0.1 (Q10): the block methods `title`, `pwd`, `process`, `program_status` and `size` are asked again on a slow tick (D23); `session.view` describes structure only |
 | Documents | document changes arrive as notifications; the adapter refreshes the document it holds | not applicable |
 | Resync triggers | `missed` (fresh snapshot), reconnect | reconnect (sequence restarts, a fresh read is required), `event_dropped`, a gap in `seq` |
 
@@ -553,6 +565,25 @@ The benchmark never waits for an acknowledgment that may not come (section 12).
   an explicit call. `AttachMode::Observe` refuses every call that could change the terminal: input, resize, focus and
   ownership. While the owner is `Unknown` the desktop keeps its own time rule for showing that another window sets
   the size.
+
+**As built (M3, 2026-12-08).** `AttachmentHandle::claim_size(SizeClaim)` and `release_size()` (D24) send
+`session.own_block` with `mode` `take` or `request`, and `session.disown_block`, for the attachment's block. They go
+through the attachment's ordered input queue, so a resize after a claim is not merged with a resize before it, and they
+need no ticket: a refused claim changes nothing else on the stream. An observer, and every herdr-core attachment, gets
+`OwnershipOutcome::Unsupported` and nothing is sent. `Pane.size_owner` is the block's `owner` in `session.list_blocks`
+compared with `RexConnection::client_id()`; the watch reads it again on `block_owner_changed`. Checked on a real Rex
+1.0.1 (`tests/rex_live.rs[the_size_owner_follows_the_claims]`):
+
+| Step | The world says |
+|---|---|
+| A block made by `session.create`, nobody attached | `Nobody` |
+| A takes | `Me` (for A's watch) |
+| B requests while A owns | `Me`: B waits in line |
+| A releases | `Other`: B, first in line, owns it |
+| B resizes, then A takes | `Me`; B's resize had applied while B owned it |
+| A releases again | `Other`: the owner A pushed out was next in line (observed, not documented) |
+| B releases, nobody is in line | `Nobody` |
+| B takes, then B's connection closes | `Other`, then `Nobody` |
 
 ### 6.5 Flow control and resume
 
@@ -863,6 +894,7 @@ rexy (MIT) may be adapted with its notice. Nothing is copied from rex-linux (no 
 | The server answers a program's terminal queries itself, with no client attached: DA1, DA2, XTVERSION, DSR 5 and 6, OSC 4, DECRQM, kitty keyboard and kitty graphics queries, XTWINOPS 14, 16 and 18, DECRQSS. OSC 10, 11 and 12 get an answer only after `terminal.set_theme`. | Rex | verified live | Q11, Q13 |
 | `server.status` reports `instance_id` (new at every start) and `host_id` (the same across restarts with the same state directory, new for a new one). | Rex | verified live | Q12 |
 | Real data-stream snapshots of Rex Server 1.0.1 restore with libghostty-vt 1.0.2 (`ghostty_snapshot_decoder_*`): alternate screen, 300 and about 96000 history rows, wide and styled text, a parser stopped inside a CSI, UTF-8, OSC or kitty command (the server includes the continuation), and a still kitty image (pixels arrive after READY). The end found by walking records (CRC-32C checked) equals the decoder's `SOURCE_OFFSET` on all ten real snapshots. The snapshot is followed at once by the first `resize` message, and snapshot plus live output joined without a gap or repeat. Rex keeps a bounded scrollback, so a snapshot was at most about 16 MB (observed, not documented). A wrong version, a wrong magic, a cut snapshot and 750 randomly damaged snapshots were refused or harmless, with no crash. Not covered: another Rex version, animated or large images. | Rex | verified live | `docs/rex-live-research.md` section 3; Q3 |
+| `session.own_block` (`take`: owner at once; `request`: owner only when nobody is, otherwise waits in line) and `session.disown_block`; a block made by `session.create` has no owner; the owner leaving or closing its connection frees the block; `block_owner_changed` is an event of the session. A change of owner alone sends no APC `resize` message. | Rex | verified live (2026-12-08) | `tests/rex_live.rs`; section 6.4 |
 | A single `ssh -L` forward of the server socket serves both the control and the data connections. | Rex | verified for rexy's approach, not exercised by us | rexy `src/ssh.rs` |
 
 ## 11. Command-line tool and JSON output
@@ -888,7 +920,7 @@ benchmark commands always write JSON Lines. Progress and diagnostics go to stand
 | `--stub herdr\|rex` | A built-in synthetic world; no backend is contacted. Exists today. |
 | `--fixture <file>` | A world written by `world --json` (checked by `World::validate`). Exists today. |
 | `--socket <path>` | The herdr-core socket of a running core. The first live source (M2f). Finding the socket from a session name needs the endpoint rules of section 8 and waits for M4 (Q4). |
-| `--rex <address>` | A Rex server; arrives with M3. |
+| `--rex <address>` | A Rex server. The library side exists (M3); the flag waits for a trait that `Watch` of both backends share, so the tool does not need to know which adapter it holds. |
 
 **Safety (D21).** `info`, `world` and `watch` only read, so they may be pointed at a running session. `bench run`
 attaches to terminals, resizes and writes: it creates its own isolated instance and refuses another address unless
@@ -998,7 +1030,12 @@ benchmark. A result named `first_byte`, `live_ready` or `ready_offset` must neve
   - herdr-core: scratch session name, scratch `XDG_*` and `HOME`, an owned socket directory (mode 0700), and an
     `EndpointContext` built from a clean map (no inherited `HC_SOCKET`).
   - Rex: its own `--listen` socket, `--state-dir` **and** `--config`, scratch `HOME` and `XDG_*`, an owned socket
-    directory; the process identity is checked before it is signalled.
+    directory; the process identity is checked before it is signalled. **As built (M3):** `tests/rexcommon/isolated.rs`
+    builds the server's environment from a clean map under `/tmp/dsr-<pid>`, takes the program from `DOGR_SHELL_REX`
+    (there is no default, so a `rex` found on `PATH` can never be the owner's), signals only the child it started, and
+    reports every process below it that is still alive after the stop (the terminals' `login` and shells) and every new
+    Rex server. Run: `DOGR_SHELL_REX="<path>/Rex Server.rex/Contents/MacOS/rex" cargo test --test rex_live --
+    --ignored --test-threads=1`. Three checks pass in about 2 seconds (first world, echo and resize, size owner).
   - SSH: a scratch `sshd` on a spare port with a scratch host key, and a **controlled client**: scratch ssh
     configuration (`-F`), explicit identity (`-i`, `IdentitiesOnly=yes`) and scratch `UserKnownHostsFile`, because
     `ssh` ignores `$HOME` and would otherwise read the owner's real keys and known hosts.
@@ -1017,7 +1054,7 @@ benchmark. A result named `first_byte`, `live_ready` or `ready_offset` must neve
 | M2 (M2a done 2026-12-07: wire layer with frames, connection, channels and the D12 burst test; M2b done 2026-12-07: event lines, world mapping and `Watch`; M2c done 2026-12-07: attachments, input, observer rule, close table; M2d done 2026-12-07: the services and the named documents of the watch; M2e done 2026-12-08: the desktop runs on the library's types directly, with no facade; M2 is closed without the endpoint context and the start policy, see the note below the table) | herdr adapter: move the connection code out of `dogr-hc`; `dogr-hc` uses it. Documents and machine services included. | The inventory of section 9 is complete; `NOTICE` is in place; no private dependency remains; the desktop behaves as before; moved tests pass; a live test on an isolated core passes; the sketches of section 9.1 are types; every queue is bounded and the acknowledgment rule (D12) passes the 32 MiB burst test; connecting and calls are cancellable; the desktop's saved-file migration (section 9.3) is done; the live tests are split. |
 | M2f (command line; after M2, no desktop dependency) | Rename `bench/` to `cli/`, package `dogr-shell-cli`, binary `dgr` (D19). Add `watch` and the source `--socket`. Move `run` and `compare` under `bench`; the hidden `probe` subcommand comes with the first scenario. | `dgr info`, `dgr world` and `dgr watch` work against an isolated core (and against a fixture) with the output rules of section 11; the tests of the crate run the real binary; `README.md` shows the new name. Land it after the desktop's M2e work has merged, so the two do not edit the same files. |
 | M2g (open-source readiness) | The list in section 3.1: `README.md`, the workflow, `#[non_exhaustive]` on the enums that will grow, the lowest Rust version. | The workflow passes on a clean clone without the desktop; the library builds with `--no-default-features`; the first tag can be cut (D20). |
-| M3 | Rex adapter, local: control and data sockets, APC filter, snapshot boundary, world mapping, input with D11, resize and ownership. | The parser and protocol fixtures pass; an **offline snapshot restore spike** in the desktop's test tree restores a synthetic snapshot (alternate screen, Unicode, scrollback, a non-ground parser continuation) with libghostty 1.0.2; a live test on an isolated Rex attaches, types and resizes. The spike includes a kitty image, a bounded decode and a peak-memory reading (the same cases were run by hand on 2026-12-08 against real captures, see `docs/rex-live-research.md` section 3; the automated spike has to reproduce them with fixtures that hold no Rex bytes until Q6 is answered); the D11 fixtures pass; resize evidence arrives in order; the automatic-reply policy (Q11) is decided. |
+| M3 (done except the snapshot restore spike, 2026-12-08: wire link and control connection, snapshot walker, APC filter and stream decoder, attachments with input and resume, world mapping and `Watch`, ownership calls, live tests on an isolated Rex) | Rex adapter, local: control and data sockets, APC filter, snapshot boundary, world mapping, input with D11, resize and ownership. | The parser and protocol fixtures pass; an **offline snapshot restore spike** in the desktop's test tree restores a synthetic snapshot (alternate screen, Unicode, scrollback, a non-ground parser continuation) with libghostty 1.0.2; a live test on an isolated Rex attaches, types and resizes. The spike includes a kitty image, a bounded decode and a peak-memory reading (the same cases were run by hand on 2026-12-08 against real captures, see `docs/rex-live-research.md` section 3; the automated spike has to reproduce them with fixtures that hold no Rex bytes until Q6 is answered); the D11 fixtures pass; resize evidence arrives in order; the automatic-reply policy (Q11) is decided. |
 | M4 | Rex over SSH, and the scenarios `first_byte`, `live_ready`, `ready_offset`, `echo_latency`, `resize_settle` on both backends. | The probe protocol is published; loss accounting is in every record; `compare` rejects incompatible configurations. |
 | M5 | Desktop integration: backend choice when a machine is created; the client reads `Restore`. | One machine of each backend works in the same UI. |
 | M6 | The remaining scenarios: `flood`, `reconnect`, `world_latency`, `scale`, `transport`. | Delivered-versus-generated accounting exists; the slow-consumer behavior of Rex is recorded. |
@@ -1039,7 +1076,7 @@ M3 and M4 together are the owner's "local plus SSH" first milestone for Rex.
 | Q7 | Mouse and wheel as structured Rex events? | Rex has `mouse` and `wheel` events with schemas the server publishes. | Out of scope until the desktop needs it; also the likely answer for Rex mouse input beyond ASCII. |
 | Q8 | Windows named pipes for both backends. | The desktop targets Windows later. | One `transport` module per OS; test on Windows. |
 | Q9 | Does the server's own method schema (`GET /api/help`) show any binary-safe input route beyond `terminal.write`? | D11 limits Rex input to UTF-8. Rex is not installed on this machine, so only the published documentation was searched. | **Answered 2026-12-08: no binary-safe route.** D11 stands: Rex input is UTF-8 text through `terminal.write` or structured events; `BinaryInput` is not offered on Rex. |
-| Q10 | Which Rex events or calls give cwd, foreground process, title and program status changes, and is "waiting" the same as `Blocked`? | The desktop's pane rows need them. | **Answered 2026-12-08.** Title, working directory and program status (OSC 0 or 2, OSC 7, OSC 7501) arrive inside the terminal stream as the program prints them; `title`, `pwd`, `process`, `program_status` and `ports` are pull methods that agree with them. No event announces a change. "Waiting" is the OSC 7501 state `blocked` (states: idle, working, blocked, done, failed). Parse the stream; use the pull methods for the first value. |
+| Q10 | Which Rex events or calls give cwd, foreground process, title and program status changes, and is "waiting" the same as `Blocked`? | The desktop's pane rows need them. | **Answered 2026-12-08.** Title, working directory and program status (OSC 0 or 2, OSC 7, OSC 7501) arrive inside the terminal stream as the program prints them; `title`, `pwd`, `process`, `program_status` and `ports` are pull methods that agree with them. No event announces a change. "Waiting" is the OSC 7501 state `blocked` (states: idle, working, blocked, done, failed). Parse the stream; use the pull methods for the first value. **As built (D23):** the world does not parse streams; the watch asks the pull methods on a slow tick. |
 | Q11 | Should the client's automatic terminal replies reach a Rex program? | The Rex server hosts the terminal and answers queries itself. Dropping the client's replies is right only if the server answers every query class; a duplicate reply can confuse a program. | **Answered 2026-12-08.** The server answers every query class itself, so the client's automatic replies must not reach a Rex program (they would be duplicates). Dropped and counted stays the rule. |
 | Q12 | What is a Rex server's stable identity for `MachineId`? | Ids must survive an endpoint change. | **Answered 2026-12-08.** Use `host_id` from `server.status` (also on every block of `session.list_blocks`). It stays the same while the state directory stays and changes with a new one; Rex says it means nothing beyond "same files". `instance_id` changes at every start and must not be used. |
 | Q13 | Who answers a program's color queries, and when does a `Theme` update replace the client's own theme? | A Rex snapshot and `theme` messages carry colors; the client has its own theme. Two authorities would disagree. | **Answered 2026-12-08.** The server answers colour queries, from the colours set by `terminal.set_theme`, which applies at once only when the caller owns the block or no client does. Before a theme is set it does not answer OSC 10, 11 and 12. The client therefore sends its theme with `set_theme` when it owns the pane, keeps its own reply path off, and applies the `theme` APC message to its screen. |
