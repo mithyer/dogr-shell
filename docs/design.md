@@ -1,13 +1,15 @@
 # Dogr Shell design
 
-Status: design draft, revision 4, 2026-12-07. Revision 2 answered an independent review (2 blockers, 16 major, 3 minor
+Status: design draft, revision 5, 2026-12-08. Revision 2 answered an independent review (2 blockers, 16 major, 3 minor
 findings). Revision 3 merged three source audits of the desktop's current code (world model, services and
 lifecycle, terminal stream and input) and listed seven proposals; revision 4 records that the owner accepted all of
-them as D12 to D18. The audit findings that are not decisions are open questions (section 15) or milestone gates
+them as D12 to D18; revision 5 records the packaging decisions D19 to D21 (one command-line tool named `dgr`,
+distribution by git tag, safe defaults for the tool). The audit findings that are not decisions are open questions (section 15) or milestone gates
 (section 14).
 Milestone 1 is implemented (2026-12-07): the model types with serde, the typed error, the `Backend` trait with a
-fixture backend, the pure change detection of D13, redaction, and the `info` and `world` commands. Everything else
-in this document is still a plan; no backend adapter exists. Facts are marked **verified** (read in
+fixture backend, the pure change detection of D13, redaction, and the `info` and `world` commands. Milestone 2 (the
+herdr-core adapter and the services, section 14) is implemented too; the Rex adapter, `watch` and the benchmark
+scenarios are still plans. Facts are marked **verified** (read in
 documentation or source, with the source named) or **unverified** (an assumption that a fixture or a live check must
 settle before code depends on it).
 
@@ -27,11 +29,11 @@ The client stays responsible for drawing a terminal.
 
 ## 2. Decisions
 
-All decisions of 2026-12-07 (owner). D11 was added after the first review; D12 to D18 come from the second audit round (revision 3) and were accepted by the owner as recommended. "Recommended" means the owner accepted the recommendation.
+All decisions of 2026-12-07 (owner). D11 was added after the first review; D12 to D18 come from the second audit round (revision 3) and were accepted by the owner as recommended. D19 to D21 (revision 5, 2026-12-08) are the packaging decisions; for each the owner chose the option marked as recommended. "Recommended" means the owner accepted the recommendation.
 
 | # | Decision | Reason | Cost |
 |---|---|---|---|
-| D1 | **Workspace of two crates**: the library `dogr-shell` and a benchmark tool `dogr-shell-bench`. | The library stays free of command-line dependencies; both consumers share the same types, and the tool's JSON is the library's own types serialized. | The commit commands use `--workspace` (done in M1: `AGENTS.md`, `README.md`). |
+| D1 | **Workspace of two crates**: the library `dogr-shell` and one command-line tool, `dgr` (D19; first written as the benchmark tool `dogr-shell-bench`). | The library stays free of command-line dependencies; both consumers share the same types, and the tool's JSON is the library's own types serialized. | The commit commands use `--workspace` (done in M1: `AGENTS.md`, `README.md`). |
 | D2 | **Input is bytes plus paste**: `Input::Bytes` and `Input::Paste`. Automatic terminal replies have their own call (section 6.3). | `Paste` lets Rex use its own paste event so the server applies bracketed paste by its own terminal modes. | The herdr adapter cannot know terminal modes, so a paste carries a hint from the client's terminal state. Rex limits `Bytes` (D11). |
 | D3 | **World updates are whole snapshots with an epoch and a sequence number**, published through a latest-wins slot. | Matches how the desktop already consumes the world; simple to test and to serialize; a slow consumer cannot make the adapter queue worlds. | More data than diffs on large worlds; the adapter must coalesce events. |
 | D4 | **The herdr-core connection moves from `dogr-hc` into `dogr-shell`** (framing, JSON-RPC, terminal streams, world mapping, the generic document and machine services). `dogr-hc` keeps what is not connection code and uses `dogr-shell` for the connection (section 9). | One implementation of the connection for the desktop and for the benchmark. | A larger first migration. Copied code keeps its license headers and gets a `NOTICE` entry **in this repository**, because the notice in the private parent does not travel with a public library (Apache-2.0). |
@@ -49,12 +51,15 @@ All decisions of 2026-12-07 (owner). D11 was added after the first review; D12 t
 | D16 | **The caller owns reconnecting.** A herdr connection never reconnects by itself (as today); it reports `Connection::state()` and ends visibly. A new connection has a new `epoch`, and attachments get new generations. Rex continues a stream inside the adapter only when it can resume the exact byte stream. | Keeps backoff and the offline display with the app, which already shows offline machines; no hidden state in the library. | Every caller writes a reconnect loop; a helper can be added later. |
 | D17 | **An explicit `EndpointContext`** (session name plus an environment map given by the caller; `from_process_env()` is a separate, explicit call) instead of reading the process environment inside the library (section 8). | Today a scratch test session sets only four `XDG_*` variables. With the rule "`HC_SOCKET` wins", an inherited `HC_SOCKET` would send an isolated test to the owner's real core. | The desktop passes its environment once at startup. |
 | D18 | **A `TerminalAdmin` capability** (`run`, `kill`, `set_labels`), herdr-core only for now, and `FileTransfer::put_file` (section 9.1; built in M2d). | The desktop starts, kills and labels terminals and uploads files today; the draft had no operation for them, so the desktop could not move onto the library. | Rex starts blocks through its session methods; how to unify that with layout editing is Q1, so Rex has no `TerminalAdmin` yet. |
+| D19 | **One command-line tool, named `dgr`**: package `dogr-shell-cli` in `cli/`, one binary with the subcommands `info`, `world`, `watch`, `bench run`, `bench compare` and a hidden `probe` (sections 11 and 12). It replaces the benchmark-only tool `dogr-shell-bench`. | Looking at a world and measuring a backend are the same tool over the same library, so there is one thing to install and one set of output rules. `dgr` is short enough to type all day. | The rename touches this document, `README.md` and the crate's tests. `cargo install dogr-shell` would install the library crate, which has no program; the install name is `dogr-shell-cli` (section 3.1). Whether another program called `dgr` is on a user's `PATH` has not been checked. Alternatives not chosen: keep `dogr-shell-bench` and add `watch` (the name says benchmark only), or two programs, one to look and one to measure (two installs and a shared third crate). |
+| D20 | **The library is distributed by git address and tag; `publish = false` stays until after M4.** Release tags are `vX.Y.Z`; before 1.0 a minor version may break the API and a patch version does not. | The API is still moving: Rex adds a backend, and the desktop is the first real user. A tag is enough for the desktop (a path dependency) and for early outside users. | A crate that depends on a git address cannot itself be published to crates.io, so outside libraries cannot build on `dogr-shell` yet. Alternative not chosen: publish to crates.io now (easiest to depend on, but needs an API promise, a free crate name that has not been checked, and the API will change with Rex). |
+| D21 | **Safe defaults for the tool.** The read-only commands (`info`, `world`, `watch`) may connect to any instance, including a person's running one. A command that attaches to a terminal, resizes, or writes (`bench run`) runs only on an instance the tool creates itself; connecting it to an existing instance needs an explicit address and the flag `--allow-attach`. | Looking is harmless, so the tool is useful on a real session; measuring attaches and resizes, and the owner's terminals must never be disturbed by a benchmark. | The tool needs a helper that creates an isolated instance (Q15). Alternative not chosen: require an isolated instance for every command (safest, but a person could not look at their own world with it). |
 
 ## 3. Packaging
 
 ```text
 dogr-shell/
-  Cargo.toml            # package `dogr-shell` (the library) and [workspace] members = ["bench"]
+  Cargo.toml            # package `dogr-shell` (the library) and [workspace] members = ["cli"]
   NOTICE                # attribution for code adapted from Apache-2.0 projects
   src/
     lib.rs
@@ -81,23 +86,47 @@ dogr-shell/
   tests/herdr_services.rs # the services: exact parameters, routing by machine, errors, limits, unsupported cores [M2d]
   tests/common/         # the fake core shared by the herdr tests [M2a, M2b]
   tests/fixtures/       # synthetic wire transcripts (from M2b on)
-  bench/                # package `dogr-shell-bench` (binary `dogr-shell-bench`) and its probe program
+  cli/                  # package `dogr-shell-cli` (binary `dgr`, D19): the commands of section 11 and the benchmark probe
+                        # (`dgr probe`). Until M2f it is still `bench/` with the binary `dogr-shell-bench` and the commands `info`, `world`.
   docs/design.md
 ```
 
 - The library root stays `dogr-shell` so a path dependency keeps working. The root `Cargo.toml` keeps its own
   `[workspace]` section (the crate must still build when nested in another workspace) and gains `members`.
-- Backends sit behind cargo features `herdr` and `rex`, both on by default. The bench crate enables both. Features
+- Backends sit behind cargo features `herdr` and `rex`, both on by default. The command-line crate enables both. Features
   decide which adapters exist; what a running server can do is discovered at run time (section 4.2).
 - The library must not depend on the private Dogr Desktop repository or on a UI toolkit. Things the desktop
   customizes (for example how a child process is spawned on each OS) are injected through a small `Spawner`
   trait with a plain `std::process::Command` default.
 - Why not a long-running daemon: an extra IPC hop would pollute the measurements and defeat the point of G2.
 
+### 3.1 Consumers and distribution
+
+One rule: dependencies point one way. The library knows neither the desktop nor the command line; the desktop and
+the command line depend only on the library and never on each other. The command-line crate holds the command-line
+dependencies (`clap`); the library carries none.
+
+| Consumer | How it takes the library | What it needs | What we do |
+|---|---|---|---|
+| Dogr Desktop | A path dependency on the `dogr-shell/` submodule (no facade, section 9). | An edit in the library is visible at once; the library's types are used directly. | The root `[workspace]` section stays, so the library builds on its own when nested in the desktop's workspace. The library's artifacts go into the desktop's own `target/` when built as a dependency. |
+| Outside users | `dogr-shell = { git = "https://github.com/mithyer/dogr-shell", tag = "vX.Y.Z" }` (D20). | Builds without the desktop; clear features; no break when an error or event kind is added; readable documentation. | The checklist below. |
+| Command line | `cargo install --git https://github.com/mithyer/dogr-shell --tag vX.Y.Z dogr-shell-cli --locked` installs `dgr`. Prebuilt binaries are a later step. | A short name; stable output for scripts; no surprise on a running session (D21). | Section 11. |
+
+What is still to do before the first tag (milestone M2g, section 14):
+
+| Item | State on 2026-12-08 |
+|---|---|
+| `README.md` | Out of date (it says there is no adapter). Rewrite it: scope, features, how to depend on the library, the tool. |
+| Continuous checks | There is no `.github` folder. Add one workflow that runs the commands of section 13 without the `#[ignore]` live tests. |
+| Growing enums | About 92 public enums and structs, 3 marked `#[non_exhaustive]`. Mark the ones that will grow (`ErrorKind`, `Capability`, `StreamItem`, `EndReason` and the like), or every new member breaks an outside `match`. The desktop then needs a wildcard arm. |
+| Lowest Rust version | `rust-version` is 1.98.1, the newest compiler. Find out whether the library really needs it (Q16). |
+| Feature list | `herdr` is on by default; `rex` joins it in M3. Document both in `README.md` and in the crate's documentation. |
+| Build output | Never commit a machine's path. The desktop's `tools/install-external-target.py` writes an ignored `.cargo/config.toml` in its own checkout of the library (target on the external disk); a standalone clone builds into `./target` or uses `CARGO_TARGET_DIR`. |
+
 ## 4. Layers
 
 ```text
-  desktop / bench
+  desktop / dgr
         |  unified types (model, StreamItem, Input)         <- the only API the UI sees
   +-----+-------------------------------+
   | Backend trait: herdr adapter | rex adapter |            protocol + mapping + reconnect policy
@@ -838,19 +867,42 @@ rexy (MIT) may be adapted with its notice. Nothing is copied from rex-linux (no 
 
 ## 11. Command-line tool and JSON output
 
-The tool lives in the `bench` crate. Output on a terminal is a table; `--json` switches to JSON, and so does a pipe or
-a file, so a script always gets JSON (one line per object, indented only on a terminal). Until a real adapter exists
-the source is a stub: `--stub herdr|rex` selects a built-in synthetic world, and `--fixture <file>` reads a world
-written by `world --json` (checked by `World::validate`; the error never repeats the file's text). A failure prints
-`error: <kind>: <message>` on standard error and exits with status 1.
+The tool is `dgr` (D19), in the `cli` crate. Until milestone M2f it is still the `bench` crate with the binary
+`dogr-shell-bench`, and only `info` and `world` exist; this section describes the target.
+
+**Output.** Standard output carries data only. On a terminal it is a table; `--json` switches to JSON, and so does a
+pipe or a file, so a script always gets JSON (one line per object, indented only on a terminal). `watch` and the
+benchmark commands always write JSON Lines. Progress and diagnostics go to standard error. A failure prints
+`error: <kind>: <message>` on standard error (the message never repeats the text of a file or a terminal).
+
+| Exit status | Meaning |
+|---|---|
+| 0 | Done. |
+| 1 | A backend, connection or file error (the `<kind>` says which). |
+| 2 | A wrong command line (the usage text is printed). |
+
+**Where the data comes from.** Exactly one source is chosen:
+
+| Source | Meaning |
+|---|---|
+| `--stub herdr\|rex` | A built-in synthetic world; no backend is contacted. Exists today. |
+| `--fixture <file>` | A world written by `world --json` (checked by `World::validate`). Exists today. |
+| `--socket <path>` | The herdr-core socket of a running core. The first live source (M2f). Finding the socket from a session name needs the endpoint rules of section 8 and waits for M4 (Q4). |
+| `--rex <address>` | A Rex server; arrives with M3. |
+
+**Safety (D21).** `info`, `world` and `watch` only read, so they may be pointed at a running session. `bench run`
+attaches to terminals, resizes and writes: it creates its own isolated instance and refuses another address unless
+`--allow-attach` is given with an explicit `--socket` or `--rex`. No command ever starts, stops or restarts an
+instance that it did not create.
 
 | Command | Output |
 |---|---|
 | `info` | One JSON object: `BackendInfo`. |
 | `world` | One JSON object: `World`. Contains the user's own names, folders and titles; `--redact` replaces them with stable placeholders so the output can be shared. |
 | `watch` | JSON Lines, one `World` per change (also with `--redact`). |
-| `run <scenario>` | JSON Lines: one `sample` per measurement as it happens, then one `summary`. A cut-off run keeps what it measured. |
-| `compare <a.jsonl> <b.jsonl>` | A table (or JSON) comparing the summaries of two runs; it refuses runs with incompatible configurations unless `--force` is given. |
+| `bench run <scenario>` | JSON Lines: one `sample` per measurement as it happens, then one `summary`. A cut-off run keeps what it measured. |
+| `bench compare <a.jsonl> <b.jsonl>` | A table (or JSON) comparing the summaries of two runs; it refuses runs with incompatible configurations unless `--force` is given. |
+| `probe <mode>` | Hidden from `--help`. The program that runs inside the terminal under test (section 12.1); not for people. |
 
 Benchmark records share one envelope so results from different backends compare directly:
 
@@ -860,7 +912,7 @@ Benchmark records share one envelope so results from different backends compare 
   "type": "sample",
   "run_id": "2026-12-07T10:30:00Z-3f9a",
   "scenario": "echo_latency",
-  "config": { "history_lines": 0, "grid": [80, 24], "credit_policy": "<text>", "hops": 1, "probe": "dogr-shell-probe/1" },
+  "config": { "history_lines": 0, "grid": [80, 24], "credit_policy": "<text>", "hops": 1, "probe": "dgr-probe/1" },
   "backend": { "kind": "rex", "version": "<text>", "revision": 19 },
   "transport": "unix",
   "snapshot_version": 1,
@@ -881,7 +933,9 @@ records and log lines, not `world` and `watch`, which show the user's own data o
 
 ### 12.1 The probe program
 
-The benchmark crate ships `dogr-shell-probe`, a tiny deterministic program that runs inside the terminal under test.
+The tool ships a probe, the hidden subcommand `dgr probe`: a tiny deterministic program that runs inside the terminal
+under test. The benchmark starts it with the tool's own path (`std::env::current_exe`), so nothing else has to be
+installed; for a remote run the same binary has to exist on that machine.
 It puts the terminal in raw mode with echo off (so the tty's own echo is not mistaken for a program response) and
 supports: `echo` (answers each request with a reply framed by a nonce and a sequence number), `flood N`
 (prints N bytes in numbered records so gaps and repaints are detectable), and `history N` (prints N lines and waits).
@@ -948,7 +1002,9 @@ benchmark. A result named `first_byte`, `live_ready` or `ready_offset` must neve
   - SSH: a scratch `sshd` on a spare port with a scratch host key, and a **controlled client**: scratch ssh
     configuration (`-F`), explicit identity (`-i`, `IdentitiesOnly=yes`) and scratch `UserKnownHostsFile`, because
     `ssh` ignores `$HOME` and would otherwise read the owner's real keys and known hosts.
-- No live test ever connects to a running user session, and none touches the owner's Rex or herdr.
+- No live test ever connects to a running user session, and none touches the owner's Rex or herdr. (The tool's
+  read-only commands may look at a running session; that is D21, not a test.)
+- Continuous checks (M2g) run the commands of the next bullet on every push, without the `#[ignore]` live tests.
 - Before a commit: `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`,
   `cargo test --locked`, each with `--workspace`, and `git diff --check`.
 
@@ -959,6 +1015,8 @@ benchmark. A result named `first_byte`, `live_ready` or `ready_offset` must neve
 | M0 | This document. | Reviewed by the owner. |
 | M1 (done 2026-12-07) | Workspace skeleton, model types with serde, fixture harness, `info` and `world` commands with a stub backend. M1 also holds the typed `Error`, the `Backend` trait (info and world only), `World::validate`, `World::redacted` and the change queue; the service traits of section 9.1 and the stream types are left to M2. | The cross-backend model fixtures of section 13 pass (25 tests, golden files in `tests/golden`). The field-by-field audit of `dogr-hc` is done; its findings are in sections 5 and 9, and `ScopedMachineId`, `TabId` and `label` versus `name` are in the types. |
 | M2 (M2a done 2026-12-07: wire layer with frames, connection, channels and the D12 burst test; M2b done 2026-12-07: event lines, world mapping and `Watch`; M2c done 2026-12-07: attachments, input, observer rule, close table; M2d done 2026-12-07: the services and the named documents of the watch; M2e done 2026-12-08: the desktop runs on the library's types directly, with no facade; M2 is closed without the endpoint context and the start policy, see the note below the table) | herdr adapter: move the connection code out of `dogr-hc`; `dogr-hc` uses it. Documents and machine services included. | The inventory of section 9 is complete; `NOTICE` is in place; no private dependency remains; the desktop behaves as before; moved tests pass; a live test on an isolated core passes; the sketches of section 9.1 are types; every queue is bounded and the acknowledgment rule (D12) passes the 32 MiB burst test; connecting and calls are cancellable; the desktop's saved-file migration (section 9.3) is done; the live tests are split. |
+| M2f (command line; after M2, no desktop dependency) | Rename `bench/` to `cli/`, package `dogr-shell-cli`, binary `dgr` (D19). Add `watch` and the source `--socket`. Move `run` and `compare` under `bench`; the hidden `probe` subcommand comes with the first scenario. | `dgr info`, `dgr world` and `dgr watch` work against an isolated core (and against a fixture) with the output rules of section 11; the tests of the crate run the real binary; `README.md` shows the new name. Land it after the desktop's M2e work has merged, so the two do not edit the same files. |
+| M2g (open-source readiness) | The list in section 3.1: `README.md`, the workflow, `#[non_exhaustive]` on the enums that will grow, the lowest Rust version. | The workflow passes on a clean clone without the desktop; the library builds with `--no-default-features`; the first tag can be cut (D20). |
 | M3 | Rex adapter, local: control and data sockets, APC filter, snapshot boundary, world mapping, input with D11, resize and ownership. | The parser and protocol fixtures pass; an **offline snapshot restore spike** in the desktop's test tree restores a synthetic snapshot (alternate screen, Unicode, scrollback, a non-ground parser continuation) with libghostty 1.0.2; a live test on an isolated Rex attaches, types and resizes. The spike includes a kitty image, a bounded decode and a peak-memory reading (the same cases were run by hand on 2026-12-08 against real captures, see `docs/rex-live-research.md` section 3; the automated spike has to reproduce them with fixtures that hold no Rex bytes until Q6 is answered); the D11 fixtures pass; resize evidence arrives in order; the automatic-reply policy (Q11) is decided. |
 | M4 | Rex over SSH, and the scenarios `first_byte`, `live_ready`, `ready_offset`, `echo_latency`, `resize_settle` on both backends. | The probe protocol is published; loss accounting is in every record; `compare` rejects incompatible configurations. |
 | M5 | Desktop integration: backend choice when a machine is created; the client reads `Restore`. | One machine of each backend works in the same UI. |
@@ -986,6 +1044,8 @@ M3 and M4 together are the owner's "local plus SSH" first milestone for Rex.
 | Q12 | What is a Rex server's stable identity for `MachineId`? | Ids must survive an endpoint change. | **Answered 2026-12-08.** Use `host_id` from `server.status` (also on every block of `session.list_blocks`). It stays the same while the state directory stays and changes with a new one; Rex says it means nothing beyond "same files". `instance_id` changes at every start and must not be used. |
 | Q13 | Who answers a program's color queries, and when does a `Theme` update replace the client's own theme? | A Rex snapshot and `theme` messages carry colors; the client has its own theme. Two authorities would disagree. | **Answered 2026-12-08.** The server answers colour queries, from the colours set by `terminal.set_theme`, which applies at once only when the caller owns the block or no client does. Before a theme is set it does not answer OSC 10, 11 and 12. The client therefore sends its theme with `set_theme` when it owns the pane, keeps its own reply path off, and applies the `theme` APC message to its screen. |
 | Q14 | Does the client need a call that sends a paste and the Enter key as one unit? | Today the quick-command text and its return go as one `Bytes` call, which works, but a paste with Enter differs on Rex (native paste event). | Add a batch input only if the desktop needs it. |
+| Q15 | Where does the helper that creates an isolated instance live: in the `cli` crate, or in the library behind a feature? | D21 needs it for `bench run`; today it is test code (`tests/common/isolated.rs`) and the desktop has its own copy in `dogr-hc`. | Decide with M4, when the first scenario needs it. Prefer a small module in the `cli` crate; a library feature only if the desktop wants to share it. |
+| Q16 | Can `rust-version` be lower than 1.98.1? | The value is the newest compiler, which forces every outside user onto it. | Build with older toolchains in the M2g workflow and lower it to what passes, if the owner agrees. |
 
 ## 16. Sources
 
