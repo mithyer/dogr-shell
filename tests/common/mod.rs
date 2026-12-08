@@ -4,6 +4,8 @@
 #![cfg(unix)]
 #![allow(dead_code)]
 
+pub mod isolated;
+
 use std::io::{BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::thread::JoinHandle;

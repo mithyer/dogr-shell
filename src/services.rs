@@ -307,7 +307,8 @@ pub trait TerminalAdmin {
     /// - `call`: deadline and cancellation.
     ///
     /// # Errors
-    /// `NotFound` when it is already gone, plus the errors of [`TerminalAdmin::run`].
+    /// `NotFound` when the core does not know the terminal (a finished terminal that the core still keeps is
+    /// answered normally, so a second kill succeeds), plus the errors of [`TerminalAdmin::run`].
     fn kill(&self, pane: &PaneId, call: CallOptions) -> Result<(), Error>;
 
     /// Sets and removes labels on a terminal.
