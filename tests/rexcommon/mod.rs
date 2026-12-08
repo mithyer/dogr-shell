@@ -5,6 +5,8 @@
 #![cfg(unix)]
 #![allow(dead_code)]
 
+pub mod isolated;
+
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
