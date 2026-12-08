@@ -456,8 +456,6 @@ struct Owner {
     /// The WebSocket.
     link: Link,
     /// Opens the data streams' transports.
-    #[allow(dead_code)]
-    // The data streams (the next commit) use this.
     dialer: Arc<dyn Dialer>,
     /// The API revision the connection works at (known from the welcome).
     revision: u32,
@@ -616,10 +614,14 @@ impl RexConnection {
     }
 
     /// The dialer this connection was opened with; the data streams use it.
-    #[allow(dead_code)]
-    // The data streams (the next commit) use this.
     pub(crate) fn dialer(&self) -> &Arc<dyn Dialer> {
         &self.owner.dialer
+    }
+
+    /// The largest request the server accepts from this client, in bytes of the whole JSON message. A caller that
+    /// splits a long text into several calls keeps each one well below it.
+    pub(crate) fn max_send(&self) -> usize {
+        self.owner.max_send
     }
 
     /// The limits of this connection.
@@ -861,12 +863,37 @@ impl RexConnection {
         args: Value,
         options: CallOptions,
     ) -> Result<Value, Error> {
+        let payload = json!({"session_id": session_id, "block_id": block_id, "args": args});
+        self.session_call(session_id, method, payload, options)
+    }
+
+    /// Calls a control method that needs this connection to be attached to a session (`data.connect`,
+    /// `block.event`, and the block methods that [`RexConnection::block_call`] wraps).
+    ///
+    /// The connection attaches to the session first when it has not. A `conflict` answer means the request did not
+    /// run, so the call attaches again and repeats once; that is safe for a changing call too.
+    ///
+    /// # Parameters
+    /// - `session_id`: the session the call needs.
+    /// - `method`: the control method's name.
+    /// - `payload`: the complete request payload.
+    /// - `options`: the deadline, the cancel token and whether the call changes something.
+    ///
+    /// # Errors
+    /// As [`RexConnection::call`].
+    // TEST:rex_wire[attach_remembers_the_session_and_block_calls_attach_again_on_conflict]
+    pub(crate) fn session_call(
+        &self,
+        session_id: &str,
+        method: &str,
+        payload: Value,
+        options: CallOptions,
+    ) -> Result<Value, Error> {
         let attach_options = CallOptions {
             mutating: false,
             ..options.clone()
         };
         self.ensure_attached(session_id, attach_options.clone())?;
-        let payload = json!({"session_id": session_id, "block_id": block_id, "args": args});
         match self.call(method, payload.clone(), options.clone()) {
             Err(error) if error.kind == ErrorKind::Conflict => {
                 self.attach_session(session_id, attach_options)?;

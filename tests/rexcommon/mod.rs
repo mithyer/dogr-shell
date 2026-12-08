@@ -24,6 +24,9 @@ use tungstenite::protocol::CloseFrame;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::{Message, accept_hdr};
 
+// The fake that also serves data connections (terminal attachments).
+pub mod data;
+
 /// What the fake answers to one request.
 pub enum Answer {
     /// A result payload.

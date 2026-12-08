@@ -56,6 +56,8 @@ impl WriterQueue {
     ///
     /// # Parameters
     /// - `frames`: the encoded frames, in the order they go out.
+    // Only the herdr-core attachments queue several frames at once; a build with the `rex` feature alone has no caller.
+    #[cfg_attr(not(feature = "herdr"), allow(dead_code))]
     pub(crate) fn push_all(&self, frames: Vec<Vec<u8>>) -> Result<(), PushError> {
         let total: usize = frames.iter().map(Vec::len).sum();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -107,8 +109,8 @@ impl WriterQueue {
     }
 
     /// Whether no frame is waiting. A frame the writer thread has taken but not yet written is not counted.
-    #[allow(dead_code)]
-    // The data streams (the next commit) use this.
+    // Only the Rex data streams ask this; a build with the `herdr` feature alone has no caller.
+    #[cfg_attr(not(feature = "rex"), allow(dead_code))]
     pub(crate) fn is_empty(&self) -> bool {
         self.state
             .lock()

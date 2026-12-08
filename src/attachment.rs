@@ -61,6 +61,15 @@ pub trait AttachmentControl: Send + Sync {
     fn detach(&self);
 }
 
+/// The generation of the next attachment, for the whole process and every backend. A number that never repeats lets
+/// a client tell an old stream from a new one even when the same terminal is attached again.
+// Only the backend adapters call it; a build without any adapter feature has no caller.
+#[cfg_attr(not(any(feature = "herdr", feature = "rex")), allow(dead_code))]
+pub(crate) fn next_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// What the clones of one handle share.
 struct HandleInner {
     /// The adapter's side.
@@ -249,7 +258,7 @@ impl Attachment {
     /// * `source` - where the items come from.
     /// * `control` - what the adapter does with its calls.
     // Only the backend adapters build attachments; a build without any adapter feature has no caller.
-    #[cfg_attr(not(feature = "herdr"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "herdr", feature = "rex")), allow(dead_code))]
     pub(crate) fn new(
         generation: u64,
         mode: AttachMode,

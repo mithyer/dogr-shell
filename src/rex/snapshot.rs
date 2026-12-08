@@ -189,6 +189,8 @@ impl SnapshotReader {
     }
 
     /// How many bytes of the snapshot have arrived.
+    // Kept for the benchmark's stream report (a later commit); the attachment itself does not read it.
+    #[allow(dead_code)]
     pub(crate) fn received(&self) -> usize {
         self.buf.len()
     }

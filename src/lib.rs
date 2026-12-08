@@ -23,6 +23,8 @@ pub mod fixture;
 pub mod herdr;
 pub mod limits;
 pub mod model;
+// The writer queue and the bounded join serve the backend adapters; a build without any has no caller.
+#[cfg(any(feature = "herdr", feature = "rex"))]
 pub(crate) mod queue;
 #[cfg(feature = "rex")]
 pub mod rex;

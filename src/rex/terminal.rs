@@ -49,6 +49,8 @@ pub(crate) struct StreamDecoder {
     /// Facts about the snapshot, once it is done.
     snapshot: Option<SnapshotInfo>,
     /// Counters of the messages skipped before the stream went live (always zero) plus the live ones.
+    // Kept for the benchmark's stream report (a later commit); the attachment itself does not read it.
+    #[allow(dead_code)]
     stats: ApcStats,
 }
 
@@ -78,11 +80,15 @@ impl StreamDecoder {
     }
 
     /// Whether the snapshot is still arriving.
+    // Kept for the benchmark's stream report (a later commit); the attachment itself does not read it.
+    #[allow(dead_code)]
     pub(crate) fn in_snapshot(&self) -> bool {
         matches!(self.phase, Phase::Snapshot(_))
     }
 
     /// How many bytes of the snapshot have arrived so far (0 once it is done).
+    // Kept for the benchmark's stream report (a later commit); the attachment itself does not read it.
+    #[allow(dead_code)]
     pub(crate) fn snapshot_received(&self) -> usize {
         match &self.phase {
             Phase::Snapshot(reader) => reader.received(),
@@ -91,6 +97,8 @@ impl StreamDecoder {
     }
 
     /// Facts about the snapshot once it has been taken in.
+    // Kept for the benchmark's stream report (a later commit); the attachment itself does not read it.
+    #[allow(dead_code)]
     pub(crate) fn snapshot_info(&self) -> Option<SnapshotInfo> {
         self.snapshot
     }
@@ -112,6 +120,8 @@ impl StreamDecoder {
     }
 
     /// What was skipped so far.
+    // Kept for the benchmark's stream report (a later commit); the attachment itself does not read it.
+    #[allow(dead_code)]
     pub(crate) fn stats(&self) -> ApcStats {
         match &self.phase {
             Phase::Live(filter) => filter.stats(),

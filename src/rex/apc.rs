@@ -131,11 +131,15 @@ impl ApcFilter {
     }
 
     /// What was skipped so far.
+    // Kept for the benchmark's stream report (a later commit); the attachment itself does not read it.
+    #[allow(dead_code)]
     pub(crate) fn stats(&self) -> ApcStats {
         self.stats
     }
 
     /// Whether the filter is inside a sequence (a prefix or a body is unfinished).
+    // Kept for the benchmark's stream report (a later commit); the attachment itself does not read it.
+    #[allow(dead_code)]
     pub(crate) fn is_pending(&self) -> bool {
         !matches!(self.state, State::Ground)
     }

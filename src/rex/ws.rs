@@ -34,8 +34,6 @@ use crate::transport::{Closer, Diagnostics, Transport, TransportParts};
 const SLICE: Duration = Duration::from_millis(25);
 
 /// How long a graceful close waits for its close frame to leave the queue.
-#[allow(dead_code)]
-// The data streams (the next commit) use this.
 const FLUSH_WAIT: Duration = Duration::from_millis(500);
 
 /// One message of the peer that the adapters use. Pings and pongs are answered inside the reader and never shown.
@@ -396,8 +394,6 @@ impl Link {
     /// # Errors
     /// As [`Link::send_text`].
     // TEST:rex_data[an_upload_ends_with_an_empty_message]
-    #[allow(dead_code)]
-    // The data streams (the next commit) use this.
     pub(crate) fn send_binary(&self, bytes: &[u8]) -> Result<(), SendError> {
         self.send(Message::binary(bytes.to_vec()), false)
     }
@@ -406,8 +402,6 @@ impl Link {
     ///
     /// # Parameters
     /// - `code`: the status code (1000 ends a Rex data stream for good; any other leaves it waiting).
-    #[allow(dead_code)]
-    // The data streams (the next commit) use this.
     pub(crate) fn send_close(&self, code: u16) {
         let frame = CloseFrame {
             code: CloseCode::from(code),
@@ -440,13 +434,6 @@ impl Link {
         }
     }
 
-    /// Whether the link ended (closed from this side, failed, or the peer closed it).
-    #[allow(dead_code)]
-    // The data streams (the next commit) use this.
-    pub(crate) fn is_ended(&self) -> bool {
-        self.shared.ended.load(Ordering::SeqCst)
-    }
-
     /// Closes the link at once: queued messages are dropped, the transport is shut down and the threads are joined
     /// with a bounded wait.
     ///
@@ -476,8 +463,6 @@ impl Link {
     /// # Returns
     /// As [`Link::close`].
     // TEST:rex_data[detach_closes_the_stream_with_1000]
-    #[allow(dead_code)]
-    // The data streams (the next commit) use this.
     pub(crate) fn close_gracefully(&self) -> bool {
         self.send_close(1000);
         let deadline = Instant::now() + FLUSH_WAIT;
