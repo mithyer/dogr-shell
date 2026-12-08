@@ -67,8 +67,7 @@ pub struct AttachOptions {
 
 /// One ordered item of an attachment's stream.
 ///
-/// More kinds join with the Rex adapter (the `Theme` of design section 6.1 comes with its message in milestone 3),
-/// so a consumer keeps a catch-all arm.
+/// The enum is `non_exhaustive`: more kinds may join, so a consumer keeps a catch-all arm.
 // TEST:herdr_attach[output_resize_and_the_end_arrive_in_order]
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -87,6 +86,8 @@ pub enum StreamItem {
         /// The cell size in pixels, when the backend says it.
         cell_px: Option<(u16, u16)>,
     },
+    /// The terminal's default colors changed (Rex `theme` message). Each one replaces the one before it.
+    Theme(Theme),
     /// An accepted input failed after it was queued (D15). The ticket is the one `send` returned.
     InputFailed {
         /// The ticket of the failed input.
@@ -103,6 +104,31 @@ pub enum StreamItem {
     },
     /// The attachment is over; nothing follows. The reason says whether attaching again can help.
     Ended(EndReason),
+}
+
+/// Whether a terminal theme is light or dark, as a program can ask for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorScheme {
+    /// Dark text on a light background.
+    Light,
+    /// Light text on a dark background.
+    Dark,
+}
+
+/// The default colors of a terminal (the Rex `theme` message). A color that is `None` is the terminal's built-in one.
+// TEST:rex::terminal::tests[a_theme_message_becomes_a_theme_item]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Theme {
+    /// The default text color.
+    pub foreground: Option<Rgb>,
+    /// The default background color.
+    pub background: Option<Rgb>,
+    /// The cursor color.
+    pub cursor: Option<Rgb>,
+    /// Changes to the 256-color palette as (index, color); colors not listed keep their built-in values.
+    pub palette: Vec<(u8, Rgb)>,
+    /// Light or dark, when the backend says it; `None` lets the consumer decide from the background.
+    pub scheme: Option<ColorScheme>,
 }
 
 /// Why an attachment ended.

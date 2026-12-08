@@ -42,6 +42,7 @@ pub use services::{
     RunOptions, TerminalAdmin,
 };
 pub use stream::{
-    AckMode, AttachMode, AttachOptions, AttachmentCounters, AutomaticOutcome, DisplayFacts,
-    EndReason, Input, InputError, ResizeOutcome, Restore, RestoreFormat, StreamItem, Ticket,
+    AckMode, AttachMode, AttachOptions, AttachmentCounters, AutomaticOutcome, ColorScheme,
+    DisplayFacts, EndReason, Input, InputError, ResizeOutcome, Restore, RestoreFormat, StreamItem,
+    Theme, Ticket,
 };
