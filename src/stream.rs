@@ -228,6 +228,29 @@ pub enum ResizeOutcome {
     Unsupported,
 }
 
+/// How a client asks to drive a terminal's size (design section 6.4). Only a backend with an explicit owner of the
+/// size has it: Rex has one per block, herdr-core follows the last active viewer and has none to claim.
+// TEST:rex_data[a_size_claim_is_an_ordered_call, an_observer_cannot_claim_the_size]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeClaim {
+    /// Become the owner at once, taking the size from the present owner.
+    Take,
+    /// Become the owner only when nobody owns the size; otherwise wait in line and get it when the owner gives it
+    /// up or leaves.
+    Request,
+}
+
+/// What a call about the ownership of the size led to. It never says who owns the size afterwards: that arrives as
+/// `Pane.size_owner` in the world and as a `Resize` item.
+// TEST:rex_data[a_size_claim_is_an_ordered_call, an_observer_cannot_claim_the_size]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnershipOutcome {
+    /// The call was queued, in order with the input and resizes before it.
+    Accepted,
+    /// This attachment may not or cannot own the size (an observer, or a backend without an owner of the size).
+    Unsupported,
+}
+
 /// How much input an attachment has seen. Read it with `AttachmentHandle::counters`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AttachmentCounters {

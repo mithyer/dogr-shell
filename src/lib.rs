@@ -31,6 +31,9 @@ pub mod rex;
 pub mod services;
 pub mod stream;
 pub mod transport;
+// The life cycle both watches share; a build without any adapter has no watch.
+#[cfg(any(feature = "herdr", feature = "rex"))]
+pub mod watch;
 
 pub use attachment::{Attachment, AttachmentControl, AttachmentHandle, ItemSource};
 pub use backend::Backend;
@@ -45,6 +48,6 @@ pub use services::{
 };
 pub use stream::{
     AckMode, AttachMode, AttachOptions, AttachmentCounters, AutomaticOutcome, ColorScheme,
-    DisplayFacts, EndReason, Input, InputError, ResizeOutcome, Restore, RestoreFormat, StreamItem,
-    Theme, Ticket,
+    DisplayFacts, EndReason, Input, InputError, OwnershipOutcome, ResizeOutcome, Restore,
+    RestoreFormat, SizeClaim, StreamItem, Theme, Ticket,
 };

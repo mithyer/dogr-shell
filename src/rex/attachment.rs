@@ -37,7 +37,7 @@ use crate::limits::{LimitKind, Limits};
 use crate::model::{Capability, Size};
 use crate::stream::{
     AckMode, AttachMode, AttachOptions, AutomaticOutcome, DisplayFacts, EndReason, Input,
-    InputError, ResizeOutcome, StreamItem, Ticket,
+    InputError, OwnershipOutcome, ResizeOutcome, SizeClaim, StreamItem, Ticket,
 };
 
 /// The path of a terminal's data connection.
@@ -48,6 +48,12 @@ const WRITE_METHOD: &str = "com.superlogical.terminal.write";
 
 /// The block method that asks for a size.
 const RESIZE_METHOD: &str = "com.superlogical.terminal.resize";
+
+/// The session method that claims blocks for the calling client (it then drives their size).
+const OWN_METHOD: &str = "session.own_block";
+
+/// The session method that gives up the calling client's claim on blocks.
+const DISOWN_METHOD: &str = "session.disown_block";
 
 /// The largest message the data reader accepts. Rex sends at most 64 KiB; the rest is tolerance.
 const MAX_DATA_MESSAGE: usize = 1 << 20;
@@ -689,9 +695,15 @@ enum Job {
         /// The cell size in pixels, when known.
         cell_px: Option<(u16, u16)>,
     },
+    /// A claim on the block's size. It stays in its place between the resizes around it, so that a resize after
+    /// the claim reaches the server as the owner's.
+    Claim(SizeClaim),
+    /// The claim on the block's size is given up.
+    Release,
 }
 
 /// What the executor does with one call, after it merged the jobs that can go together.
+// TEST:rex_data[a_size_claim_is_an_ordered_call]
 enum Batch {
     /// Type this text; every ticket in the list gets the result.
     Write(Vec<Ticket>, String),
@@ -701,6 +713,10 @@ enum Batch {
     Focus(bool),
     /// Resize (the last of a run of resizes).
     Resize(u16, u16, Option<(u16, u16)>),
+    /// Claim the size.
+    Claim(SizeClaim),
+    /// Give the claim up.
+    Release,
 }
 
 /// The executor's queue.
@@ -859,6 +875,8 @@ impl Inputs {
                 Batch::Paste(ticket, text)
             }
             Job::Focus(focused) => Batch::Focus(focused),
+            Job::Claim(claim) => Batch::Claim(claim),
+            Job::Release => Batch::Release,
             Job::Resize {
                 mut cols,
                 mut rows,
@@ -996,8 +1014,39 @@ impl Executor {
                         self.options(),
                     );
                 }
+                // A claim has no ticket either: whether it worked shows as the block's owner in the world, and
+                // asking again is the caller's choice.
+                Batch::Claim(claim) => {
+                    let _ = self.ownership(OWN_METHOD, Some(claim));
+                }
+                Batch::Release => {
+                    let _ = self.ownership(DISOWN_METHOD, None);
+                }
             }
         }
+    }
+
+    /// Claims or gives up the claim on this attachment's block. The call is for this one block only, so that a
+    /// terminal that another view of the same client shows is not touched.
+    ///
+    /// # Parameters
+    /// - `method`: `session.own_block` or `session.disown_block`.
+    /// - `claim`: how to claim; `None` for the release, which has no mode.
+    // TEST:rex_data[a_size_claim_is_an_ordered_call]
+    fn ownership(&self, method: &str, claim: Option<SizeClaim>) -> Result<(), Error> {
+        let mut payload = json!({
+            "session_id": self.session_id,
+            "block_ids": [self.block_id],
+        });
+        if let Some(claim) = claim {
+            payload["mode"] = json!(match claim {
+                SizeClaim::Take => "take",
+                SizeClaim::Request => "request",
+            });
+        }
+        self.conn
+            .session_call(&self.session_id, method, payload, self.options())
+            .map(|_| ())
     }
 
     /// Types a text, in as many calls as the server's size limit needs.
@@ -1181,6 +1230,22 @@ impl AttachmentControl for RexControl {
         self.inputs()?
             .push_plain(Job::Focus(focused))
             .map_err(|fail| self.push_error(fail))
+    }
+
+    // TEST:rex_data[a_size_claim_is_an_ordered_call]
+    fn claim_size(&self, claim: SizeClaim) -> Result<OwnershipOutcome, InputError> {
+        self.inputs()?
+            .push_plain(Job::Claim(claim))
+            .map_err(|fail| self.push_error(fail))?;
+        Ok(OwnershipOutcome::Accepted)
+    }
+
+    // TEST:rex_data[a_size_claim_is_an_ordered_call]
+    fn release_size(&self) -> Result<OwnershipOutcome, InputError> {
+        self.inputs()?
+            .push_plain(Job::Release)
+            .map_err(|fail| self.push_error(fail))?;
+        Ok(OwnershipOutcome::Accepted)
     }
 
     // TEST:rex_data[a_new_cell_size_is_sent_with_the_size]

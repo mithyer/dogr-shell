@@ -12,7 +12,8 @@ use dogr_shell::rex::RexConnection;
 use dogr_shell::{
     AckMode, ActionRequired, AttachMode, AttachOptions, Attachment, AutomaticOutcome, CallOptions,
     Capability, ColorScheme, DisplayFacts, EndReason, ErrorKind, Input, InputError, LimitKind,
-    Limits, ResizeOutcome, Restore, RestoreFormat, Size, StreamItem, Theme, Ticket,
+    Limits, OwnershipOutcome, ResizeOutcome, Restore, RestoreFormat, Size, SizeClaim, StreamItem,
+    Theme, Ticket,
 };
 use serde_json::{Value, json};
 
@@ -30,6 +31,10 @@ const WAIT: Duration = Duration::from_secs(5);
 const WRITE: &str = "com.superlogical.terminal.write";
 /// The method of a terminal resize.
 const RESIZE: &str = "com.superlogical.terminal.resize";
+/// The session method that claims blocks for the calling client.
+const OWN: &str = "session.own_block";
+/// The session method that gives up the claim.
+const DISOWN: &str = "session.disown_block";
 
 /// The size every test attaches with.
 fn size() -> Size {
@@ -700,6 +705,107 @@ fn an_observer_changes_nothing() {
     for forbidden in [WRITE, RESIZE, "block.event"] {
         assert!(!methods.iter().any(|m| m == forbidden), "{forbidden} sent");
     }
+}
+
+#[test]
+fn an_observer_cannot_claim_the_size() {
+    let (conn, server) = open(vec![idle(7)]);
+    let mut attachment = attach(&conn, &observer());
+    expect_restore(&mut attachment);
+    let handle = attachment.handle();
+    for claim in [SizeClaim::Take, SizeClaim::Request] {
+        assert_eq!(handle.claim_size(claim), Ok(OwnershipOutcome::Unsupported));
+    }
+    assert_eq!(handle.release_size(), Ok(OwnershipOutcome::Unsupported));
+    // An observer's refusals are not counted as rejected inputs, like its refused resize.
+    assert_eq!(handle.counters().inputs_rejected, 0);
+    let methods = server.control.methods();
+    for forbidden in [OWN, DISOWN] {
+        assert!(!methods.iter().any(|m| m == forbidden), "{forbidden} sent");
+    }
+}
+
+#[test]
+fn a_size_claim_is_an_ordered_call() {
+    let (conn, server) = FakeServer::open(
+        vec![idle(7)],
+        Limits::default(),
+        slow_once(WRITE, Duration::from_millis(300)),
+    );
+    let mut attachment = attach(&conn, &AttachOptions::default());
+    expect_restore(&mut attachment);
+    let handle = attachment.handle();
+    // The slow write keeps the executor busy, so everything below is queued behind it and must keep its order: the
+    // resize after the claim is the owner's, and the two resizes around the claim are not merged into one.
+    handle.send(Input::Bytes(b"a".to_vec())).unwrap();
+    server.wait_for("the write", || requests(&server, WRITE).len() == 1);
+    assert_eq!(handle.resize(110, 35), Ok(ResizeOutcome::Accepted));
+    assert_eq!(
+        handle.claim_size(SizeClaim::Take),
+        Ok(OwnershipOutcome::Accepted)
+    );
+    assert_eq!(handle.resize(120, 40), Ok(ResizeOutcome::Accepted));
+    assert_eq!(handle.release_size(), Ok(OwnershipOutcome::Accepted));
+    assert_eq!(
+        handle.claim_size(SizeClaim::Request),
+        Ok(OwnershipOutcome::Accepted)
+    );
+    server.wait_for("the last claim", || requests(&server, OWN).len() == 2);
+    let order: Vec<String> = server
+        .control
+        .methods()
+        .into_iter()
+        .filter(|m| [WRITE, RESIZE, OWN, DISOWN].contains(&m.as_str()))
+        .collect();
+    assert_eq!(
+        order,
+        [RESIZE, WRITE, RESIZE, OWN, RESIZE, DISOWN, OWN],
+        "the calls keep the order of the requests"
+    );
+    assert_eq!(
+        requests(&server, OWN),
+        vec![
+            json!({"session_id": SESSION, "block_ids": [BLOCK], "mode": "take"}),
+            json!({"session_id": SESSION, "block_ids": [BLOCK], "mode": "request"}),
+        ]
+    );
+    // The release has no mode.
+    assert_eq!(
+        requests(&server, DISOWN),
+        vec![json!({"session_id": SESSION, "block_ids": [BLOCK]})]
+    );
+    // Both sizes went out, and so did the first one that the attach sent.
+    assert_eq!(
+        requests(&server, RESIZE),
+        vec![
+            block_args(json!({"columns": 100, "rows": 30})),
+            block_args(json!({"columns": 110, "rows": 35})),
+            block_args(json!({"columns": 120, "rows": 40})),
+        ]
+    );
+}
+
+#[test]
+fn a_refused_claim_changes_nothing_else() {
+    // A claim has no ticket: when the server refuses it the stream goes on and later input still works.
+    let (conn, server) = FakeServer::open(vec![idle(7)], Limits::default(), |method, _| {
+        (method == OWN).then_some(Answer::Err {
+            status: 400,
+            code: "bad_request",
+            message: "not a block of the session",
+        })
+    });
+    let mut attachment = attach(&conn, &AttachOptions::default());
+    expect_restore(&mut attachment);
+    let handle = attachment.handle();
+    assert_eq!(
+        handle.claim_size(SizeClaim::Take),
+        Ok(OwnershipOutcome::Accepted)
+    );
+    handle.send(Input::Bytes(b"z".to_vec())).unwrap();
+    server.wait_for("the write", || !requests(&server, WRITE).is_empty());
+    assert_eq!(requests(&server, OWN).len(), 1);
+    assert_eq!(handle.counters().inputs_rejected, 0);
 }
 
 #[test]

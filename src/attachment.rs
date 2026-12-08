@@ -14,7 +14,7 @@ use std::time::Duration;
 use crate::model::Capability;
 use crate::stream::{
     AttachMode, AttachmentCounters, AutomaticOutcome, DisplayFacts, Input, InputError,
-    ResizeOutcome, StreamItem, Ticket,
+    OwnershipOutcome, ResizeOutcome, SizeClaim, StreamItem, Ticket,
 };
 
 /// Where an attachment's items come from. Implemented by each backend adapter.
@@ -51,6 +51,18 @@ pub trait AttachmentControl: Send + Sync {
     fn resize(&self, cols: u16, rows: u16) -> Result<ResizeOutcome, InputError>;
     /// Tells the backend whether the client's view has focus.
     fn set_focus(&self, focused: bool) -> Result<(), InputError>;
+    /// Asks to own the terminal's size. A backend without an owner of the size keeps the default, which says so.
+    ///
+    /// * `claim` - whether to take the size at once or wait in line for it.
+    fn claim_size(&self, claim: SizeClaim) -> Result<OwnershipOutcome, InputError> {
+        let _ = claim;
+        Ok(OwnershipOutcome::Unsupported)
+    }
+    /// Gives up this attachment's claim on the terminal's size. A backend without an owner of the size keeps the
+    /// default, which says so.
+    fn release_size(&self) -> Result<OwnershipOutcome, InputError> {
+        Ok(OwnershipOutcome::Unsupported)
+    }
     /// Sends new display facts.
     fn set_display_facts(&self, facts: &DisplayFacts) -> Result<(), InputError>;
     /// Reports that this many bytes of output were processed (decision D12).
@@ -200,6 +212,37 @@ impl AttachmentHandle {
             return self.count(Err(Self::observer_refusal()));
         }
         self.count(self.inner.control.set_focus(focused))
+    }
+
+    /// Asks to own the terminal's size, so that the terminal follows this client's size (Rex; herdr-core has no
+    /// owner to claim). Focus never takes the size by itself: taking it is this explicit call.
+    ///
+    /// The call is queued in order with the input and the resizes before it, and the answer does not say who owns
+    /// the size afterwards: read `Pane.size_owner` or wait for a `Resize` item.
+    ///
+    /// * `claim` - whether to take the size at once or wait in line for it.
+    ///
+    /// Returns `Accepted` when it was queued, or `Unsupported` for an observer and for a backend with no owner of
+    /// the size; the attachment's own failures are errors.
+    // TEST:rex_data[a_size_claim_is_an_ordered_call, an_observer_cannot_claim_the_size]
+    pub fn claim_size(&self, claim: SizeClaim) -> Result<OwnershipOutcome, InputError> {
+        if self.inner.mode == AttachMode::Observe {
+            return Ok(OwnershipOutcome::Unsupported);
+        }
+        self.count(self.inner.control.claim_size(claim))
+    }
+
+    /// Gives up this attachment's claim on the terminal's size. The size then passes to the next client in line, or
+    /// to nobody. A client that closes its view calls this, so that the terminal does not keep a size nobody looks at.
+    ///
+    /// Returns `Accepted` when it was queued, or `Unsupported` for an observer and for a backend with no owner of
+    /// the size.
+    // TEST:rex_data[a_size_claim_is_an_ordered_call, an_observer_cannot_claim_the_size]
+    pub fn release_size(&self) -> Result<OwnershipOutcome, InputError> {
+        if self.inner.mode == AttachMode::Observe {
+            return Ok(OwnershipOutcome::Unsupported);
+        }
+        self.count(self.inner.control.release_size())
     }
 
     /// Sends new display facts (colors, cell size in pixels).

@@ -393,7 +393,7 @@ impl Link {
     ///
     /// # Errors
     /// As [`Link::send_text`].
-    // TEST:rex_data[an_upload_ends_with_an_empty_message]
+    // The data handshake (`src/rex/attachment.rs`) sends the first binary message; `tests/rex_data.rs` runs it.
     pub(crate) fn send_binary(&self, bytes: &[u8]) -> Result<(), SendError> {
         self.send(Message::binary(bytes.to_vec()), false)
     }

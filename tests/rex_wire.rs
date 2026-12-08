@@ -38,6 +38,11 @@ fn hello_and_welcome() {
     assert_eq!(facts.api_revision, 31);
     assert_eq!(facts.host_id, "host-1");
     assert_eq!(facts.instance_id, "instance-1");
+    // The client id of the welcome is what the server calls this connection in a block's `owner`.
+    assert_eq!(
+        connection.client_id(),
+        Some("client:00000000-0000-0000-0000-000000000001")
+    );
     assert_eq!(fake.methods(), ["server.version", "server.status"]);
     assert_eq!(connection.state(), ConnectionState::Ready);
     assert!(connection.close());

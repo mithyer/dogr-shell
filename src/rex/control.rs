@@ -157,7 +157,9 @@ pub struct ServerFacts {
 pub enum EventScope {
     /// Every session's events except the blocks' own (`block_event`), plus the session list changes.
     Session,
-    /// Also the blocks' events (title, directory, process, status, size, exit) and the client events.
+    /// Also the blocks' own events (`block_event`, such as the bell) and the client events. A block's title, folder,
+    /// process, status, size and exit have no events at all: they are read with the block's methods (verified on
+    /// Rex 1.0.1, see the design document, section 5.4).
     All,
 }
 
@@ -463,6 +465,9 @@ struct Owner {
     facts: OnceLock<ServerFacts>,
     /// The largest message the server accepts from this client.
     max_send: usize,
+    /// This connection's client id (`client.id` of the welcome). It is the `owner` the server reports for a block this
+    /// connection owns; `None` when the welcome carried none.
+    client_id: Option<String>,
 }
 
 impl Drop for Owner {
@@ -570,6 +575,11 @@ impl RexConnection {
             revision,
             facts: OnceLock::new(),
             max_send: max_send.min(limits.frame_payload),
+            client_id: welcome
+                .pointer("/client/id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
         });
         // The identity is read with the connection as it is. A failure here drops `connection`, which closes the link.
         let connection = RexConnection { owner };
@@ -611,6 +621,14 @@ impl RexConnection {
     pub fn facts(&self) -> &ServerFacts {
         // `open` sets the facts before it returns a connection, so this is always filled.
         self.owner.facts.get().expect("the facts are set by open")
+    }
+
+    /// This connection's client id, as the server names it in a block's `owner` field.
+    ///
+    /// Returns `None` when the welcome carried none; ownership then cannot be told apart from another client's.
+    // TEST:rex_wire[hello_and_welcome]
+    pub fn client_id(&self) -> Option<&str> {
+        self.owner.client_id.as_deref()
     }
 
     /// The dialer this connection was opened with; the data streams use it.

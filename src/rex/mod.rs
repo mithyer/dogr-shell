@@ -8,8 +8,10 @@ mod attachment;
 mod control;
 mod errors;
 mod handshake;
+mod mapping;
 mod snapshot;
 mod terminal;
+pub mod watch;
 mod ws;
 
 #[cfg(unix)]
@@ -18,3 +20,4 @@ pub use control::{
     API_REVISION, CloseReason, ConnectionState, Dialer, EventScope, EventStream, OpenOptions,
     Reply, RexConnection, RexEvent, ServerFacts,
 };
+pub use watch::{SourceKind, SourceStatus, Watch, WatchConfig, WatchState, WatchStatus};
