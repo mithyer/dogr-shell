@@ -69,15 +69,8 @@ impl WatchConfig {
     }
 }
 
-/// Whether the watch still follows the core.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WatchState {
-    /// Events arrive; the world is current.
-    Live,
-    /// The watch is over (the core is gone, the stream broke, or the watch was dropped). The last world stays
-    /// readable; a caller starts a new watch with a higher epoch.
-    Ended(Error),
-}
+// The state is shared with the Rex watch: both watches have the same life cycle.
+pub use crate::watch::WatchState;
 
 /// A thing the world is read from.
 #[derive(Debug, Clone, PartialEq, Eq)]

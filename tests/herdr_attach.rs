@@ -10,8 +10,8 @@ use dogr_shell::herdr::Connection;
 use dogr_shell::herdr::frame::{Frame, kind};
 use dogr_shell::{
     AckMode, AttachMode, AttachOptions, Attachment, AutomaticOutcome, CallOptions, Capability,
-    ConnectionId, DisplayFacts, EndReason, ErrorKind, Input, InputError, Limits, MachineId, PaneId,
-    ResizeOutcome, ScopedMachineId, Size, StreamItem, Ticket,
+    ConnectionId, DisplayFacts, EndReason, ErrorKind, Input, InputError, Limits, MachineId,
+    OwnershipOutcome, PaneId, ResizeOutcome, ScopedMachineId, Size, SizeClaim, StreamItem, Ticket,
 };
 use serde_json::{Value, json};
 
@@ -202,6 +202,11 @@ fn an_observer_changes_nothing() {
         Ok(AutomaticOutcome::Suppressed)
     );
     assert_eq!(handle.resize(80, 24), Ok(ResizeOutcome::Unsupported));
+    assert_eq!(
+        handle.claim_size(SizeClaim::Take),
+        Ok(OwnershipOutcome::Unsupported)
+    );
+    assert_eq!(handle.release_size(), Ok(OwnershipOutcome::Unsupported));
     assert!(matches!(
         handle.set_focus(true),
         Err(InputError::Unsupported(_))
@@ -213,6 +218,38 @@ fn an_observer_changes_nothing() {
 
     drop(attachment);
     // Nothing the observer did reached the core: the first frame after the attach is its detach.
+    let first = next(&frames);
+    assert_eq!((first.channel, first.kind), (3, kind::CLOSE));
+    conn.close();
+    core.join().unwrap();
+}
+
+/// herdr-core has no owner of the size to claim (the last active viewer drives it), so a controller is told so and
+/// nothing is sent.
+// TEST:herdr_attach[there_is_no_size_owner_to_claim]
+#[test]
+fn there_is_no_size_owner_to_claim() {
+    let (frames_tx, frames) = mpsc::channel();
+    let (conn, core) = connect(move |core| {
+        core.handshake();
+        let (id, _, _) = core.request();
+        core.attach_reply(id, 3);
+        while let Some(frame) = core.next_frame() {
+            if frames_tx.send(frame).is_err() {
+                break;
+            }
+        }
+    });
+    let attachment = attach(&conn, &AttachOptions::default());
+    let handle = attachment.handle().clone();
+    assert_eq!(
+        handle.claim_size(SizeClaim::Request),
+        Ok(OwnershipOutcome::Unsupported)
+    );
+    assert_eq!(handle.release_size(), Ok(OwnershipOutcome::Unsupported));
+    assert_eq!(handle.counters().inputs_rejected, 0);
+    drop(attachment);
+    // Nothing reached the core: the first frame after the attach is the detach.
     let first = next(&frames);
     assert_eq!((first.channel, first.kind), (3, kind::CLOSE));
     conn.close();

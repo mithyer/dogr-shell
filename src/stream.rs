@@ -67,8 +67,7 @@ pub struct AttachOptions {
 
 /// One ordered item of an attachment's stream.
 ///
-/// More kinds join with the Rex adapter (the `Theme` of design section 6.1 comes with its message in milestone 3),
-/// so a consumer keeps a catch-all arm.
+/// The enum is `non_exhaustive`: more kinds may join, so a consumer keeps a catch-all arm.
 // TEST:herdr_attach[output_resize_and_the_end_arrive_in_order]
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -87,6 +86,8 @@ pub enum StreamItem {
         /// The cell size in pixels, when the backend says it.
         cell_px: Option<(u16, u16)>,
     },
+    /// The terminal's default colors changed (Rex `theme` message). Each one replaces the one before it.
+    Theme(Theme),
     /// An accepted input failed after it was queued (D15). The ticket is the one `send` returned.
     InputFailed {
         /// The ticket of the failed input.
@@ -103,6 +104,31 @@ pub enum StreamItem {
     },
     /// The attachment is over; nothing follows. The reason says whether attaching again can help.
     Ended(EndReason),
+}
+
+/// Whether a terminal theme is light or dark, as a program can ask for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorScheme {
+    /// Dark text on a light background.
+    Light,
+    /// Light text on a dark background.
+    Dark,
+}
+
+/// The default colors of a terminal (the Rex `theme` message). A color that is `None` is the terminal's built-in one.
+// TEST:rex::terminal::tests[a_theme_message_becomes_a_theme_item]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Theme {
+    /// The default text color.
+    pub foreground: Option<Rgb>,
+    /// The default background color.
+    pub background: Option<Rgb>,
+    /// The cursor color.
+    pub cursor: Option<Rgb>,
+    /// Changes to the 256-color palette as (index, color); colors not listed keep their built-in values.
+    pub palette: Vec<(u8, Rgb)>,
+    /// Light or dark, when the backend says it; `None` lets the consumer decide from the background.
+    pub scheme: Option<ColorScheme>,
 }
 
 /// Why an attachment ended.
@@ -199,6 +225,29 @@ pub enum ResizeOutcome {
     /// Another viewer controls the size; the client waits for a `Resize` item and does not reflow locally.
     NotOwner,
     /// This attachment may not or cannot resize (an observer).
+    Unsupported,
+}
+
+/// How a client asks to drive a terminal's size (design section 6.4). Only a backend with an explicit owner of the
+/// size has it: Rex has one per block, herdr-core follows the last active viewer and has none to claim.
+// TEST:rex_data[a_size_claim_is_an_ordered_call, an_observer_cannot_claim_the_size]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeClaim {
+    /// Become the owner at once, taking the size from the present owner.
+    Take,
+    /// Become the owner only when nobody owns the size; otherwise wait in line and get it when the owner gives it
+    /// up or leaves.
+    Request,
+}
+
+/// What a call about the ownership of the size led to. It never says who owns the size afterwards: that arrives as
+/// `Pane.size_owner` in the world and as a `Resize` item.
+// TEST:rex_data[a_size_claim_is_an_ordered_call, an_observer_cannot_claim_the_size]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnershipOutcome {
+    /// The call was queued, in order with the input and resizes before it.
+    Accepted,
+    /// This attachment may not or cannot own the size (an observer, or a backend without an owner of the size).
     Unsupported,
 }
 

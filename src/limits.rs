@@ -24,6 +24,10 @@ pub enum LimitKind {
     UploadBytes,
     /// Terminal records (or machines) a stream or a list describes.
     Records,
+    /// A terminal snapshot: its whole size, one record of it, or the time it took to arrive (Rex).
+    Snapshot,
+    /// One Rex message inside a terminal stream (an APC escape sequence).
+    ApcMessage,
 }
 
 /// The limits of one connection. [`Limits::default`] holds the values the desktop works with today.
@@ -50,6 +54,17 @@ pub struct Limits {
     pub upload_bytes: usize,
     /// The most terminal records an event stream or a list may describe.
     pub records: usize,
+    /// The largest terminal snapshot a Rex stream may start with (design section 7.3). Measured: about 16 MB for the
+    /// most history Rex keeps.
+    pub snapshot_bytes: usize,
+    /// The largest single record of a snapshot. A hostile length field is refused against this before any memory is
+    /// reserved for it.
+    pub snapshot_record_bytes: usize,
+    /// How long a snapshot may take from its first byte to its end. A snapshot that never finishes ends the
+    /// attachment with `LimitExceeded`.
+    pub snapshot_wait: Duration,
+    /// The largest Rex message (an APC escape sequence with its JSON) inside a terminal stream.
+    pub apc_bytes: usize,
 }
 
 impl Default for Limits {
@@ -65,6 +80,10 @@ impl Default for Limits {
             join_wait: Duration::from_secs(2),
             upload_bytes: 8 << 20,
             records: 20_000,
+            snapshot_bytes: 64 << 20,
+            snapshot_record_bytes: 32 << 20,
+            snapshot_wait: Duration::from_secs(30),
+            apc_bytes: 64 << 10,
         }
     }
 }

@@ -91,3 +91,7 @@ What this means for M3:
 | Never run `rex server install` or a command that touches the owner's server | It would start a server at boot or change the owner's setup. |
 | Keep recorded streams out of this repository until Q6 is answered | They hold the server's own bytes. |
 | Stop every server you started and check that no process is left | The research must leave no trace. |
+
+These rules are now built into `tests/rexcommon/isolated.rs`, which the live tests of `tests/rex_live.rs` use
+(`design.md` section 13). The scratch server there is started with a clean environment and stopped by process id; a
+test fails when a process below it is still alive after the stop.

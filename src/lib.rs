@@ -23,9 +23,17 @@ pub mod fixture;
 pub mod herdr;
 pub mod limits;
 pub mod model;
+// The writer queue and the bounded join serve the backend adapters; a build without any has no caller.
+#[cfg(any(feature = "herdr", feature = "rex"))]
+pub(crate) mod queue;
+#[cfg(feature = "rex")]
+pub mod rex;
 pub mod services;
 pub mod stream;
 pub mod transport;
+// The life cycle both watches share; a build without any adapter has no watch.
+#[cfg(any(feature = "herdr", feature = "rex"))]
+pub mod watch;
 
 pub use attachment::{Attachment, AttachmentControl, AttachmentHandle, ItemSource};
 pub use backend::Backend;
@@ -39,6 +47,7 @@ pub use services::{
     RunOptions, TerminalAdmin,
 };
 pub use stream::{
-    AckMode, AttachMode, AttachOptions, AttachmentCounters, AutomaticOutcome, DisplayFacts,
-    EndReason, Input, InputError, ResizeOutcome, Restore, RestoreFormat, StreamItem, Ticket,
+    AckMode, AttachMode, AttachOptions, AttachmentCounters, AutomaticOutcome, ColorScheme,
+    DisplayFacts, EndReason, Input, InputError, OwnershipOutcome, ResizeOutcome, Restore,
+    RestoreFormat, SizeClaim, StreamItem, Theme, Ticket,
 };

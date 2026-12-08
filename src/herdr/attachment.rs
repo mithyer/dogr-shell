@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use super::channel::{Channel, ChannelConfig, ChannelEnd, ChannelHandle, ChannelItem};
 use super::connection::Connection;
 use super::frame::kind;
-use crate::attachment::{Attachment, AttachmentControl, ItemSource};
+use crate::attachment::{Attachment, AttachmentControl, ItemSource, next_generation};
 use crate::cancel::CallOptions;
 use crate::error::{ActionRequired, Error, ErrorKind};
 use crate::model::{Capability, PaneId, Size};
@@ -27,10 +27,6 @@ use crate::stream::{
     AttachMode, AttachOptions, AutomaticOutcome, DisplayFacts, EndReason, Input, InputError,
     ResizeOutcome, StreamItem, Ticket,
 };
-
-/// The generation of the next attachment, for the whole process. A number that never repeats lets a client tell
-/// an old stream from a new one even when the same terminal is attached again.
-static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// The text a terminal puts before pasted text when the program asked for bracketed paste.
 const PASTE_START: &[u8] = b"\x1b[200~";
@@ -128,7 +124,7 @@ impl Connection {
             note: None,
         };
         Ok(Attachment::new(
-            NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
+            next_generation(),
             options.mode,
             capabilities,
             Box::new(source),

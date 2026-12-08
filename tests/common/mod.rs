@@ -6,9 +6,10 @@
 
 pub mod isolated;
 
-use std::io::{BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::UnixStream;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use dogr_shell::Limits;
 use dogr_shell::herdr::frame::{self, Frame, kind};
@@ -33,6 +34,9 @@ pub fn hello_line(result: Value) -> Vec<u8> {
     format!("{}\n", json!({"jsonrpc": "2.0", "id": 0, "result": result})).into_bytes()
 }
 
+/// How long the fake core sleeps in one read before it looks again (see [`FakeCore::next_frame`]).
+const POLL: Duration = Duration::from_millis(100);
+
 /// The other end of a connection: reads and writes real frames.
 pub struct FakeCore {
     /// What the library wrote.
@@ -51,6 +55,7 @@ impl FakeCore {
     ///
     /// * `result` - the hello result the fake core sends back.
     pub fn handshake_with(&mut self, result: Value) {
+        assert!(self.wait_readable(), "the library sent no hello line");
         let line = frame::read_line(&mut self.reader, 4096)
             .unwrap()
             .expect("a hello line");
@@ -62,7 +67,37 @@ impl FakeCore {
 
     /// Reads the next frame, `None` when the connection is gone.
     pub fn next_frame(&mut self) -> Option<Frame> {
+        if !self.wait_readable() {
+            return None;
+        }
         frame::read_frame(&mut self.reader, 16 << 20).ok().flatten()
+    }
+
+    /// Waits until a byte can be read or the other end is gone.
+    ///
+    /// The wait is made of short reads that are tried again. macOS sometimes does not wake a thread that sleeps in
+    /// `recv` when the other end of the socket pair is shut down: the end of the stream is there, but the sleeper
+    /// is not told (seen in about 1 run in 100 under load, where `drain` then hung for good; a second read right
+    /// after a timeout returns the end at once). A wait that polls costs at most one poll instead of a hang. Only
+    /// the wait for the first byte polls: a frame that has begun is read with no timeout, so a slow writer cannot
+    /// cut it in two.
+    ///
+    /// Returns `false` when the stream ended or failed.
+    fn wait_readable(&mut self) -> bool {
+        let stream = self.reader.get_ref().try_clone().expect("clone the stream");
+        stream
+            .set_read_timeout(Some(POLL))
+            .expect("set the read timeout");
+        let readable = loop {
+            match self.reader.fill_buf() {
+                Ok(buffered) => break !buffered.is_empty(),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => break false,
+            }
+        };
+        stream.set_read_timeout(None).expect("clear the timeout");
+        readable
     }
 
     /// Reads the next request of channel 0.
