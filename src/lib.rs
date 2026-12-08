@@ -23,6 +23,9 @@ pub mod fixture;
 pub mod herdr;
 pub mod limits;
 pub mod model;
+pub(crate) mod queue;
+#[cfg(feature = "rex")]
+pub mod rex;
 pub mod services;
 pub mod stream;
 pub mod transport;

@@ -11,14 +11,23 @@ license = "Apache-2.0"
 publish = false
 
 [features]
-# The herdr-core adapter (design section 3). `rex` joins it with milestone 3.
-default = ["herdr"]
+# The herdr-core adapter (design section 3) and the Rex adapter (milestone 3).
+default = ["herdr", "rex"]
 herdr = []
+# Rex speaks WebSocket on its control and data streams; `tungstenite` only reads and checks the frames, the
+# library moves the bytes itself (design section 3.3).
+rex = ["dep:tungstenite"]
 
 [dependencies]
 # The unified model is serialized as JSON (design decision D6).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The WebSocket protocol for Rex. No TLS and no compression: the transports are a Unix socket or an SSH tunnel.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
+
+[dev-dependencies]
+# The tests of the Rex adapter run a fake WebSocket server in the test process.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 # Keep this crate rooted here, even when it is nested in another Cargo workspace.
 # `bench` is the command-line tool of design decision D1; the library never depends on it.
