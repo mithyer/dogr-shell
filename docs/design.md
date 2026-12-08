@@ -49,6 +49,7 @@ All decisions of 2026-12-07 (owner). D11 was added after the first review; D12 t
 | D16 | **The caller owns reconnecting.** A herdr connection never reconnects by itself (as today); it reports `Connection::state()` and ends visibly. A new connection has a new `epoch`, and attachments get new generations. Rex continues a stream inside the adapter only when it can resume the exact byte stream. | Keeps backoff and the offline display with the app, which already shows offline machines; no hidden state in the library. | Every caller writes a reconnect loop; a helper can be added later. |
 | D17 | **An explicit `EndpointContext`** (session name plus an environment map given by the caller; `from_process_env()` is a separate, explicit call) instead of reading the process environment inside the library (section 8). | Today a scratch test session sets only four `XDG_*` variables. With the rule "`HC_SOCKET` wins", an inherited `HC_SOCKET` would send an isolated test to the owner's real core. | The desktop passes its environment once at startup. |
 | D18 | **A `TerminalAdmin` capability** (`run`, `kill`, `set_labels`), herdr-core only for now, and `FileTransfer::put_file` (section 9.1; built in M2d). | The desktop starts, kills and labels terminals and uploads files today; the draft had no operation for them, so the desktop could not move onto the library. | Rex starts blocks through its session methods; how to unify that with layout editing is Q1, so Rex has no `TerminalAdmin` yet. |
+| D19 | **Rex snapshot limits (owner's choice A, 2026-12-08):** a whole snapshot is at most 64 MiB, and one record's payload is at most the image storage limit plus 64 KiB. The adapter sets the decoder's image storage limit to 16 MiB for each screen (an image that does not fit evicts older ones, as a live transmission would) and its continuation limit to 16 MiB, so a record is at most 16 MiB + 64 KiB. Added as `Limits` fields with the Rex adapter in M3; no field exists before code checks it. | A real Rex 1.0.1 snapshot was at most about 16 MB (its own bounded scrollback) and its largest record about 1 MiB with an image (`rex-live-research.md` section 3), so 64 MiB leaves four times the room, and the record limit follows the image limit instead of a number picked on its own. | A hostile or buggy server can make one attachment hold up to 64 MiB while it assembles, and decoding text history used about four times its input in the one measurement (extrapolated, not measured, at that size: up to about 250 MiB); one aggregate budget across attachments (D12) must cover it. A Rex that keeps more than 64 MiB of history is refused with `LimitExceeded`, not truncated. The two 16 MiB figures are proposals of this document, not yet confirmed by the owner. |
 
 ## 3. Packaging
 
@@ -603,12 +604,13 @@ kept for logs, never shown as the only explanation.
 ### 7.3 Resource limits
 
 Every limit is an explicit field of a `Limits` value with a default chosen when fixtures exist, and each is checked
-before memory is allocated, with checked arithmetic:
+before memory is allocated, with checked arithmetic. The Rex snapshot limits were decided on 2026-12-08 (D19) and become fields
+with the adapter in M3:
 
 | Limit | Applies to |
 |---|---|
-| Record payload size | A snapshot record (`payload_len` is a `u32`, so a hostile value of 0xFFFF_FFFF must be refused, not allocated). |
-| Total snapshot size and assembly deadline | A whole `Restore`; a truncated or never-finishing snapshot ends the attachment with `LimitExceeded`. |
+| Record payload size | A snapshot record (`payload_len` is a `u32`, so a hostile value of 0xFFFF_FFFF must be refused, not allocated). Rex default: the image storage limit plus 64 KiB, 16 MiB + 64 KiB (D19). |
+| Total snapshot size and assembly deadline | A whole `Restore`; a truncated or never-finishing snapshot ends the attachment with `LimitExceeded`. Rex default size: 64 MiB (D19); the deadline is chosen with the M3 fixtures. |
 | APC message size and deadline | One Rex message and an unterminated `ESC _` introducer. |
 | Frame payload size | herdr frames (the protocol's own maximum is 16 MiB), checked when a frame is read, before anything is allocated, and when one is written. |
 | Queued bytes | Per attachment item queue and input queue. |
