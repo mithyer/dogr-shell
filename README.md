@@ -97,7 +97,7 @@ loss. The first numbers are in `docs/design.md`, section 12.4.
 | Gap | Why, and what is planned |
 |---|---|
 | Six scenarios are not built: `input_integrity`, `flood`, `reconnect`, `world_latency`, `scale`, `transport` | They are Milestone 6. Until then nothing measures SSH latency, a flood of output, reconnection, many panes, memory or a slow consumer, and the first numbers are one run each on one computer over a local socket. |
-| No command that starts, attaches to, types into, resizes or ends a terminal by itself | Only `bench` does these, on a scratch instance. The commands that connect to a running backend only read (design D21). The library has the calls; a command for them would need its own safety rules. |
+| No command that starts, attaches to, types into, resizes or ends a terminal by itself | Only `bench` does these, on a scratch instance. The commands that connect to a running backend only read (design D21). The library has the calls; a command for them needs its own safety rules. Planned, not built: `dgr use <name>` saves a connection and the commands of `hc` (`ls`, `run`, `kill`, `send` and so on) then work on whichever backend it names, with the backend in every JSON result (design D30, section 11.1, milestone M7). |
 | herdr-core is reached only by an absolute socket path, and only on this computer | Finding the socket from a session name needs the endpoint rules of the design (Q4). Rex has `ssh://`; for herdr-core the core reaches its other machines itself. |
 | No release | There is no tag and no install step: build it with `cargo build --release -p dogr-shell-cli` (D20). |
 
