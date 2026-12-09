@@ -1,18 +1,21 @@
 //! herdr-core's answers to the terminal commands (design D30): `terminal.kill`, `.rm`, `.label`, `.keep`, `.send`,
 //! `.keys`, `.interrupt` and `.read` on one [`HerdrLive`], and the list of terminals read from the world.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use crate::cancel::CallOptions;
 use crate::commands::{
-    CommandName, Key, ReadKind, ReadOutput, ReadScope, TerminalEntry, Terminals, first_world,
-    foreign,
+    CommandName, Key, ReadKind, ReadOutput, ReadScope, TerminalEntry, Terminals, WaitOutcome,
+    WaitReason, WaitSpec, first_world, foreign,
 };
 use crate::error::Error;
+use crate::error::ErrorKind;
 use crate::live::Terminal;
-use crate::model::{BackendInfo, MachineId, PaneId, ScopedMachineId};
+use crate::model::{ActivityState, BackendInfo, MachineId, PaneId, ScopedMachineId};
+
+use super::mapping::activity_state;
 
 use super::live::HerdrLive;
 use super::services::{invalid, label_object, require, with_default};
@@ -22,6 +25,9 @@ use super::watch::{Watch, WatchConfig};
 /// the keys back until the terminal has been quiet for about 3 seconds (longer while a person is typing a draft),
 /// and `interrupt` watches the program for up to 10 seconds, so the connection's usual 10 seconds is too short.
 const TALK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How much longer than the wait itself a `terminal.wait` request may take before its reply counts as lost.
+const WAIT_SLACK: Duration = Duration::from_secs(15);
 
 /// The text prefix of a herdr-core address.
 const PREFIX: &str = "herdr:";
@@ -85,6 +91,7 @@ impl Terminals for HerdrLive {
             CommandName::Keys => "terminal.keys",
             CommandName::Interrupt => "terminal.interrupt",
             CommandName::Read => "terminal.read",
+            CommandName::Wait => "terminal.wait",
         };
         self.connection().has_method(method)
     }
@@ -271,5 +278,87 @@ impl Terminals for HerdrLive {
             complete: reply["complete"].as_bool().unwrap_or(true),
             note: reply["why"].as_str().map(str::to_owned),
         })
+    }
+
+    // TEST:commands_herdr[wait_ends_on_the_first_condition_that_holds, wait_looks_at_an_activity_that_already_holds, wait_gives_up_at_its_limit]
+    fn wait(
+        &self,
+        terminal: &Terminal,
+        spec: &WaitSpec,
+        call: CallOptions,
+    ) -> Result<WaitOutcome, Error> {
+        let pane = self.pane(terminal)?;
+        spec.check()?;
+        require(self.connection(), "terminal.wait")?;
+        let started = Instant::now();
+        let limit = Duration::from_millis(spec.timeout_ms);
+        let outcome = |reason, state: Option<ActivityState>, code, signal| WaitOutcome {
+            reason,
+            state,
+            exit_code: code,
+            signal,
+            waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        };
+        // An activity that already holds ends the wait at once. The core's own wait only reacts to a change, so
+        // without this look a wait for `idle` on a terminal that is idle would last until the limit. A terminal that
+        // is not in the world is left to the core's wait: it still knows a kept terminal whose program ended.
+        if !spec.states.is_empty() {
+            match self.get(terminal, call.clone()) {
+                Ok(entry) if spec.states.contains(&entry.pane.activity.state) => {
+                    return Ok(outcome(
+                        WaitReason::State,
+                        Some(entry.pane.activity.state),
+                        None,
+                        None,
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind == ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let mut last_state = None;
+        loop {
+            let remaining = limit.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Ok(outcome(WaitReason::Timeout, last_state, None, None));
+            }
+            // The core's wait ends on any program status that is not `working`, on an exit and on the text, and
+            // checks in at its own timeout. What it ends on and the caller did not ask for is waited out again.
+            let mut params = json!({
+                "terminal": pane.0.native,
+                "timeout": remaining.as_secs_f64(),
+            });
+            if let Some(text) = &spec.output {
+                params["output"] = json!(text);
+            }
+            // The reply comes when the wait ends, so the request may take as long as the wait does.
+            let mut options = call.clone();
+            options.timeout = Some(remaining + WAIT_SLACK);
+            let reply = self.connection().call("terminal.wait", params, options)?;
+            let state = reply["status"].as_str().map(activity_state);
+            last_state = state.or(last_state);
+            let code = reply["exit_code"]
+                .as_i64()
+                .and_then(|c| i32::try_from(c).ok());
+            let signal = reply["signal"].as_i64().and_then(|c| i32::try_from(c).ok());
+            match reply["reason"].as_str() {
+                Some("exit") => return Ok(outcome(WaitReason::Exit, state, code, signal)),
+                Some("output") if spec.output.is_some() => {
+                    return Ok(outcome(WaitReason::Output, state, None, None));
+                }
+                Some("status") => {
+                    if let Some(state) = state.filter(|s| spec.states.contains(s)) {
+                        return Ok(outcome(WaitReason::State, Some(state), None, None));
+                    }
+                    // Not wanted: wait again, but not in a tight loop if the core keeps answering at once.
+                    std::thread::sleep(Duration::from_millis(200).min(remaining));
+                }
+                Some("timeout") => {
+                    return Ok(outcome(WaitReason::Timeout, state, None, None));
+                }
+                _ => std::thread::sleep(Duration::from_millis(200).min(remaining)),
+            }
+        }
     }
 }

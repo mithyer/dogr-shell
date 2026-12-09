@@ -11,6 +11,7 @@
 mod command;
 mod key;
 mod read;
+mod wait;
 
 use crate::cancel::CallOptions;
 use crate::error::{Error, ErrorKind};
@@ -23,6 +24,7 @@ pub use command::{
 };
 pub use key::{Key, KeyCode};
 pub use read::{ReadKind, ReadOutput, ReadScope};
+pub use wait::{DEFAULT_WAIT_MS, WaitOutcome, WaitReason, WaitSpec};
 
 /// Reads the first world of a watch, for a command that only needs one look.
 ///
@@ -241,6 +243,31 @@ pub trait Terminals: Live {
         call: CallOptions,
     ) -> Result<ReadOutput, Error>;
 
+    /// Holds until a terminal's program ends, reaches an activity, prints a text, or the time runs out.
+    ///
+    /// The ending of the program always counts. The backends know different things about it and the answer says so
+    /// (design D32 (2)): herdr-core reports the exit code or the signal, Rex only that the terminal went away.
+    /// The call blocks for up to `spec.timeout_ms`; the deadline of `call` only bounds each request inside it.
+    ///
+    /// # Parameters
+    /// - `terminal`: the terminal.
+    /// - `spec`: what to wait for and for how long.
+    /// - `call`: cancellation and the deadline of one request.
+    ///
+    /// # Returns
+    /// Why the wait ended. A time limit is an answer, [`WaitReason::Timeout`], and not an error.
+    ///
+    /// # Errors
+    /// `Unsupported` for a terminal of the other backend or a backend without the call, `NotFound` when the terminal
+    /// does not exist when the wait starts, `Protocol` for a state that cannot be waited for, `Transport`,
+    /// `Timeout` (a request inside the wait got no answer).
+    fn wait(
+        &self,
+        terminal: &Terminal,
+        spec: &WaitSpec,
+        call: CallOptions,
+    ) -> Result<WaitOutcome, Error>;
+
     /// Runs a command given as data: the one place where a [`Command`] becomes a method call.
     ///
     /// # Parameters
@@ -301,6 +328,7 @@ pub trait Terminals: Live {
                 Reply::Interrupt
             }
             Command::Read { terminal, scope } => Reply::Read(self.read(terminal, *scope, call)?),
+            Command::Wait { terminal, spec } => Reply::Wait(self.wait(terminal, spec, call)?),
         })
     }
 }

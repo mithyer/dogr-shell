@@ -17,6 +17,7 @@ use crate::model::{BackendKind, Pane, Redactor};
 
 use super::key::Key;
 use super::read::{ReadOutput, ReadScope};
+use super::wait::{WaitOutcome, WaitSpec};
 
 /// The `schema` text of an [`Envelope`]; a change that breaks a reader raises the number.
 pub const ENVELOPE_SCHEMA: &str = "dogr-shell.cmd/1";
@@ -49,11 +50,13 @@ pub enum CommandName {
     Interrupt,
     /// Read the text of a terminal.
     Read,
+    /// Hold until a terminal's program ends, reaches an activity or prints a text.
+    Wait,
 }
 
 impl CommandName {
     /// Every command, in the order the documentation lists them.
-    pub const ALL: [CommandName; 11] = [
+    pub const ALL: [CommandName; 12] = [
         CommandName::Ls,
         CommandName::Get,
         CommandName::Run,
@@ -65,6 +68,7 @@ impl CommandName {
         CommandName::Keys,
         CommandName::Interrupt,
         CommandName::Read,
+        CommandName::Wait,
     ];
 
     /// The name as written in JSON and on the command line.
@@ -81,13 +85,17 @@ impl CommandName {
             CommandName::Keys => "keys",
             CommandName::Interrupt => "interrupt",
             CommandName::Read => "read",
+            CommandName::Wait => "wait",
         }
     }
 
     /// Tells whether the command changes a terminal or the backend. The others only read, so they may be pointed at
     /// a running session (design D21).
     pub fn changes(self) -> bool {
-        !matches!(self, CommandName::Ls | CommandName::Get | CommandName::Read)
+        !matches!(
+            self,
+            CommandName::Ls | CommandName::Get | CommandName::Read | CommandName::Wait
+        )
     }
 }
 
@@ -172,6 +180,14 @@ pub enum Command {
         #[serde(default)]
         scope: ReadScope,
     },
+    /// Hold until the program ends, an activity is reached, a text is printed, or the time runs out.
+    Wait {
+        /// The terminal.
+        terminal: Terminal,
+        /// What to wait for; without one the wait is for the program's ending.
+        #[serde(default)]
+        spec: WaitSpec,
+    },
 }
 
 /// The default of [`Command::Send::submit`].
@@ -194,6 +210,7 @@ impl Command {
             Command::Keys { .. } => CommandName::Keys,
             Command::Interrupt { .. } => CommandName::Interrupt,
             Command::Read { .. } => CommandName::Read,
+            Command::Wait { .. } => CommandName::Wait,
         }
     }
 }
@@ -285,6 +302,8 @@ pub enum Reply {
     Interrupt,
     /// The text of a terminal.
     Read(ReadOutput),
+    /// How a wait ended.
+    Wait(WaitOutcome),
 }
 
 impl Reply {
@@ -302,6 +321,7 @@ impl Reply {
             Reply::Keys => CommandName::Keys,
             Reply::Interrupt => CommandName::Interrupt,
             Reply::Read(_) => CommandName::Read,
+            Reply::Wait(_) => CommandName::Wait,
         }
     }
 }

@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 use dogr_shell::commands::{
-    BackendRef, Command, CommandName, ENVELOPE_SCHEMA, Envelope, Key, ReadKind, ReadOutput,
-    ReadScope, Reply, TerminalEntry,
+    BackendRef, Command, CommandName, DEFAULT_WAIT_MS, ENVELOPE_SCHEMA, Envelope, Key, ReadKind,
+    ReadOutput, ReadScope, Reply, TerminalEntry, WaitOutcome, WaitReason, WaitSpec,
 };
 use dogr_shell::live::{StartOptions, Terminal};
 use dogr_shell::{
@@ -86,6 +86,14 @@ fn every_command() -> Vec<Command> {
             terminal: terminal(),
             scope: ReadScope::Lines(40),
         },
+        Command::Wait {
+            terminal: terminal(),
+            spec: WaitSpec {
+                states: vec![ActivityState::Idle, ActivityState::Done],
+                output: Some("ready".into()),
+                timeout_ms: 5_000,
+            },
+        },
     ]
 }
 
@@ -109,6 +117,13 @@ fn reply_to(command: &Command) -> Reply {
             kind: ReadKind::History,
             complete: true,
             note: None,
+        }),
+        Command::Wait { .. } => Reply::Wait(WaitOutcome {
+            reason: WaitReason::State,
+            state: Some(ActivityState::Idle),
+            exit_code: None,
+            signal: None,
+            waited_ms: 1_200,
         }),
         _ => unreachable!("a new command needs an example here"),
     }
@@ -239,7 +254,8 @@ fn every_command_has_a_name_and_one_variant_each() {
             "send",
             "keys",
             "interrupt",
-            "read"
+            "read",
+            "wait"
         ]
     );
     for command in &commands {
@@ -362,6 +378,98 @@ fn a_read_output_round_trips_through_json() {
         serde_json::from_value::<ReadOutput>(value).unwrap(),
         partial
     );
+}
+
+/// A wait is written with the activities as plain words; a request that leaves the spec out waits for the program's
+/// ending with the default limit, and one that leaves the limit out gets the default.
+// TEST:commands_model[a_wait_spec_round_trips_through_json]
+#[test]
+fn a_wait_spec_round_trips_through_json() {
+    let spec = WaitSpec {
+        states: vec![ActivityState::Idle, ActivityState::Blocked],
+        output: Some("done".into()),
+        timeout_ms: 2_500,
+    };
+    let value = serde_json::to_value(&spec).unwrap();
+    assert_eq!(
+        value,
+        json!({"states": ["idle", "blocked"], "output": "done", "timeout_ms": 2500})
+    );
+    assert_eq!(serde_json::from_value::<WaitSpec>(value).unwrap(), spec);
+    // Nothing set: the program's ending alone, with the default limit, and no empty fields in the text.
+    let exit = WaitSpec::exit();
+    assert_eq!(exit, WaitSpec::default());
+    assert_eq!(
+        serde_json::to_value(&exit).unwrap(),
+        json!({"timeout_ms": DEFAULT_WAIT_MS})
+    );
+    assert_eq!(serde_json::from_value::<WaitSpec>(json!({})).unwrap(), exit);
+    let wait: Command = serde_json::from_value(json!({
+        "command": "wait", "terminal": {"herdr": {"machine": {"connection": "c1", "machine": "core-1"},
+        "native": "t1"}}
+    }))
+    .unwrap();
+    assert_eq!(
+        wait,
+        Command::Wait {
+            terminal: terminal(),
+            spec: WaitSpec::exit()
+        }
+    );
+    assert!(serde_json::from_value::<WaitSpec>(json!({"states": ["asleep"]})).is_err());
+}
+
+/// Only an activity a wait can hold on to is accepted, and a limit of zero is not.
+// TEST:commands_model[a_wait_spec_is_checked]
+#[test]
+fn a_wait_spec_is_checked() {
+    let with = |states: Vec<ActivityState>, timeout_ms| WaitSpec {
+        states,
+        output: None,
+        timeout_ms,
+    };
+    for ok in [
+        ActivityState::Idle,
+        ActivityState::Done,
+        ActivityState::Blocked,
+    ] {
+        assert!(with(vec![ok], 1).check().is_ok());
+    }
+    assert!(WaitSpec::exit().check().is_ok());
+    for bad in [ActivityState::Working, ActivityState::Unknown] {
+        let error = with(vec![bad], 1).check().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Protocol);
+    }
+    assert_eq!(
+        with(vec![], 0).check().unwrap_err().kind,
+        ErrorKind::Protocol
+    );
+}
+
+/// An answer to `wait` says why it ended; what the backend does not know is left out.
+// TEST:commands_model[a_wait_outcome_round_trips_through_json]
+#[test]
+fn a_wait_outcome_round_trips_through_json() {
+    let exit = WaitOutcome {
+        reason: WaitReason::Exit,
+        state: None,
+        exit_code: Some(2),
+        signal: None,
+        waited_ms: 40,
+    };
+    let value = serde_json::to_value(&exit).unwrap();
+    assert_eq!(
+        value,
+        json!({"reason": "exit", "exit_code": 2, "waited_ms": 40})
+    );
+    assert_eq!(serde_json::from_value::<WaitOutcome>(value).unwrap(), exit);
+    for (reason, word) in [
+        (WaitReason::State, "state"),
+        (WaitReason::Output, "output"),
+        (WaitReason::Timeout, "timeout"),
+    ] {
+        assert_eq!(serde_json::to_value(reason).unwrap(), json!(word));
+    }
 }
 
 /// A terminal has a JSON form that a script can pass back and a short text form for a command line.

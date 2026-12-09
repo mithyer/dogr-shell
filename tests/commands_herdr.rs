@@ -14,11 +14,15 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use common::{FakeCore, connect, std_hello};
-use dogr_shell::commands::{Command, CommandName, Key, ReadKind, ReadScope, Reply, Terminals};
+use dogr_shell::commands::{
+    Command, CommandName, Key, ReadKind, ReadScope, Reply, Terminals, WaitReason, WaitSpec,
+};
 use dogr_shell::herdr::HerdrLive;
 use dogr_shell::herdr::frame::{self, kind};
 use dogr_shell::live::{Route, StartOptions, Terminal};
-use dogr_shell::{CallOptions, ConnectionId, ErrorKind, MachineId, PaneId, ScopedMachineId};
+use dogr_shell::{
+    ActivityState, CallOptions, ConnectionId, ErrorKind, MachineId, PaneId, ScopedMachineId,
+};
 use serde_json::{Value, json};
 
 /// The first channel number the fake core gives to an event stream. Every later subscription gets the next number: a
@@ -73,6 +77,7 @@ fn hello(without: &[&str]) -> Value {
         "terminal.keys",
         "terminal.interrupt",
         "terminal.read",
+        "terminal.wait",
     ] {
         methods.push(json!(extra));
     }
@@ -84,6 +89,16 @@ fn hello(without: &[&str]) -> Value {
 fn terminal(address: &str) -> Value {
     json!({"address": address, "state": "live", "cols": 80, "rows": 24, "created_ms": 10,
            "labels": {"herdr.space": "work", "herdr.tab": "one"}})
+}
+
+/// A live terminal record that also says what its program is doing.
+///
+/// * `address` - the terminal's address.
+/// * `status` - the program's status word.
+fn terminal_with_status(address: &str, status: &str) -> Value {
+    let mut record = terminal(address);
+    record["status"] = json!({ "state": status });
+    record
 }
 
 /// Writes one frame to the shared writer.
@@ -101,6 +116,8 @@ fn serve(core: &mut FakeCore, hello: Value, calls: &Mutex<Vec<(String, Value)>>)
     core.handshake_with(hello);
     let writer = Arc::new(Mutex::new(core.writer.try_clone().unwrap()));
     let mut subscriptions = 0;
+    // How many times the core was asked to wait on `t1`: its first answer is a status nobody asked for.
+    let mut t1_waits = 0;
     while let Some(frame) = core.next_frame() {
         if (frame.channel, frame.kind) != (0, kind::DATA) {
             continue;
@@ -114,7 +131,8 @@ fn serve(core: &mut FakeCore, hello: Value, calls: &Mutex<Vec<(String, Value)>>)
             "events.subscribe" => {
                 subscriptions += 1;
                 json!({"channel": EVENTS + subscriptions, "seq": 1,
-                    "terminals": [terminal("t1"), terminal("t2")]})
+                    "terminals": [terminal_with_status("t1", "working"),
+                        terminal_with_status("t2", "idle")]})
             }
             "machine.list" => json!({"machines": []}),
             "doc.get" => json!({"value": null, "version": 1}),
@@ -133,6 +151,23 @@ fn serve(core: &mut FakeCore, hello: Value, calls: &Mutex<Vec<(String, Value)>>)
             "terminal.read" => {
                 json!({"text": "history\nscreen", "complete": true, "how": "history"})
             }
+            // What the wait ends with depends on the terminal, so a test can pick the ending it wants.
+            "terminal.wait" => match params["terminal"].as_str() {
+                Some("t1") => {
+                    t1_waits += 1;
+                    // The program stops to ask something (not wanted by a wait for `idle`), then goes idle.
+                    let status = if t1_waits == 1 { "blocked" } else { "idle" };
+                    json!({"terminal": "t1", "ended": true, "reason": "status", "status": status})
+                }
+                Some("t3") => json!({"terminal": "t3", "ended": true, "reason": "exit",
+                    "status": "idle", "exit_code": 3}),
+                Some("t5") => json!({"terminal": "t5", "ended": true, "reason": "output",
+                    "status": "working"}),
+                Some("t6") => json!({"terminal": "t6", "ended": true, "reason": "exit",
+                    "status": "idle", "signal": 9}),
+                _ => json!({"terminal": "t4", "ended": false, "reason": "timeout",
+                    "status": "working"}),
+            },
             _ => json!({}),
         };
         let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
@@ -295,6 +330,14 @@ fn every_command_is_answered_by_the_fake_core() {
         rig.of("terminal.read"),
         [json!({"terminal": "t1", "lines": 0})]
     );
+
+    let Reply::Wait(wait) = run(Command::Wait {
+        terminal: live.terminal("herdr:t3").unwrap(),
+        spec: WaitSpec::exit(),
+    }) else {
+        panic!("not a wait")
+    };
+    assert_eq!((wait.reason, wait.exit_code), (WaitReason::Exit, Some(3)));
 }
 
 /// `read` asks the core for the screen or for a number of history lines, says what it got, and refuses the Rex way
@@ -329,6 +372,132 @@ fn read_asks_for_lines_and_refuses_the_whole_scrollback() {
     assert!(!old.supports(CommandName::Read));
     let error = old
         .read(&t1(&old), ReadScope::Default, quick())
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+}
+
+/// `wait` hands the conditions to the core's own wait and turns its answer into one of ours: an ending with the exit
+/// code or the signal, a text, a wanted activity (an unwanted one is waited out) and the limit.
+// TEST:commands_herdr[wait_ends_on_the_first_condition_that_holds]
+#[test]
+fn wait_ends_on_the_first_condition_that_holds() {
+    let (rig, live) = start(hello(&[]));
+    let spec = |states: Vec<ActivityState>, output: Option<&str>, timeout_ms| WaitSpec {
+        states,
+        output: output.map(str::to_owned),
+        timeout_ms,
+    };
+    let at = |text: &str| live.terminal(text).unwrap();
+
+    // The program's ending, with the exit code the core reports.
+    let ended = live
+        .wait(&at("herdr:t3"), &WaitSpec::exit(), quick())
+        .unwrap();
+    assert_eq!(ended.reason, WaitReason::Exit);
+    assert_eq!(ended.exit_code, Some(3));
+    assert_eq!(ended.signal, None);
+    let killed = live
+        .wait(&at("herdr:t6"), &WaitSpec::exit(), quick())
+        .unwrap();
+    assert_eq!((killed.reason, killed.signal), (WaitReason::Exit, Some(9)));
+
+    // A text: it goes to the core as it is, and the answer says a text ended the wait.
+    let printed = live
+        .wait(
+            &at("herdr:t5"),
+            &spec(vec![], Some("ready"), 60_000),
+            quick(),
+        )
+        .unwrap();
+    assert_eq!(printed.reason, WaitReason::Output);
+    let calls = rig.of("terminal.wait");
+    assert_eq!(calls[2]["output"], "ready");
+    assert!(calls[0].get("output").is_none());
+    // The limit goes over as seconds (a float), counted down from what is left.
+    let seconds = calls[0]["timeout"].as_f64().unwrap();
+    assert!(seconds > 170.0 && seconds <= 180.0, "{seconds}");
+
+    // `t1` is working. The core ends its wait when the program blocks, which a wait for `idle` did not ask for, so
+    // the wait goes on and ends at the second answer, with the activity it asked for.
+    let before = rig.of("terminal.wait").len();
+    let idle = live
+        .wait(
+            &at("herdr:t1"),
+            &spec(vec![ActivityState::Idle], None, 60_000),
+            quick(),
+        )
+        .unwrap();
+    assert_eq!(idle.reason, WaitReason::State);
+    assert_eq!(idle.state, Some(ActivityState::Idle));
+    assert_eq!(rig.of("terminal.wait").len(), before + 2);
+}
+
+/// An activity that already holds ends the wait at once: the core's own wait only reacts to a change.
+// TEST:commands_herdr[wait_looks_at_an_activity_that_already_holds]
+#[test]
+fn wait_looks_at_an_activity_that_already_holds() {
+    let (rig, live) = start(hello(&[]));
+    // `t2` is idle.
+    let spec = WaitSpec {
+        states: vec![ActivityState::Done, ActivityState::Idle],
+        output: None,
+        timeout_ms: 60_000,
+    };
+    let outcome = live
+        .wait(&live.terminal("herdr:t2").unwrap(), &spec, quick())
+        .unwrap();
+    assert_eq!(outcome.reason, WaitReason::State);
+    assert_eq!(outcome.state, Some(ActivityState::Idle));
+    assert!(rig.of("terminal.wait").is_empty());
+}
+
+/// The limit is an answer and not an error; what cannot be waited for is refused before anything is sent, and a core
+/// without the method answers `Unsupported`.
+// TEST:commands_herdr[wait_gives_up_at_its_limit]
+#[test]
+fn wait_gives_up_at_its_limit() {
+    let (rig, live) = start(hello(&[]));
+    let short = WaitSpec {
+        states: vec![],
+        output: None,
+        timeout_ms: 1_500,
+    };
+    let outcome = live
+        .wait(&live.terminal("herdr:t4").unwrap(), &short, quick())
+        .unwrap();
+    assert_eq!(outcome.reason, WaitReason::Timeout);
+    assert_eq!(outcome.state, Some(ActivityState::Working));
+    assert!((rig.of("terminal.wait")[0]["timeout"].as_f64().unwrap() - 1.5).abs() < 0.1);
+
+    // `working` is what a wait lets pass, and no limit is no wait: both are refused with nothing on the wire.
+    let calls = rig.of("terminal.wait").len();
+    let t = live.terminal("herdr:t4").unwrap();
+    let working = WaitSpec {
+        states: vec![ActivityState::Working],
+        ..WaitSpec::exit()
+    };
+    assert_eq!(
+        live.wait(&t, &working, quick()).unwrap_err().kind,
+        ErrorKind::Protocol
+    );
+    let none = WaitSpec {
+        timeout_ms: 0,
+        ..WaitSpec::exit()
+    };
+    assert_eq!(
+        live.wait(&t, &none, quick()).unwrap_err().kind,
+        ErrorKind::Protocol
+    );
+    assert_eq!(rig.of("terminal.wait").len(), calls);
+
+    let (_rig, old) = start(hello(&["terminal.wait"]));
+    assert!(!old.supports(CommandName::Wait));
+    let error = old
+        .wait(
+            &old.terminal("herdr:t3").unwrap(),
+            &WaitSpec::exit(),
+            quick(),
+        )
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported);
 }

@@ -10,12 +10,12 @@ mod rexcommon;
 use std::time::Duration;
 
 use dogr_shell::commands::{
-    Command, CommandName, Key, KeyCode, ReadKind, ReadScope, Reply, Terminals,
+    Command, CommandName, Key, KeyCode, ReadKind, ReadScope, Reply, Terminals, WaitReason, WaitSpec,
 };
 use dogr_shell::live::{StartOptions, Terminal};
 use dogr_shell::rex::RexLive;
 use dogr_shell::{
-    CallOptions, ConnectionId, ErrorKind, Limits, MachineId, PaneId, ScopedMachineId,
+    ActivityState, CallOptions, ConnectionId, ErrorKind, Limits, MachineId, PaneId, ScopedMachineId,
 };
 use rexcommon::{Answer, FakeRex, open_with};
 use serde_json::{Value, json};
@@ -58,6 +58,10 @@ fn view(block_id: &str) -> Value {
 fn start() -> (FakeRex, Blocks, RexLive) {
     let blocks: Blocks = std::sync::Arc::new(std::sync::Mutex::new(vec!["block:l"]));
     let answers = blocks.clone();
+    // How often the blocks that change over time were looked at: `block:fades` is there for two looks and then gone,
+    // `block:talks` prints `ready` from its third reading on.
+    let mut fades_looks = 0;
+    let mut talks_reads = 0;
     let (connection, fake) = open_with(
         move |method: &str, payload: &Value| match method {
             "session.attach_all" => Answer::Ok(json!({"sessions": []})),
@@ -83,6 +87,12 @@ fn start() -> (FakeRex, Blocks, RexLive) {
                 Some("block:long" | "block:stuck") => {
                     json!({"content": "AAAA", "id": 7, "eof": false})
                 }
+                Some("block:talks") => {
+                    talks_reads += 1;
+                    let text = if talks_reads < 3 { "one" } else { "one\nready" };
+                    json!({"content": text, "eof": true})
+                }
+                Some("block:shows") => json!({"content": "ready", "eof": true}),
                 _ => json!({"content": "one\ntwo", "eof": true}),
             }),
             "com.superlogical.terminal.blob_read" => Answer::Ok(
@@ -98,7 +108,29 @@ fn start() -> (FakeRex, Blocks, RexLive) {
             "com.superlogical.terminal.title" => Answer::Ok(json!({"title": "zsh"})),
             "com.superlogical.terminal.pwd" => Answer::Ok(json!({"pwd": "/w"})),
             "com.superlogical.terminal.process" => Answer::Ok(json!({"last_exit": null})),
-            "com.superlogical.terminal.program_status" => Answer::Ok(json!({"records": []})),
+            // What the program is doing. `block:l` reports nothing, so its activity is unknown.
+            "com.superlogical.terminal.program_status" => match payload["block_id"].as_str() {
+                Some("block:idle") => Answer::Ok(json!({"records": [{"state": "idle"}]})),
+                Some("block:busy") => Answer::Ok(json!({"records": [{"state": "working"}]})),
+                Some("block:gone") => Answer::Err {
+                    status: 404,
+                    code: "not_found",
+                    message: "no such block",
+                },
+                Some("block:fades") => {
+                    fades_looks += 1;
+                    if fades_looks > 2 {
+                        Answer::Err {
+                            status: 404,
+                            code: "not_found",
+                            message: "no such block",
+                        }
+                    } else {
+                        Answer::Ok(json!({"records": [{"state": "working"}]}))
+                    }
+                }
+                _ => Answer::Ok(json!({"records": []})),
+            },
             "com.superlogical.terminal.size" => {
                 Answer::Ok(json!({"columns": 80, "rows": 24, "owner": null, "desired": []}))
             }
@@ -248,6 +280,15 @@ fn every_command_is_answered_by_a_fake_rex() {
     );
     assert!(sent(&fake, "session.destroy").is_empty());
 
+    // `wait` goes through `execute` too: an idle terminal ends a wait for `idle` at the first look.
+    let Reply::Wait(wait) = run(Command::Wait {
+        terminal: live.terminal("rex:session:1/block:idle").unwrap(),
+        spec: spec(vec![ActivityState::Idle], None, 5_000),
+    }) else {
+        panic!("not a wait")
+    };
+    assert_eq!(wait.reason, WaitReason::State);
+
     // `rm` removes what is left: the session, once it holds nothing.
     blocks.lock().unwrap().clear();
     assert_eq!(run(Command::Rm { terminal: t }), Reply::Rm);
@@ -314,6 +355,134 @@ fn read_collects_a_long_text_in_parts() {
     let stuck = live.terminal("rex:session:1/block:stuck").unwrap();
     let error = live.read(&stuck, ReadScope::All, quick()).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Protocol);
+}
+
+/// A spec for a wait.
+///
+/// * `states` - the activities that end it.
+/// * `output` - the text that ends it.
+/// * `timeout_ms` - the limit.
+fn spec(states: Vec<ActivityState>, output: Option<&str>, timeout_ms: u64) -> WaitSpec {
+    WaitSpec {
+        states,
+        output: output.map(str::to_owned),
+        timeout_ms,
+    }
+}
+
+/// A terminal that goes away ends the wait with `Exit` and no exit code (Rex does not say how a program ended); a
+/// terminal that is not there at the start is a wrong address and stays an error.
+// TEST:commands_rex[wait_ends_when_the_terminal_is_gone]
+#[test]
+fn wait_ends_when_the_terminal_is_gone() {
+    let (fake, _blocks, live) = start();
+    let fades = live.terminal("rex:session:1/block:fades").unwrap();
+    let outcome = live.wait(&fades, &WaitSpec::exit(), quick()).unwrap();
+    assert_eq!(outcome.reason, WaitReason::Exit);
+    assert_eq!(outcome.exit_code, None);
+    assert_eq!(outcome.signal, None);
+    // The last activity it had is kept: it was working when it ended.
+    assert_eq!(outcome.state, Some(ActivityState::Working));
+    assert_eq!(
+        sent(&fake, "com.superlogical.terminal.program_status").len(),
+        3
+    );
+
+    let gone = live.terminal("rex:session:1/block:gone").unwrap();
+    let error = live.wait(&gone, &WaitSpec::exit(), quick()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NotFound);
+}
+
+/// An activity that already holds ends the wait at the first look, and an activity nobody reports never does.
+// TEST:commands_rex[wait_looks_at_an_activity_that_already_holds]
+#[test]
+fn wait_looks_at_an_activity_that_already_holds() {
+    let (fake, _blocks, live) = start();
+    let idle = live.terminal("rex:session:1/block:idle").unwrap();
+    let outcome = live
+        .wait(
+            &idle,
+            &spec(vec![ActivityState::Done, ActivityState::Idle], None, 5_000),
+            quick(),
+        )
+        .unwrap();
+    assert_eq!(outcome.reason, WaitReason::State);
+    assert_eq!(outcome.state, Some(ActivityState::Idle));
+    assert_eq!(
+        sent(&fake, "com.superlogical.terminal.program_status").len(),
+        1
+    );
+    // A busy terminal is not idle: the wait runs to its limit and reports the activity it last saw.
+    let busy = live.terminal("rex:session:1/block:busy").unwrap();
+    let outcome = live
+        .wait(&busy, &spec(vec![ActivityState::Idle], None, 600), quick())
+        .unwrap();
+    assert_eq!(outcome.reason, WaitReason::Timeout);
+    assert_eq!(outcome.state, Some(ActivityState::Working));
+}
+
+/// A text counts only when it is printed after the wait began: what the terminal already shows does not end it, and
+/// the reading is repeated until the text comes.
+// TEST:commands_rex[wait_sees_a_text_printed_after_it_started]
+#[test]
+fn wait_sees_a_text_printed_after_it_started() {
+    let (fake, _blocks, live) = start();
+    let talks = live.terminal("rex:session:1/block:talks").unwrap();
+    let outcome = live
+        .wait(&talks, &spec(vec![], Some("ready"), 20_000), quick())
+        .unwrap();
+    assert_eq!(outcome.reason, WaitReason::Output);
+    assert!(sent(&fake, "com.superlogical.terminal.format").len() >= 3);
+    // `block:shows` has the text from the start and never prints it again.
+    let shows = live.terminal("rex:session:1/block:shows").unwrap();
+    let outcome = live
+        .wait(&shows, &spec(vec![], Some("ready"), 1_000), quick())
+        .unwrap();
+    assert_eq!(outcome.reason, WaitReason::Timeout);
+}
+
+/// The limit is an answer, not an error; a request that cannot be waited for is refused and nothing is sent; a
+/// terminal of herdr-core is refused.
+// TEST:commands_rex[wait_gives_up_at_its_limit]
+#[test]
+fn wait_gives_up_at_its_limit() {
+    let (fake, _blocks, live) = start();
+    let t = terminal(&live);
+    let started = std::time::Instant::now();
+    let outcome = live.wait(&t, &spec(vec![], None, 700), quick()).unwrap();
+    assert_eq!(outcome.reason, WaitReason::Timeout);
+    assert_eq!(outcome.state, Some(ActivityState::Unknown));
+    assert!(outcome.waited_ms >= 700 && started.elapsed() < Duration::from_secs(5));
+
+    let looks = sent(&fake, "com.superlogical.terminal.program_status").len();
+    let working = spec(vec![ActivityState::Working], None, 700);
+    assert_eq!(
+        live.wait(&t, &working, quick()).unwrap_err().kind,
+        ErrorKind::Protocol
+    );
+    let herdr = Terminal::Herdr(PaneId::new(
+        ScopedMachineId::new(ConnectionId::new("c1"), MachineId::new("core-1")),
+        "t1",
+    ));
+    assert_eq!(
+        live.wait(&herdr, &WaitSpec::exit(), quick())
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        sent(&fake, "com.superlogical.terminal.program_status").len(),
+        looks
+    );
+    assert!(live.supports(CommandName::Wait));
+
+    // A cancelled wait ends with `Cancelled` at the next look.
+    let token = dogr_shell::CancelToken::new();
+    token.cancel();
+    let error = live
+        .wait(&t, &spec(vec![], None, 60_000), quick().with_cancel(token))
+        .unwrap_err();
+    assert!(matches!(error.kind, ErrorKind::Cancelled));
 }
 
 /// Rex cannot cut history, so a number of lines is refused and nothing is sent; a terminal of herdr-core is refused

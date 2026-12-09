@@ -17,7 +17,9 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::isolated::IsolatedCore;
-use dogr_shell::commands::{Command, Key, ReadKind, ReadScope, Reply, Terminals};
+use dogr_shell::commands::{
+    Command, Key, ReadKind, ReadScope, Reply, Terminals, WaitReason, WaitSpec,
+};
 use dogr_shell::herdr::HerdrLive;
 use dogr_shell::live::{Live, Route, StartOptions, Terminal};
 use dogr_shell::{AckMode, AttachOptions, Attachment, CallOptions, ErrorKind, Size, StreamItem};
@@ -363,6 +365,55 @@ fn read_shows_the_screen_and_the_history_above_it() {
             after.is_ok(),
             "a killed terminal is still readable: {after:?}"
         );
+        live.close();
+    }
+    assert_eq!(core.shutdown(), Vec::<u32>::new(), "processes left behind");
+}
+
+/// `wait` on a real core: a text printed after it began, the program's ending with its exit code, and the limit.
+// TEST:commands_herdr_live[wait_ends_on_a_text_an_exit_and_the_limit]
+#[test]
+#[ignore = "needs herdr-core: set DOGR_SHELL_HC"]
+fn wait_ends_on_a_text_an_exit_and_the_limit() {
+    let core = IsolatedCore::start();
+    {
+        let live = open(&core);
+        let terminal = shell(&live, true);
+        let spec = |output: Option<&str>, timeout_ms| WaitSpec {
+            states: vec![],
+            output: output.map(str::to_owned),
+            timeout_ms,
+        };
+
+        // The limit comes first, as an answer: nothing is printed for a second and a half.
+        let began = Instant::now();
+        let quiet = live
+            .wait(&terminal, &spec(Some("never-printed"), 1_500), call())
+            .expect("wait for the limit");
+        assert_eq!(quiet.reason, WaitReason::Timeout);
+        assert!(began.elapsed() >= Duration::from_millis(1_400));
+
+        // The text is a sum, so the typed line (which holds the sum, not the result) cannot end the wait by itself.
+        live.send(
+            &terminal,
+            "sleep 1; echo dogr-$((3+4))-printed",
+            true,
+            call(),
+        )
+        .expect("send");
+        let printed = live
+            .wait(&terminal, &spec(Some("dogr-7-printed"), 20_000), call())
+            .expect("wait for the text");
+        assert_eq!(printed.reason, WaitReason::Output, "{printed:?}");
+
+        // The program's ending, with the exit code the core knows.
+        live.send(&terminal, "sleep 1; exit 7", true, call())
+            .expect("send exit");
+        let ended = live
+            .wait(&terminal, &spec(None, 20_000), call())
+            .expect("wait for the exit");
+        assert_eq!(ended.reason, WaitReason::Exit, "{ended:?}");
+        assert_eq!(ended.exit_code, Some(7), "{ended:?}");
         live.close();
     }
     assert_eq!(core.shutdown(), Vec::<u32>::new(), "processes left behind");

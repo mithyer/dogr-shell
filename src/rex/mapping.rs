@@ -467,7 +467,7 @@ fn rank(state: &str) -> u8 {
 /// Returns the activity and the name of the program (`effective_app` of the chosen record, else the first name any
 /// record has).
 // TEST:rex_mapping[the_most_urgent_status_record_decides, no_status_record_is_unknown]
-fn activity(status: Option<&Value>) -> (Activity, Option<String>) {
+pub(crate) fn activity(status: Option<&Value>) -> (Activity, Option<String>) {
     let records = status.map(|s| array(&s["records"])).unwrap_or(&[]);
     let mut chosen: Option<&Value> = None;
     for record in records {

@@ -17,7 +17,9 @@ mod rexcommon;
 
 use std::time::{Duration, Instant};
 
-use dogr_shell::commands::{Command, CommandName, Key, ReadKind, ReadScope, Reply, Terminals};
+use dogr_shell::commands::{
+    Command, CommandName, Key, ReadKind, ReadScope, Reply, Terminals, WaitReason, WaitSpec,
+};
 use dogr_shell::live::{Live, StartOptions, Terminal};
 use dogr_shell::rex::RexLive;
 use dogr_shell::{
@@ -303,6 +305,54 @@ fn read_gives_a_scrollback_larger_than_one_answer() {
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unsupported, "{error}");
         live.kill(&terminal, call()).expect("kill");
+        live.close();
+    }
+    assert_eq!(rex.shutdown(), Vec::<u32>::new(), "processes left behind");
+}
+
+/// `wait` on a real server: the limit, a text printed after it began, and the terminal going away when the shell
+/// exits (Rex gives no exit code).
+// TEST:commands_rex_live[wait_ends_on_a_text_an_exit_and_the_limit]
+#[test]
+#[ignore = "needs a Rex server program: set DOGR_SHELL_REX"]
+fn wait_ends_on_a_text_an_exit_and_the_limit() {
+    let mut rex = IsolatedRex::start();
+    {
+        let live = RexLive::new(rex.connect("dogr-cmd"), ConnectionId::new("rex-live"));
+        let terminal = shell(&live);
+        let spec = |output: Option<&str>, timeout_ms| WaitSpec {
+            states: vec![],
+            output: output.map(str::to_owned),
+            timeout_ms,
+        };
+
+        let began = Instant::now();
+        let quiet = live
+            .wait(&terminal, &spec(Some("never-printed"), 1_500), call())
+            .expect("wait for the limit");
+        assert_eq!(quiet.reason, WaitReason::Timeout);
+        assert!(began.elapsed() >= Duration::from_millis(1_400));
+
+        // The text is a sum, so the typed line cannot end the wait by itself.
+        live.send(
+            &terminal,
+            "sleep 1; echo dogr-$((3+4))-printed",
+            true,
+            call(),
+        )
+        .expect("send");
+        let printed = live
+            .wait(&terminal, &spec(Some("dogr-7-printed"), 20_000), call())
+            .expect("wait for the text");
+        assert_eq!(printed.reason, WaitReason::Output, "{printed:?}");
+
+        live.send(&terminal, "sleep 1; exit", true, call())
+            .expect("send exit");
+        let ended = live
+            .wait(&terminal, &spec(None, 20_000), call())
+            .expect("wait for the exit");
+        assert_eq!(ended.reason, WaitReason::Exit, "{ended:?}");
+        assert_eq!(ended.exit_code, None);
         live.close();
     }
     assert_eq!(rex.shutdown(), Vec::<u32>::new(), "processes left behind");

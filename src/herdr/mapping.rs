@@ -330,7 +330,7 @@ fn to_pane(machine: &ScopedMachineId, terminal: &Value) -> Pane {
 
 /// Maps the core's state word. `error` counts as blocked with the `failed` flag: the turn stopped and a person
 /// should look.
-fn activity_state(state: &str) -> ActivityState {
+pub(crate) fn activity_state(state: &str) -> ActivityState {
     match state {
         "idle" => ActivityState::Idle,
         "working" => ActivityState::Working,

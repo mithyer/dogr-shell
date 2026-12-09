@@ -4,18 +4,21 @@
 //! Rex has no labels on terminals, no keep-alive setting and no smart interrupt call, so `label`, `keep` and
 //! `interrupt` are `Unsupported` here (`keys` with `ctrl+c` does the last one).
 
+use std::time::{Duration, Instant};
+
 use serde_json::{Value, json};
 
 use crate::cancel::CallOptions;
 use crate::commands::{
     CommandName, Key, KeyCode, ReadKind, ReadOutput, ReadScope, TerminalEntry, Terminals,
-    first_world, foreign,
+    WaitOutcome, WaitReason, WaitSpec, first_world, foreign,
 };
 use crate::error::{ActionRequired, Error, ErrorKind};
 use crate::live::Terminal;
 use crate::model::BackendInfo;
 
 use super::live::RexLive;
+use super::mapping::activity;
 
 /// The text prefix of a Rex address.
 const PREFIX: &str = "rex:";
@@ -27,6 +30,14 @@ const READ_CHUNK: u64 = 983_040;
 /// The most text `read` collects. Rex keeps about 64 MiB of scrollback, so this is twice what a terminal can hold:
 /// a server that never says it is done cannot make the tool allocate without end.
 const READ_LIMIT: usize = 128 << 20;
+
+/// The pause between two looks of a wait at the terminal. Rex has no event for a program's status or its end
+/// (design section 5.4), so a wait asks; this is short enough for a person and cheap for a small answer.
+const WAIT_POLL: Duration = Duration::from_millis(250);
+
+/// The longest pause between two reads of the whole text when a wait is for a text. Each read of a long scrollback
+/// is large, so the pause grows from [`WAIT_POLL`] up to this while nothing is found.
+const WAIT_TEXT_POLL_MAX: Duration = Duration::from_secs(2);
 
 /// An error for a request that is not usable; nothing was sent.
 ///
@@ -304,5 +315,93 @@ impl Terminals for RexLive {
             complete: true,
             note: None,
         })
+    }
+
+    // TEST:commands_rex[wait_ends_when_the_terminal_is_gone, wait_looks_at_an_activity_that_already_holds, wait_sees_a_text_printed_after_it_started, wait_gives_up_at_its_limit]
+    fn wait(
+        &self,
+        terminal: &Terminal,
+        spec: &WaitSpec,
+        call: CallOptions,
+    ) -> Result<WaitOutcome, Error> {
+        let (session, block) = self.parts(terminal)?;
+        spec.check()?;
+        let started = Instant::now();
+        let limit = Duration::from_millis(spec.timeout_ms);
+        let outcome = |reason, state, code| WaitOutcome {
+            reason,
+            state,
+            exit_code: code,
+            signal: None,
+            waited_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        };
+        // How many times the text was on the terminal when the wait started: only a new one counts. A count and
+        // not a position, because the text the server keeps is cut at its start when it is full.
+        let mut before = None;
+        let mut text_pause = WAIT_POLL;
+        let mut next_text_read = started;
+        let mut first = true;
+        let mut last_state = None;
+        loop {
+            // The look at the program's status doubles as the look at whether the terminal is still there: Rex has
+            // no event for an ending (design section 5.4) and answers `not_found` for a block that is gone.
+            let status = self.connection().block_call(
+                session,
+                block,
+                "com.superlogical.terminal.program_status",
+                json!({}),
+                call.clone(),
+            );
+            match status {
+                Ok(status) => {
+                    let state = activity(Some(&status)).0.state;
+                    last_state = Some(state);
+                    if spec.states.contains(&state) {
+                        return Ok(outcome(WaitReason::State, Some(state), None));
+                    }
+                }
+                // Gone at the start is a wrong address; gone later is the ending the wait is for. Rex does not say
+                // how the program ended, so there is no exit code.
+                Err(error) if error.kind == ErrorKind::NotFound && !first => {
+                    return Ok(outcome(WaitReason::Exit, last_state, None));
+                }
+                Err(error) => return Err(error),
+            }
+            // The text is read at most as often as the pause allows: a read costs more as the scrollback grows.
+            if let Some(needle) = spec
+                .output
+                .as_ref()
+                .filter(|_| Instant::now() >= next_text_read)
+            {
+                let text = self.read(terminal, ReadScope::Default, call.clone());
+                match text {
+                    Ok(read) => {
+                        let seen = read.text.matches(needle.as_str()).count();
+                        match before {
+                            None => before = Some(seen),
+                            Some(count) if seen > count => {
+                                return Ok(outcome(WaitReason::Output, last_state, None));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    Err(error) if error.kind == ErrorKind::NotFound && !first => {
+                        return Ok(outcome(WaitReason::Exit, last_state, None));
+                    }
+                    Err(error) => return Err(error),
+                }
+                next_text_read = Instant::now() + text_pause;
+                text_pause = (text_pause * 2).min(WAIT_TEXT_POLL_MAX);
+            }
+            first = false;
+            let remaining = limit.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Ok(outcome(WaitReason::Timeout, last_state, None));
+            }
+            if call.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+                return Err(Error::new(ErrorKind::Cancelled, "the wait was cancelled"));
+            }
+            std::thread::sleep(WAIT_POLL.min(remaining));
+        }
     }
 }
