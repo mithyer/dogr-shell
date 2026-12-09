@@ -8,9 +8,10 @@ is the second. The goal is to let Dogr use the same machine, workspace, tab, and
 (connection, world watch, terminal attachments with input and resize) and the services a desktop needs (documents,
 machine administration, running a program, starting and killing terminals, file transfer). Milestone 3, the Rex adapter
 for a server on this computer, is built (control connection, world watch, terminal attachments with snapshot restore,
-input, resize and size ownership) and checked against a real Rex on an isolated socket; Rex over SSH and the
-command-line flag for it are still to do. A stable API and releases do not exist yet. Until the first tag the API may
-change at any time.
+input, resize and size ownership) and checked against a real Rex on an isolated socket. Rex over SSH is built too
+(Milestone 4, first part: the system `ssh` program forwards the server's Unix socket, and a scratch `sshd` checks it);
+the command-line flag for it and the benchmark scenarios are still to do. A stable API and releases do not exist yet.
+Until the first tag the API may change at any time.
 
 ## Scope
 
