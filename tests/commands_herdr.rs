@@ -21,7 +21,9 @@ use dogr_shell::live::{Route, StartOptions, Terminal};
 use dogr_shell::{CallOptions, ConnectionId, ErrorKind, MachineId, PaneId, ScopedMachineId};
 use serde_json::{Value, json};
 
-/// The channel number the fake core gives to the event stream.
+/// The first channel number the fake core gives to an event stream. Every later subscription gets the next number: a
+/// real core never gives a number that is still open, and each `ls` of the commands starts a watch whose worker thread
+/// may still hold the channel of the one before when the next call arrives.
 const EVENTS: u32 = 5;
 
 /// The wire calls the fake core received, in order.
@@ -97,6 +99,7 @@ fn write_frame(writer: &Mutex<UnixStream>, channel: u32, kind: u8, payload: &[u8
 fn serve(core: &mut FakeCore, hello: Value, calls: &Mutex<Vec<(String, Value)>>) {
     core.handshake_with(hello);
     let writer = Arc::new(Mutex::new(core.writer.try_clone().unwrap()));
+    let mut subscriptions = 0;
     while let Some(frame) = core.next_frame() {
         if (frame.channel, frame.kind) != (0, kind::DATA) {
             continue;
@@ -107,8 +110,11 @@ fn serve(core: &mut FakeCore, hello: Value, calls: &Mutex<Vec<(String, Value)>>)
         let params = message["params"].clone();
         calls.lock().unwrap().push((method.clone(), params));
         let result = match method.as_str() {
-            "events.subscribe" => json!({"channel": EVENTS, "seq": 1,
-                "terminals": [terminal("t1"), terminal("t2")]}),
+            "events.subscribe" => {
+                subscriptions += 1;
+                json!({"channel": EVENTS + subscriptions, "seq": 1,
+                    "terminals": [terminal("t1"), terminal("t2")]})
+            }
             "machine.list" => json!({"machines": []}),
             "doc.get" => json!({"value": null, "version": 1}),
             "terminal.run" => json!({"address": "t9"}),
