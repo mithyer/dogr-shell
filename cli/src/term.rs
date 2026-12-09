@@ -20,7 +20,7 @@ use dogr_shell::commands::{
     ReadScope, Reply, Terminals, WaitReason, WaitSpec,
 };
 use dogr_shell::live::Terminal;
-use dogr_shell::{ActionRequired, ActivityState, Axis, Error, ErrorKind};
+use dogr_shell::{ActionRequired, ActivityState, Axis, Error, ErrorKind, ReadFile};
 
 use crate::live::{SshFlags, call};
 use crate::saved::{self, Made, Saved};
@@ -213,6 +213,28 @@ pub enum Request {
     },
     /// Change how the terminals of one Rex window are arranged.
     Layout(LayoutRequest),
+    /// List the machines the backend reaches.
+    MachineLs,
+    /// Read lines of a text file on a machine.
+    FileRead {
+        /// The machine's name or id as `machine ls` shows it; the backend's own host when not given.
+        on: Option<String>,
+        /// The file: absolute, or relative to `cwd`.
+        path: String,
+        /// The folder a relative path starts from.
+        cwd: Option<String>,
+        /// The first line to read, counted from 1.
+        offset: Option<u64>,
+        /// How many lines to read at most.
+        limit: Option<u64>,
+    },
+    /// Read a named document of the backend.
+    DocGet {
+        /// The machine's name or id as `machine ls` shows it; the backend's own host when not given.
+        on: Option<String>,
+        /// The document's name.
+        name: String,
+    },
 }
 
 /// Where a terminal goes next to another one, in the words of the command line.
@@ -488,6 +510,26 @@ impl Request {
                 terminal: one(terminal)?,
                 spec: wait_spec(*idle, *done, *blocked, output.as_deref(), *timeout_secs)?,
             },
+            Request::MachineLs => Command::MachineLs,
+            Request::FileRead {
+                on,
+                path,
+                cwd,
+                offset,
+                limit,
+            } => Command::FileRead {
+                on: on.clone(),
+                file: ReadFile {
+                    path: path.clone(),
+                    cwd: cwd.clone(),
+                    offset: *offset,
+                    limit: *limit,
+                },
+            },
+            Request::DocGet { on, name } => Command::DocGet {
+                on: on.clone(),
+                name: name.clone(),
+            },
             Request::Layout(request) => Command::Layout {
                 action: match request {
                     LayoutRequest::Split {
@@ -676,6 +718,9 @@ pub fn run(
         Request::Read { .. } => CommandName::Read,
         Request::Wait { .. } => CommandName::Wait,
         Request::Layout(_) => CommandName::Layout,
+        Request::MachineLs => CommandName::MachineLs,
+        Request::FileRead { .. } => CommandName::FileRead,
+        Request::DocGet { .. } => CommandName::DocGet,
     };
     let outcome = (|| -> Result<Reply, Error> {
         let parse = |text: &str| terminals.terminal(text);
@@ -921,6 +966,56 @@ mod tests {
             panic!("a keys request is a keys command");
         };
         assert_eq!(keys.len(), 2);
+    }
+
+    /// The machine list, a file read and a document read keep what was typed, name no terminal, and change nothing:
+    /// even a connection saved without `--write` may send them.
+    // TEST:term[machine_file_and_document_reads_change_nothing]
+    #[test]
+    fn machine_file_and_document_reads_change_nothing() {
+        assert_eq!(
+            Request::MachineLs.to_command(&parse).unwrap(),
+            Command::MachineLs
+        );
+        let read = Request::FileRead {
+            on: Some("box".into()),
+            path: "log.txt".into(),
+            cwd: Some("/srv".into()),
+            offset: Some(5),
+            limit: Some(20),
+        };
+        let command = read.to_command(&parse).unwrap();
+        assert_eq!(
+            command,
+            Command::FileRead {
+                on: Some("box".into()),
+                file: ReadFile {
+                    path: "log.txt".into(),
+                    cwd: Some("/srv".into()),
+                    offset: Some(5),
+                    limit: Some(20),
+                },
+            }
+        );
+        let doc = Request::DocGet {
+            on: None,
+            name: "notes".into(),
+        };
+        let doc = doc.to_command(&parse).unwrap();
+        assert_eq!(
+            doc,
+            Command::DocGet {
+                on: None,
+                name: "notes".into()
+            }
+        );
+        let made = Made::default();
+        for command in [Command::MachineLs, command, doc] {
+            assert!(targets(&command).is_empty(), "{command:?}");
+            assert!(!command.name().changes(), "{command:?}");
+            // A saved connection without `--write`, and no terminal of ours, still lets them through.
+            assert!(allow(&chosen(false), None, &command, false, &made).is_ok());
+        }
     }
 
     /// A bad address, label, size or key is an error the person must change, never a guess.

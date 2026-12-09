@@ -189,6 +189,10 @@ fn walk(kind: &str, name: &str) {
     assert_eq!(commands.contains(&"interrupt"), labels, "{commands:?}");
     // Only Rex edits its layout through commands.
     assert_eq!(commands.contains(&"layout"), !labels, "{commands:?}");
+    // Only herdr-core has a machine list, file reads and documents.
+    for name in ["machine_ls", "file_read", "doc_get"] {
+        assert_eq!(commands.contains(&name), labels, "{name}: {commands:?}");
+    }
 
     // Start a terminal: the answer carries its address in the text form every other command accepts.
     let before = addresses(&rig.cmd(&["ls"]), kind);
@@ -316,6 +320,60 @@ fn walk(kind: &str, name: &str) {
             .failed(3, "unsupported");
         rig.cmd(&["keep", &address]).failed(3, "unsupported");
         rig.cmd(&["interrupt", &address]).failed(3, "unsupported");
+    }
+
+    // `machine ls`, `file read` and `doc get` only read, so any person may send them, with no terminal of theirs. herdr-core
+    // answers; Rex has no counterpart and ends with status 3 and the kind `unsupported`.
+    let text_file = rig.config.join("walk.txt");
+    std::fs::write(&text_file, "one\ntwo\nthree\n").unwrap();
+    let path = text_file.to_str().unwrap();
+    if labels {
+        let machines = rig.go(&stranger, None, &["machine", "ls"], true);
+        let list = machines.ok(kind, "machine_ls")["result"].clone();
+        assert_eq!(list[0]["origin"], "host", "{list}");
+        let own_name = list[0]["name"].as_str().expect("a name").to_owned();
+        let read = rig.go(
+            &stranger,
+            None,
+            &["file", "read", path, "--offset", "2", "--limit", "1"],
+            true,
+        );
+        let result = &read.ok(kind, "file_read")["result"];
+        assert_eq!(result["text"], "two\n", "{result}");
+        assert_eq!(
+            (&result["first"], &result["last"], &result["lines"]),
+            (&2.into(), &2.into(), &3.into())
+        );
+        // The machine by the name the list showed; a name that is not in the list is not found (status 1).
+        rig.cmd(&["file", "read", path, "--on", &own_name])
+            .ok(kind, "file_read");
+        rig.cmd(&["file", "read", path, "--on", "no-such-machine"])
+            .failed(1, "not_found");
+        rig.cmd(&["file", "read", "/nonexistent/dogr-file"])
+            .failed(1, "not_found");
+        // A file that is not text (bytes that are not UTF-8; a NUL byte alone is still text to the core) is the
+        // person's to change: status 2.
+        let binary = rig.config.join("walk.bin");
+        std::fs::write(&binary, [0xffu8, 0xfe, 0xfd, 0]).unwrap();
+        rig.cmd(&["file", "read", binary.to_str().unwrap()])
+            .failed(2, "protocol");
+        let doc = rig.cmd(&["doc", "get", "dgr-never-written"]);
+        let result = &doc.ok(kind, "doc_get")["result"];
+        assert_eq!(result["version"], 0, "{result}");
+        assert!(result["value"].is_null(), "{result}");
+        // `--redact` hides the machine's name and refuses what it cannot hide.
+        let redacted = rig.cmd(&["--redact", "machine", "ls"]);
+        let text = serde_json::to_string(redacted.ok(kind, "machine_ls")).unwrap();
+        assert!(!text.contains(&own_name), "{text}");
+        assert_eq!(rig.cmd(&["--redact", "doc", "get", "x"]).code, 2);
+    } else {
+        for args in [
+            &["machine", "ls"][..],
+            &["file", "read", path],
+            &["doc", "get", "notes"],
+        ] {
+            rig.go(&stranger, None, args, true).failed(3, "unsupported");
+        }
     }
 
     // `layout`: herdr-core keeps its layout in a document, so every change ends with status 3, also for a person who

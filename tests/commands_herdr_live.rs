@@ -22,7 +22,10 @@ use dogr_shell::commands::{
 };
 use dogr_shell::herdr::HerdrLive;
 use dogr_shell::live::{Live, Route, StartOptions, Terminal};
-use dogr_shell::{AckMode, AttachOptions, Attachment, CallOptions, ErrorKind, Size, StreamItem};
+use dogr_shell::{
+    AckMode, ActionRequired, AttachOptions, Attachment, CallOptions, ErrorKind, Origin, ReadFile,
+    Size, StreamItem,
+};
 
 /// How long a step may take before a test gives up.
 const STEP: Duration = Duration::from_secs(25);
@@ -294,6 +297,112 @@ fn every_command_works_on_a_real_core() {
             .execute(&Command::Kill { terminal }, call())
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::NotFound, "{error}");
+        live.close();
+    }
+    assert_eq!(core.shutdown(), Vec::<u32>::new(), "processes left behind");
+}
+
+/// The three read-only commands of phase 3 work on a real core: the machine list shows the host, a text file is read
+/// by lines, a file that is not text or is not there is refused with the right kind, and a document that was never
+/// written reads as version 0.
+// TEST:commands_herdr_live[machines_files_and_documents_work_on_a_real_core]
+#[test]
+#[ignore = "needs herdr-core: set DOGR_SHELL_HC"]
+fn machines_files_and_documents_work_on_a_real_core() {
+    let core = IsolatedCore::start();
+    {
+        let live = open(&core);
+        // The core's own host comes first and its link works; no machine was added to the scratch core.
+        let machines = live.machines(call()).expect("machine ls");
+        assert_eq!(machines.first().map(|m| m.origin), Some(Origin::Host));
+        assert!(!machines[0].id.is_empty() && !machines[0].name.is_empty());
+
+        // A text file in the scratch folder, read whole, by lines, and from a folder by a relative path.
+        let text: String = (1..=6).map(|n| format!("line {n}\n")).collect();
+        let file = core.root.join("lines.txt");
+        std::fs::write(&file, &text).unwrap();
+        let read = |path: &str, cwd: Option<&str>, offset, limit| {
+            live.read_file(
+                None,
+                &ReadFile {
+                    path: path.to_owned(),
+                    cwd: cwd.map(str::to_owned),
+                    offset,
+                    limit,
+                },
+                call(),
+            )
+        };
+        let whole = read(file.to_str().unwrap(), None, None, None).expect("whole file");
+        assert_eq!(
+            (whole.text.as_str(), whole.first, whole.last, whole.lines),
+            (text.as_str(), 1, 6, 6)
+        );
+        let middle = read("lines.txt", core.root.to_str(), Some(3), Some(2)).expect("two lines");
+        assert_eq!(
+            (
+                middle.text.as_str(),
+                middle.first,
+                middle.last,
+                middle.lines
+            ),
+            ("line 3\nline 4\n", 3, 4, 6)
+        );
+        // The machine's own name or id is accepted by `on`, so a person can type what `machine ls` showed.
+        let by_name = live
+            .read_file(
+                Some(&machines[0].name),
+                &ReadFile {
+                    path: file.to_str().unwrap().to_owned(),
+                    cwd: None,
+                    offset: Some(6),
+                    limit: None,
+                },
+                call(),
+            )
+            .expect("by name");
+        assert_eq!(by_name.text, "line 6\n");
+
+        // A file whose bytes are not UTF-8 is not text (a NUL byte alone does not make it so, the core reads it as
+        // text), and a file that is not there is not found.
+        let binary = core.root.join("blob.bin");
+        std::fs::write(&binary, [0u8, 1, 2, 3, 0, 255]).unwrap();
+        let error = read(binary.to_str().unwrap(), None, None, None).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Protocol, "{error}");
+        assert_eq!(error.action, Some(ActionRequired::InvalidInput), "{error}");
+        let error = read("/nonexistent/dogr-file", None, None, None).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound, "{error}");
+        // A machine that is not in the list is not found either.
+        let error = live
+            .read_file(
+                Some("no-such-machine"),
+                &ReadFile {
+                    path: file.to_str().unwrap().to_owned(),
+                    cwd: None,
+                    offset: None,
+                    limit: None,
+                },
+                call(),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound, "{error}");
+
+        // A document nobody wrote is version 0 with no value, on the host and by the host's own name.
+        let never = live
+            .document(None, "dogr-never-written", call())
+            .expect("doc get");
+        assert_eq!(never.version, 0);
+        assert!(!never.exists());
+        let by_name = live
+            .document(Some(&machines[0].name), "dogr-never-written", call())
+            .expect("doc get by name");
+        assert_eq!(by_name.version, 0);
+
+        // The same three through `execute`, as the command line sends them.
+        assert!(matches!(
+            live.execute(&Command::MachineLs, call()).unwrap(),
+            Reply::MachineLs(list) if list.len() == machines.len()
+        ));
         live.close();
     }
     assert_eq!(core.shutdown(), Vec::<u32>::new(), "processes left behind");

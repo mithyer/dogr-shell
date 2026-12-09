@@ -3,13 +3,13 @@
 use std::fmt::Write as _;
 
 use dogr_shell::commands::{
-    CommandName, LayoutResult, Reply, TerminalEntry, WaitOutcome, WaitReason,
+    CommandName, LayoutResult, MachineEntry, Reply, TerminalEntry, WaitOutcome, WaitReason,
 };
 
 use crate::saved::{Saved, SavedKind};
 use dogr_shell::{
-    ActivityState, BackendInfo, Capability, CapabilityScope, LinkState, Machine, Origin, Pane,
-    RouteKind, SizeOwner, Tab, Workspace, World,
+    ActivityState, BackendInfo, Capability, CapabilityScope, Document, FileText, LinkState,
+    Machine, Origin, Pane, Route, RouteKind, SizeOwner, Tab, Workspace, World,
 };
 
 /// Writes a capability as its snake-case name, the same word the JSON output uses.
@@ -69,27 +69,46 @@ pub fn world_table(world: &World) -> String {
     out
 }
 
-/// Writes the lines of one machine and everything under it.
-fn machine_lines(out: &mut String, m: &Machine) {
-    let origin = match m.origin {
+/// The word for where a machine comes from.
+fn origin_word(origin: Origin) -> &'static str {
+    match origin {
         Origin::Host => "host",
         Origin::Proxied => "proxied",
-    };
-    let link = match &m.link {
+    }
+}
+
+/// The words for the state of a machine's link.
+fn link_word(link: &LinkState) -> String {
+    match link {
         LinkState::Connected => "connected".to_string(),
         LinkState::Connecting => "connecting".to_string(),
         LinkState::NeedsLogin => "needs login".to_string(),
         LinkState::Unreachable => "unreachable".to_string(),
         LinkState::Other(text) => format!("other: {text}"),
+    }
+}
+
+/// The words for how a machine is reached, such as `via ssh me@box`.
+fn route_words(route: &Route) -> String {
+    let kind = match &route.kind {
+        RouteKind::Ssh => "ssh",
+        RouteKind::Command => "command",
+        RouteKind::Other(text) => text.as_str(),
     };
-    let _ = write!(out, "machine {} ({origin}, {link}", m.name);
+    format!("via {kind} {}", route.target)
+}
+
+/// Writes the lines of one machine and everything under it.
+fn machine_lines(out: &mut String, m: &Machine) {
+    let _ = write!(
+        out,
+        "machine {} ({}, {}",
+        m.name,
+        origin_word(m.origin),
+        link_word(&m.link)
+    );
     if let Some(route) = &m.route {
-        let kind = match &route.kind {
-            RouteKind::Ssh => "ssh",
-            RouteKind::Command => "command",
-            RouteKind::Other(text) => text.as_str(),
-        };
-        let _ = write!(out, ", via {kind} {}", route.target);
+        let _ = write!(out, ", {}", route_words(route));
     }
     if let Some(detail) = &m.link_detail {
         let _ = write!(out, ", {detail}");
@@ -268,6 +287,67 @@ pub fn wait_line(outcome: &WaitOutcome) -> String {
     line
 }
 
+/// Renders the machines of a list, one line each: the name, then in brackets what `--on` also takes (the id), where the
+/// machine comes from, its link, how it is reached and its version.
+///
+/// * `machines` - the entries.
+///
+/// Returns text that ends with a newline, or `no machines`.
+// TEST:render[machines_are_listed_one_per_line]
+pub fn machines_table(machines: &[MachineEntry]) -> String {
+    if machines.is_empty() {
+        return "no machines\n".to_owned();
+    }
+    let mut out = String::new();
+    for m in machines {
+        let _ = write!(
+            out,
+            "{} (id {}, {}, {}",
+            m.name,
+            m.id,
+            origin_word(m.origin),
+            link_word(&m.link)
+        );
+        if let Some(route) = &m.route {
+            let _ = write!(out, ", {}", route_words(route));
+        }
+        if let Some(detail) = &m.link_detail {
+            let _ = write!(out, ", {detail}");
+        }
+        if let Some(version) = &m.version {
+            let _ = write!(out, ", version {version}");
+        }
+        let _ = writeln!(out, ")");
+    }
+    out
+}
+
+/// Renders the lines of a file as they are, with the one newline a terminal expects at the end; an empty answer is
+/// nothing at all.
+///
+/// * `file` - the lines the core gave.
+// TEST:render[a_file_text_and_a_document_are_shown_for_a_person]
+pub fn file_text(file: &FileText) -> String {
+    let mut text = file.text.clone();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
+/// Renders a document: its version, then its value as indented JSON; a document that was never written (or was
+/// deleted) says so and keeps the version a write would have to name.
+///
+/// * `document` - the document.
+// TEST:render[a_file_text_and_a_document_are_shown_for_a_person]
+pub fn document_text(document: &Document) -> String {
+    if !document.exists() {
+        return format!("no document (version {})\n", document.version);
+    }
+    let value = serde_json::to_string_pretty(&document.value).unwrap_or_else(|_| "?".to_owned());
+    format!("version {}\n{value}\n", document.version)
+}
+
 /// Renders what a command answered, for a person at a terminal.
 ///
 /// * `reply` - the answer.
@@ -290,6 +370,9 @@ pub fn reply_table(reply: &Reply) -> String {
             text
         }
         Reply::Wait(outcome) => wait_line(outcome),
+        Reply::MachineLs(machines) => machines_table(machines),
+        Reply::FileRead(file) => file_text(file),
+        Reply::DocGet(document) => document_text(document),
         // A split prints the new terminal like `run` does; a new window prints its id first, then the terminal.
         Reply::Layout(LayoutResult::Split { terminal }) => format!("{terminal}\n"),
         Reply::Layout(LayoutResult::NewWindow { window, terminal }) => {
@@ -376,6 +459,86 @@ pub fn connections_table(saved: &Saved, redact: bool) -> String {
 mod tests {
     use super::*;
     use dogr_shell::fixture::samples;
+
+    /// A machine of a list shows its name first, then its id, where it comes from, its link, how it is reached and
+    /// its version; what is not known is left out.
+    // TEST:render[machines_are_listed_one_per_line]
+    #[test]
+    fn machines_are_listed_one_per_line() {
+        assert_eq!(machines_table(&[]), "no machines\n");
+        let host = MachineEntry {
+            id: "core-1".into(),
+            name: "laptop".into(),
+            host: None,
+            origin: Origin::Host,
+            route: None,
+            link: LinkState::Connected,
+            link_detail: None,
+            version: None,
+            temporary: false,
+        };
+        let boxed = MachineEntry {
+            id: "box-id".into(),
+            name: "box".into(),
+            host: Some("box.example.test".into()),
+            origin: Origin::Proxied,
+            route: Some(Route {
+                target: "me@box.example.test".into(),
+                kind: RouteKind::Ssh,
+            }),
+            link: LinkState::Unreachable,
+            link_detail: Some("no route".into()),
+            version: Some("1.2.3".into()),
+            temporary: false,
+        };
+        assert_eq!(
+            machines_table(&[host, boxed]),
+            "laptop (id core-1, host, connected)\n\
+             box (id box-id, proxied, unreachable, via ssh me@box.example.test, no route, version 1.2.3)\n"
+        );
+    }
+
+    /// A file is printed as it is, with one newline at the end and nothing at all for an empty one; a document shows
+    /// its version and its value, or says that it does not exist.
+    // TEST:render[a_file_text_and_a_document_are_shown_for_a_person]
+    #[test]
+    fn a_file_text_and_a_document_are_shown_for_a_person() {
+        let file = |text: &str| {
+            file_text(&FileText {
+                text: text.to_owned(),
+                first: 1,
+                last: 2,
+                lines: 2,
+            })
+        };
+        assert_eq!(file("a\nb\n"), "a\nb\n");
+        assert_eq!(file("a\nb"), "a\nb\n");
+        assert_eq!(file(""), "");
+        // The same text through the reply, as `file read` prints it.
+        assert_eq!(
+            reply_table(&Reply::FileRead(FileText {
+                text: "x".into(),
+                first: 1,
+                last: 1,
+                lines: 1
+            })),
+            "x\n"
+        );
+        let doc = |version, value| Document { version, value };
+        assert_eq!(
+            document_text(&doc(3, serde_json::json!({"a": 1}))),
+            "version 3\n{\n  \"a\": 1\n}\n"
+        );
+        assert_eq!(
+            document_text(&doc(0, serde_json::Value::Null)),
+            "no document (version 0)\n"
+        );
+        // A deleted document keeps the version a write must name.
+        assert_eq!(
+            reply_table(&Reply::DocGet(doc(7, serde_json::Value::Null))),
+            "no document (version 7)\n"
+        );
+    }
 
     /// The info table names every capability with its scope.
     #[test]

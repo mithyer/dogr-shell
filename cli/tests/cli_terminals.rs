@@ -53,6 +53,10 @@ fn a_terminal_command_with_no_backend_is_refused() {
         &["layout", "split", "t1"],
         &["layout", "swap", "t1", "t2"],
         &["layout", "new-window", "t1"],
+        &["machine", "ls"],
+        &["file", "read", "/etc/motd"],
+        &["file", "read", "log.txt", "--on", "box", "--offset", "3"],
+        &["doc", "get", "notes"],
     ] {
         let output = run(&dir, args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -124,6 +128,17 @@ fn bad_arguments_exit_with_2() {
             "layout", "resize", "t1", "t2", "--along", "sideways", "--ratio", "0.5",
         ],
         &["layout", "new-window"],
+        // `machine`, `file` and `doc` need their verb; a file read needs a path, and a line count is a positive number.
+        &["machine"],
+        &["machine", "rm"],
+        &["file"],
+        &["file", "read"],
+        &["file", "read", "x", "--offset", "0"],
+        &["file", "read", "x", "--offset", "first"],
+        &["file", "read", "x", "--limit", "-1"],
+        &["doc"],
+        &["doc", "get"],
+        &["doc", "set", "notes"],
     ] {
         assert_eq!(run(&dir, args).status.code(), Some(2), "{args:?}");
     }
@@ -139,6 +154,27 @@ fn read_refuses_redaction() {
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr(&output).contains("cannot be redacted"));
     assert!(output.stdout.is_empty());
+}
+
+/// The lines of a file and the value of a document are the person's own words, so `--redact` is refused for them
+/// with the reason, before anything connects. The machine list is the one of the three that can be redacted.
+// TEST:cli_terminals[file_and_document_refuse_redaction]
+#[test]
+fn file_and_document_refuse_redaction() {
+    let dir = config("redact-file");
+    for args in [
+        &["--redact", "file", "read", "/etc/motd"][..],
+        &["--redact", "doc", "get", "notes"],
+    ] {
+        let output = run(&dir, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(stderr(&output).contains("cannot be redacted"), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+    // The machine list passes the check and then fails for want of a backend, which is its own message.
+    let output = run(&dir, &["--redact", "machine", "ls"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!stderr(&output).contains("cannot be redacted"));
 }
 
 /// A connection is saved, listed, made current, given write permission and forgotten.

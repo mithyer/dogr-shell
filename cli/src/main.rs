@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use dogr_shell::commands::{CommandName, Reply, TerminalEntry, Terminals};
+use dogr_shell::commands::{CommandName, MachineEntry, Reply, TerminalEntry, Terminals};
 use dogr_shell::fixture::samples;
 use dogr_shell::watch::WatchState;
 use dogr_shell::{Backend, Error, ErrorKind, FixtureBackend, World};
@@ -268,6 +268,24 @@ enum Command {
         #[command(subcommand)]
         command: LayoutCommand,
     },
+    /// The machines a backend reaches. Only herdr-core has a list; Rex ends with exit status 3.
+    Machine {
+        /// What to do.
+        #[command(subcommand)]
+        command: MachineCommand,
+    },
+    /// Read a text file on a machine. Only herdr-core can; Rex ends with exit status 3.
+    File {
+        /// What to do.
+        #[command(subcommand)]
+        command: FileCommand,
+    },
+    /// Read a named document that a backend keeps. Only herdr-core has them; Rex ends with exit status 3.
+    Doc {
+        /// What to do.
+        #[command(subcommand)]
+        command: DocCommand,
+    },
     /// Save a connection under a name, choose the current one, list or forget them.
     Use(UseArgs),
     /// Start, list and stop scratch backends that are not yours, to try the commands that change terminals on.
@@ -411,9 +429,84 @@ impl Command {
                 false,
             ),
             Command::Layout { command } => command.request(),
+            // The three below only read, so there is nothing to force either.
+            Command::Machine {
+                command: MachineCommand::Ls,
+            } => (R::MachineLs, false),
+            Command::File {
+                command:
+                    FileCommand::Read {
+                        path,
+                        on,
+                        cwd,
+                        offset,
+                        limit,
+                    },
+            } => (
+                R::FileRead {
+                    on: on.clone(),
+                    path: path.clone(),
+                    cwd: cwd.clone(),
+                    offset: *offset,
+                    limit: *limit,
+                },
+                false,
+            ),
+            Command::Doc {
+                command: DocCommand::Get { name, on },
+            } => (
+                R::DocGet {
+                    on: on.clone(),
+                    name: name.clone(),
+                },
+                false,
+            ),
             _ => return None,
         })
     }
+}
+
+/// The commands of `machine`.
+#[derive(Subcommand, Debug)]
+enum MachineCommand {
+    /// List the machines the backend reaches: its own host first, then the ones added to it. `--on` of `file read`
+    /// and `doc get` takes a name or an id from this list.
+    Ls,
+}
+
+/// The commands of `file`.
+#[derive(Subcommand, Debug)]
+enum FileCommand {
+    /// Print lines of a text file, as they are in the file. The core refuses a file that is not text (exit status 2).
+    Read {
+        /// The file: absolute, or relative to `--cwd`.
+        path: String,
+        /// The machine, by name or id from `machine ls` (the backend's own host without it).
+        #[arg(long, value_name = "MACHINE")]
+        on: Option<String>,
+        /// The folder a relative path starts from.
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<String>,
+        /// The first line to read, counted from 1 (the start without it).
+        #[arg(long, value_name = "LINE", value_parser = clap::value_parser!(u64).range(1..))]
+        offset: Option<u64>,
+        /// How many lines to read at most (the core's own limit without it).
+        #[arg(long, value_name = "N")]
+        limit: Option<u64>,
+    },
+}
+
+/// The commands of `doc`.
+#[derive(Subcommand, Debug)]
+enum DocCommand {
+    /// Print a document and its version. A document that was never written has version 0 and no value.
+    Get {
+        /// The document's name.
+        name: String,
+        /// The machine, by name or id from `machine ls` (the backend's own host without it).
+        #[arg(long, value_name = "MACHINE")]
+        on: Option<String>,
+    },
 }
 
 /// The commands of `layout`. Every terminal they name must have been made by this tool, unless `--force` is given.
@@ -1024,6 +1117,17 @@ fn run_terminal(
             "the text of a terminal cannot be redacted; leave --redact out",
         ));
     }
+    // The same goes for the lines of a file and the value of a document: they are the person's own words.
+    if cli.redact
+        && matches!(
+            request,
+            term::Request::FileRead { .. } | term::Request::DocGet { .. }
+        )
+    {
+        return Err(source_error(
+            "the text of a file or a document cannot be redacted; leave --redact out",
+        ));
+    }
     let chosen = cli
         .saved_choice(cli.named_source()?)?
         .ok_or_else(term::no_backend)?;
@@ -1040,6 +1144,7 @@ fn run_terminal(
         if let Ok(reply) = &mut done.envelope.outcome {
             match reply {
                 Reply::Ls(entries) => *entries = TerminalEntry::redact_all(entries),
+                Reply::MachineLs(machines) => *machines = MachineEntry::redact_all(machines),
                 Reply::Get(entry) => {
                     if let Some(first) = TerminalEntry::redact_all(std::slice::from_ref(entry))
                         .into_iter()

@@ -148,8 +148,8 @@ fn listed(live: &RexLive, terminal: &Terminal) -> Option<dogr_shell::commands::T
         .find(|e| &e.address == terminal)
 }
 
-/// Every command a Rex server supports works on a real terminal and does what it says; the three it has no
-/// counterpart for say so.
+/// Every command a Rex server supports works on a real terminal and does what it says; the six it has no
+/// counterpart for say so (label, keep and interrupt; the machine list, a file read and a document read).
 // TEST:commands_rex_live[every_command_works_on_a_real_server]
 #[test]
 #[ignore = "needs a Rex server program: set DOGR_SHELL_REX"]
@@ -161,8 +161,22 @@ fn every_command_works_on_a_real_server() {
             CommandName::Label,
             CommandName::Keep,
             CommandName::Interrupt,
+            CommandName::MachineLs,
+            CommandName::FileRead,
+            CommandName::DocGet,
         ] {
             assert!(!live.supports(command), "{command}");
+        }
+        // The three of phase 3 are refused by the library on a real server too, and are not a transport failure.
+        for command in [
+            Command::MachineLs,
+            Command::DocGet {
+                on: None,
+                name: "notes".into(),
+            },
+        ] {
+            let error = live.execute(&command, call()).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Unsupported, "{command:?}");
         }
         let terminal = shell(&live);
         let entry = listed(&live, &terminal).expect("ls shows the new terminal");
