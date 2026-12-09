@@ -125,7 +125,13 @@ impl Terminals for RexLive {
     fn supports(&self, command: CommandName) -> bool {
         !matches!(
             command,
-            CommandName::Label | CommandName::Keep | CommandName::Interrupt
+            CommandName::Label
+                | CommandName::Keep
+                | CommandName::Interrupt
+                // Rex has no registry of machines, and its files and documents are not behind its server (D34).
+                | CommandName::MachineLs
+                | CommandName::FileRead
+                | CommandName::DocGet
         )
     }
 

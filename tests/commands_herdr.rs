@@ -24,6 +24,7 @@ use dogr_shell::live::{Route, StartOptions, Terminal};
 use dogr_shell::{
     ActivityState, CallOptions, ConnectionId, ErrorKind, MachineId, PaneId, ScopedMachineId,
 };
+use dogr_shell::{Origin, ReadFile};
 use serde_json::{Value, json};
 
 /// The first channel number the fake core gives to an event stream. Every later subscription gets the next number: a
@@ -79,6 +80,7 @@ fn hello(without: &[&str]) -> Value {
         "terminal.interrupt",
         "terminal.read",
         "terminal.wait",
+        "file.read",
     ] {
         methods.push(json!(extra));
     }
@@ -135,8 +137,12 @@ fn serve(core: &mut FakeCore, hello: Value, calls: &Mutex<Vec<(String, Value)>>)
                     "terminals": [terminal_with_status("t1", "working"),
                         terminal_with_status("t2", "idle")]})
             }
-            "machine.list" => json!({"machines": []}),
+            // One added machine, so a list shows the host and one more.
+            "machine.list" => json!({"machines": [{"name": "box", "id": "box-id",
+                "target": "me@box", "host": "boxhost", "state": "connected", "version": "1.2.3"}]}),
+            "doc.get" if params["name"] == "notes" => json!({"value": {"a": 1}, "version": 3}),
             "doc.get" => json!({"value": null, "version": 1}),
+            "file.read" => json!({"text": "a\nb\n", "first": 1, "last": 2, "lines": 5}),
             "terminal.run" => json!({"address": "t9"}),
             "terminal.send" => json!({"turn": 1, "started": true}),
             "terminal.keys" => json!({"turn": 2}),
@@ -564,6 +570,140 @@ fn layout_is_unsupported_and_sends_nothing() {
             && !m.starts_with("pane.")),
         "{asked:?}"
     );
+}
+
+/// The three read-only commands of phase 3 reach the core as its own calls, and what is wrong with a request is
+/// refused before anything is sent.
+// TEST:commands_herdr[machines_files_and_documents_are_read]
+#[test]
+fn machines_files_and_documents_are_read() {
+    let (rig, live) = start(hello(&[]));
+    let run = |command: Command| live.execute(&command, quick()).unwrap();
+
+    // The host comes first, then the added machine; a machine entry has no terminals to show.
+    let Reply::MachineLs(machines) = run(Command::MachineLs) else {
+        panic!("not a machine list")
+    };
+    let names: Vec<&str> = machines.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["fake", "box"]);
+    assert_eq!(machines[0].origin, Origin::Host);
+    assert_eq!(machines[1].id, "box-id");
+    assert_eq!(machines[1].version.as_deref(), Some("1.2.3"));
+
+    // A file on the core's own machine: no `on` goes on the wire. The lines are the core's, with line ends.
+    let file = ReadFile {
+        path: "/etc/motd".into(),
+        cwd: None,
+        offset: Some(1),
+        limit: Some(2),
+    };
+    let Reply::FileRead(text) = run(Command::FileRead {
+        on: None,
+        file: file.clone(),
+    }) else {
+        panic!("not a file text")
+    };
+    assert_eq!(
+        (text.text.as_str(), text.first, text.last, text.lines),
+        ("a\nb\n", 1, 2, 5)
+    );
+    assert_eq!(
+        rig.of("file.read"),
+        [json!({"path": "/etc/motd", "offset": 1, "limit": 2})]
+    );
+
+    // A file on an added machine is asked for by that machine's name or id, as it is typed.
+    run(Command::FileRead {
+        on: Some("box".into()),
+        file: ReadFile {
+            path: "x".into(),
+            cwd: Some("/srv".into()),
+            offset: None,
+            limit: None,
+        },
+    });
+    assert_eq!(
+        rig.of("file.read")[1],
+        json!({"path": "x", "cwd": "/srv", "on": "box"})
+    );
+
+    // A document keeps its version; one that was never written has a `null` value.
+    let Reply::DocGet(note) = run(Command::DocGet {
+        on: None,
+        name: "notes".into(),
+    }) else {
+        panic!("not a document")
+    };
+    assert_eq!((note.version, note.value), (3, json!({"a": 1})));
+    let Reply::DocGet(none) = run(Command::DocGet {
+        on: Some("box".into()),
+        name: "other".into(),
+    }) else {
+        panic!("not a document")
+    };
+    assert!(!none.exists());
+    assert_eq!(
+        rig.of("doc.get"),
+        [
+            json!({"name": "notes"}),
+            json!({"name": "other", "on": "box"})
+        ]
+    );
+
+    // What cannot work is refused by the library, and not one more file or document call is made.
+    for (on, path, offset) in [
+        (None, "", None),
+        (None, "x", Some(0)),
+        (Some(""), "x", None),
+    ] {
+        let error = live
+            .read_file(
+                on,
+                &ReadFile {
+                    path: path.into(),
+                    cwd: None,
+                    offset,
+                    limit: None,
+                },
+                quick(),
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.kind,
+            ErrorKind::Protocol,
+            "{on:?} {path:?} {offset:?}"
+        );
+    }
+    assert_eq!(
+        live.document(Some(""), "notes", quick()).unwrap_err().kind,
+        ErrorKind::Protocol
+    );
+    assert_eq!(rig.of("file.read").len(), 2);
+    assert_eq!(rig.of("doc.get").len(), 2);
+}
+
+/// A core that lacks `file.read` (an older one) is unsupported for that command alone, and nothing is sent for it.
+// TEST:commands_herdr[a_core_without_file_read_is_unsupported_for_it_alone]
+#[test]
+fn a_core_without_file_read_is_unsupported_for_it_alone() {
+    let (rig, live) = start(hello(&["file.read"]));
+    assert!(!live.supports(CommandName::FileRead));
+    assert!(live.supports(CommandName::MachineLs));
+    assert!(live.supports(CommandName::DocGet));
+    let error = live
+        .read_file(
+            None,
+            &ReadFile {
+                path: "x".into(),
+                cwd: None,
+                offset: None,
+                limit: None,
+            },
+            quick(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(rig.of("file.read").is_empty());
 }
 
 /// A text address becomes the core's own address; another backend's address is refused.

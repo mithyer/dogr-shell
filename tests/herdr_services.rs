@@ -13,8 +13,8 @@ use common::{connect, connect_with};
 use dogr_shell::herdr::Connection;
 use dogr_shell::{
     ActionRequired, AddMachine, CallOptions, ConnectionId, DisplayFacts, Documents, ErrorKind,
-    FileTransfer, LimitKind, Limits, LinkState, MachineAdmin, MachineExec, MachineId, Origin,
-    PaneId, RouteKind, RunOptions, ScopedMachineId, Size, TerminalAdmin,
+    FileAccess, FileTransfer, LimitKind, Limits, LinkState, MachineAdmin, MachineExec, MachineId,
+    Origin, PaneId, ReadFile, RouteKind, RunOptions, ScopedMachineId, Size, TerminalAdmin,
 };
 use serde_json::json;
 
@@ -520,6 +520,80 @@ fn a_file_is_put_beside_a_terminal() {
     finish(conn, core);
 }
 
+/// A text file is read by lines on the core's machine and on another one, and what the core cannot read is classified.
+// TEST:herdr_services[a_text_file_is_read_by_lines]
+#[test]
+fn a_text_file_is_read_by_lines() {
+    let (conn, core) = connect(|core| {
+        let mut hello = common::std_hello();
+        hello["methods"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("file.read"));
+        core.handshake_with(hello);
+        let (id, method, params) = core.request();
+        assert_eq!(method, "file.read");
+        assert_eq!(
+            params,
+            json!({"path": "log.txt", "cwd": "/srv", "offset": 2, "limit": 2})
+        );
+        core.reply(
+            id,
+            json!({"text": "b\nc\n", "first": 2, "last": 3, "lines": 9}),
+        );
+        let (id, method, params) = core.request();
+        assert_eq!(method, "file.read");
+        assert_eq!(params, json!({"path": "/x", "on": "box-id"}));
+        // An empty file has no lines: the last one is before the first.
+        core.reply(id, json!({"text": "", "first": 1, "last": 0, "lines": 0}));
+        let (id, _, _) = core.request();
+        core.reply_error(
+            id,
+            json!({"code": -32000, "message": "not_text", "data": {"kind": "not_text"}}),
+        );
+        let (id, _, _) = core.request();
+        // A reply without `lines` is broken, not zero lines.
+        core.reply(id, json!({"text": "x", "first": 1, "last": 1}));
+        core.drain();
+    });
+    let request = |path: &str, cwd: Option<&str>, offset, limit| ReadFile {
+        path: path.into(),
+        cwd: cwd.map(str::to_owned),
+        offset,
+        limit,
+    };
+    let read = conn
+        .read_text(
+            &host(),
+            &request("log.txt", Some("/srv"), Some(2), Some(2)),
+            quick(),
+        )
+        .unwrap();
+    assert_eq!(
+        (read.text.as_str(), read.first, read.last, read.lines),
+        ("b\nc\n", 2, 3, 9)
+    );
+    // A file on an added machine goes with `on`; an empty one comes back with last < first.
+    let empty = conn
+        .read_text(&boxed(), &request("/x", None, None, None), quick())
+        .unwrap();
+    assert_eq!(
+        (empty.text.as_str(), empty.first, empty.last, empty.lines),
+        ("", 1, 0, 0)
+    );
+    // A file that is not text is a request to change, not a failure of the core.
+    let binary = conn
+        .read_text(&host(), &request("/bin/ls", None, None, None), quick())
+        .unwrap_err();
+    assert_eq!(binary.kind, ErrorKind::Protocol);
+    assert_eq!(binary.action, Some(ActionRequired::InvalidInput));
+    let broken = conn
+        .read_text(&host(), &request("/y", None, None, None), quick())
+        .unwrap_err();
+    assert_eq!(broken.kind, ErrorKind::Protocol);
+    finish(conn, core);
+}
+
 /// A file over the connection's limit is refused before anything is sent.
 // TEST:herdr_services[a_file_over_the_limit_is_refused_before_sending]
 #[test]
@@ -560,6 +634,20 @@ fn a_core_without_the_method_is_unsupported() {
         conn.compare_set(&host(), "n", 0, &json!({}), quick())
             .unwrap_err()
             .kind,
+    );
+    unsupported(
+        conn.read_text(
+            &host(),
+            &ReadFile {
+                path: "x".into(),
+                cwd: None,
+                offset: None,
+                limit: None,
+            },
+            quick(),
+        )
+        .unwrap_err()
+        .kind,
     );
     unsupported(conn.list(&connection_id(), quick()).unwrap_err().kind);
     unsupported(

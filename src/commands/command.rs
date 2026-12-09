@@ -14,9 +14,11 @@ use serde_json::{Value, json};
 use crate::error::Error;
 use crate::live::{StartOptions, Terminal};
 use crate::model::{BackendKind, Pane, Redactor};
+use crate::services::{Document, FileText, ReadFile};
 
 use super::key::Key;
 use super::layout::{LayoutAction, LayoutResult};
+use super::machine::MachineEntry;
 use super::read::{ReadOutput, ReadScope};
 use super::wait::{WaitOutcome, WaitSpec};
 
@@ -55,11 +57,17 @@ pub enum CommandName {
     Wait,
     /// Change how the terminals of a window are arranged (Rex only).
     Layout,
+    /// List the machines a backend reaches (herdr-core only).
+    MachineLs,
+    /// Read lines of a text file on a machine (herdr-core only).
+    FileRead,
+    /// Read a named document of a machine (herdr-core only).
+    DocGet,
 }
 
 impl CommandName {
     /// Every command, in the order the documentation lists them.
-    pub const ALL: [CommandName; 13] = [
+    pub const ALL: [CommandName; 16] = [
         CommandName::Ls,
         CommandName::Get,
         CommandName::Run,
@@ -73,6 +81,9 @@ impl CommandName {
         CommandName::Read,
         CommandName::Wait,
         CommandName::Layout,
+        CommandName::MachineLs,
+        CommandName::FileRead,
+        CommandName::DocGet,
     ];
 
     /// The name as written in JSON and on the command line.
@@ -91,6 +102,9 @@ impl CommandName {
             CommandName::Read => "read",
             CommandName::Wait => "wait",
             CommandName::Layout => "layout",
+            CommandName::MachineLs => "machine_ls",
+            CommandName::FileRead => "file_read",
+            CommandName::DocGet => "doc_get",
         }
     }
 
@@ -99,7 +113,13 @@ impl CommandName {
     pub fn changes(self) -> bool {
         !matches!(
             self,
-            CommandName::Ls | CommandName::Get | CommandName::Read | CommandName::Wait
+            CommandName::Ls
+                | CommandName::Get
+                | CommandName::Read
+                | CommandName::Wait
+                | CommandName::MachineLs
+                | CommandName::FileRead
+                | CommandName::DocGet
         )
     }
 }
@@ -198,6 +218,25 @@ pub enum Command {
         /// The change.
         action: LayoutAction,
     },
+    /// List the machines the backend reaches.
+    MachineLs,
+    /// Read lines of a text file.
+    FileRead {
+        /// The machine that holds the file: its name or id as `machine_ls` shows it; the backend's own machine when
+        /// absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<String>,
+        /// The file and the lines.
+        file: ReadFile,
+    },
+    /// Read a named document.
+    DocGet {
+        /// The machine that holds the document, as for `FileRead`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<String>,
+        /// The document's name.
+        name: String,
+    },
 }
 
 /// The default of [`Command::Send::submit`].
@@ -222,6 +261,9 @@ impl Command {
             Command::Read { .. } => CommandName::Read,
             Command::Wait { .. } => CommandName::Wait,
             Command::Layout { .. } => CommandName::Layout,
+            Command::MachineLs => CommandName::MachineLs,
+            Command::FileRead { .. } => CommandName::FileRead,
+            Command::DocGet { .. } => CommandName::DocGet,
         }
     }
 }
@@ -317,6 +359,12 @@ pub enum Reply {
     Wait(WaitOutcome),
     /// What a change of the arrangement did.
     Layout(LayoutResult),
+    /// The machines.
+    MachineLs(Vec<MachineEntry>),
+    /// The lines of a file.
+    FileRead(FileText),
+    /// The document and its version.
+    DocGet(Document),
 }
 
 impl Reply {
@@ -336,6 +384,9 @@ impl Reply {
             Reply::Read(_) => CommandName::Read,
             Reply::Wait(_) => CommandName::Wait,
             Reply::Layout(_) => CommandName::Layout,
+            Reply::MachineLs(_) => CommandName::MachineLs,
+            Reply::FileRead(_) => CommandName::FileRead,
+            Reply::DocGet(_) => CommandName::DocGet,
         }
     }
 }

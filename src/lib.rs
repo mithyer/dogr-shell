@@ -50,8 +50,8 @@ pub use fixture::FixtureBackend;
 pub use limits::{LimitKind, Limits};
 pub use model::*;
 pub use services::{
-    AddMachine, Document, Documents, ExecReply, FileTransfer, MachineAdmin, MachineExec,
-    RunOptions, TerminalAdmin,
+    AddMachine, Document, Documents, ExecReply, FileAccess, FileText, FileTransfer, MachineAdmin,
+    MachineExec, ReadFile, RunOptions, TerminalAdmin,
 };
 pub use stream::{
     AckMode, AttachMode, AttachOptions, AttachmentCounters, AutomaticOutcome, ColorScheme,

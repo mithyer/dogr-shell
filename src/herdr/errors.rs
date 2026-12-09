@@ -58,7 +58,10 @@ fn classify(code: Option<i64>, kind: Option<&str>) -> (ErrorKind, Option<ActionR
         Some("incompatible" | "unsupported_generation") => {
             (ErrorKind::Unsupported, Some(A::Incompatible))
         }
-        Some("invalid_params") => (ErrorKind::Protocol, Some(A::InvalidInput)),
+        // `not_text`: the file is not text, which the person can change by naming another one.
+        Some("invalid_params" | "not_text") => (ErrorKind::Protocol, Some(A::InvalidInput)),
+        // `needs_update`: the other machine's core is too old for the call.
+        Some("needs_update") => (ErrorKind::Unsupported, Some(A::Incompatible)),
         Some("login_needed") => (ErrorKind::Transport, Some(A::LoginNeeded)),
         Some("auth_failed") => (ErrorKind::Transport, Some(A::AuthFailed)),
         Some("host_key") => (ErrorKind::Transport, Some(A::HostKey)),

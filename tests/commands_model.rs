@@ -7,13 +7,14 @@ use std::collections::BTreeMap;
 
 use dogr_shell::commands::{
     BackendRef, Command, CommandName, DEFAULT_WAIT_MS, ENVELOPE_SCHEMA, Envelope, Key,
-    LayoutAction, LayoutPlacement, LayoutResult, LayoutSide, ReadKind, ReadOutput, ReadScope,
-    Reply, TerminalEntry, WaitOutcome, WaitReason, WaitSpec,
+    LayoutAction, LayoutPlacement, LayoutResult, LayoutSide, MachineEntry, ReadKind, ReadOutput,
+    ReadScope, Reply, TerminalEntry, WaitOutcome, WaitReason, WaitSpec,
 };
 use dogr_shell::live::{StartOptions, Terminal};
 use dogr_shell::{
-    Activity, ActivityState, Axis, BackendKind, ConnectionId, Error, ErrorKind, MachineId, Pane,
-    PaneId, ScopedMachineId, SizeOwner,
+    Activity, ActivityState, Axis, BackendKind, ConnectionId, Document, Error, ErrorKind, FileText,
+    LinkState, MachineId, Origin, Pane, PaneId, ReadFile, Route, RouteKind, ScopedMachineId,
+    SizeOwner,
 };
 use serde_json::{Value, json};
 
@@ -105,6 +106,20 @@ fn every_command() -> Vec<Command> {
                 },
             },
         },
+        Command::MachineLs,
+        Command::FileRead {
+            on: Some("box".into()),
+            file: ReadFile {
+                path: "/etc/motd".into(),
+                cwd: None,
+                offset: Some(2),
+                limit: Some(10),
+            },
+        },
+        Command::DocGet {
+            on: None,
+            name: "notes".into(),
+        },
     ]
 }
 
@@ -139,7 +154,36 @@ fn reply_to(command: &Command) -> Reply {
         Command::Layout { .. } => Reply::Layout(LayoutResult::Split {
             terminal: terminal(),
         }),
+        Command::MachineLs => Reply::MachineLs(vec![machine_entry()]),
+        Command::FileRead { .. } => Reply::FileRead(FileText {
+            text: "a\nb\n".into(),
+            first: 2,
+            last: 3,
+            lines: 9,
+        }),
+        Command::DocGet { .. } => Reply::DocGet(Document {
+            version: 3,
+            value: json!({"a": 1}),
+        }),
         _ => unreachable!("a new command needs an example here"),
+    }
+}
+
+/// A machine of the list, with everything a person's name could be in.
+fn machine_entry() -> MachineEntry {
+    MachineEntry {
+        id: "box-id".into(),
+        name: "build box".into(),
+        host: Some("box.example.test".into()),
+        origin: Origin::Proxied,
+        route: Some(Route {
+            target: "me@box.example.test".into(),
+            kind: RouteKind::Ssh,
+        }),
+        link: LinkState::Unreachable,
+        link_detail: Some("no route to box.example.test".into()),
+        version: Some("1.2.3".into()),
+        temporary: false,
     }
 }
 
@@ -270,7 +314,10 @@ fn every_command_has_a_name_and_one_variant_each() {
             "interrupt",
             "read",
             "wait",
-            "layout"
+            "layout",
+            "machine_ls",
+            "file_read",
+            "doc_get"
         ]
     );
     for command in &commands {
@@ -660,6 +707,121 @@ fn a_layout_result_round_trips_through_json() {
     let value = serde_json::to_value(&envelope).unwrap();
     assert_eq!(value["command"], "layout");
     assert_eq!(value["result"]["kind"], "split");
+}
+
+/// A machine entry has the facts of a machine list and no terminals, its JSON leaves out what is not known, and the
+/// redacted copy names no real machine, host, address or reason.
+// TEST:commands_model[a_machine_entry_has_no_terminals_and_is_redacted]
+#[test]
+fn a_machine_entry_has_no_terminals_and_is_redacted() {
+    let entry = machine_entry();
+    let value = serde_json::to_value(&entry).unwrap();
+    assert_eq!(
+        value,
+        json!({"id": "box-id", "name": "build box", "host": "box.example.test", "origin": "proxied",
+               "route": {"target": "me@box.example.test", "kind": "ssh"}, "link": "unreachable",
+               "link_detail": "no route to box.example.test", "version": "1.2.3", "temporary": false})
+    );
+    assert!(
+        value.get("workspaces").is_none(),
+        "a list has no terminals to show"
+    );
+    assert_eq!(
+        serde_json::from_value::<MachineEntry>(value).unwrap(),
+        entry
+    );
+    // What is not known is not written.
+    let bare = MachineEntry {
+        host: None,
+        route: None,
+        link_detail: None,
+        version: None,
+        ..entry.clone()
+    };
+    let value = serde_json::to_value(&bare).unwrap();
+    for key in ["host", "route", "link_detail", "version"] {
+        assert!(value.get(key).is_none(), "{key}");
+    }
+
+    let host = MachineEntry {
+        id: "core-1".into(),
+        name: "my laptop".into(),
+        origin: Origin::Host,
+        route: None,
+        link: LinkState::Connected,
+        link_detail: None,
+        ..entry.clone()
+    };
+    let list = vec![host, entry.clone()];
+    let redacted = MachineEntry::redact_all(&list);
+    let text = serde_json::to_string(&redacted).unwrap();
+    for secret in [
+        "box-id",
+        "build box",
+        "box.example.test",
+        "me@",
+        "core-1",
+        "my laptop",
+    ] {
+        assert!(!text.contains(secret), "{secret} is still there: {text}");
+    }
+    // What is not personal stays: the kind of route, the link, the version and the origin.
+    assert_eq!(redacted[1].origin, Origin::Proxied);
+    assert_eq!(redacted[1].link, LinkState::Unreachable);
+    assert_eq!(redacted[1].version.as_deref(), Some("1.2.3"));
+    assert_eq!(redacted[1].route.as_ref().unwrap().kind, RouteKind::Ssh);
+    assert_ne!(redacted[0].id, redacted[1].id);
+    // The same list always gives the same output, and the input is untouched.
+    assert_eq!(redacted, MachineEntry::redact_all(&list));
+    assert_eq!(list[1], entry);
+}
+
+/// The file and document requests are written as plain objects and a script can leave out what it does not need.
+// TEST:commands_model[a_file_and_a_document_request_are_plain_objects]
+#[test]
+fn a_file_and_a_document_request_are_plain_objects() {
+    let read: Command = serde_json::from_value(json!({
+        "command": "file_read", "file": {"path": "/etc/motd"}
+    }))
+    .unwrap();
+    assert_eq!(
+        read,
+        Command::FileRead {
+            on: None,
+            file: ReadFile {
+                path: "/etc/motd".into(),
+                cwd: None,
+                offset: None,
+                limit: None,
+            },
+        }
+    );
+    // A request that names no path is not a request.
+    assert!(
+        serde_json::from_value::<Command>(json!({"command": "file_read", "file": {}})).is_err()
+    );
+    let doc: Command =
+        serde_json::from_value(json!({"command": "doc_get", "on": "box", "name": "notes"}))
+            .unwrap();
+    assert_eq!(
+        doc,
+        Command::DocGet {
+            on: Some("box".into()),
+            name: "notes".into()
+        }
+    );
+    // The answers: the lines keep their line ends, and a document that was never written has a `null` value.
+    let answer = serde_json::to_value(reply_to(&read)).unwrap();
+    assert_eq!(answer["command"], "file_read");
+    assert_eq!(answer["result"]["text"], "a\nb\n");
+    let never = Reply::DocGet(Document {
+        version: 0,
+        value: Value::Null,
+    });
+    assert_eq!(
+        serde_json::from_value::<Reply>(serde_json::to_value(&never).unwrap()).unwrap(),
+        never
+    );
 }
 
 /// A terminal has a JSON form that a script can pass back and a short text form for a command line.

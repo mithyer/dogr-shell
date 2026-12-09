@@ -22,8 +22,8 @@ use crate::error::{ActionRequired, Error, ErrorKind};
 use crate::limits::LimitKind;
 use crate::model::{ConnectionId, Machine, PaneId, ScopedMachineId};
 use crate::services::{
-    AddMachine, Document, Documents, ExecReply, FileTransfer, MachineAdmin, MachineExec,
-    RunOptions, TerminalAdmin,
+    AddMachine, Document, Documents, ExecReply, FileAccess, FileText, FileTransfer, MachineAdmin,
+    MachineExec, ReadFile, RunOptions, TerminalAdmin,
 };
 
 /// How long `machine.add` may take: it dials the machine, and a machine that needs a login or a slow link takes a
@@ -67,6 +67,10 @@ pub(super) fn require(connection: &Connection, method: &str) -> Result<(), Error
 fn is_local(connection: &Connection, machine: &ScopedMachineId) -> bool {
     machine.machine.as_str() == mapping::local_native_id(connection.hello())
 }
+
+/// How long `file.read` may take when the caller names no deadline: the file may be on a machine that is far away,
+/// and the core sends up to 8 MB.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Adds `on` to the parameters of a call that runs on another machine.
 ///
@@ -454,5 +458,61 @@ impl FileTransfer for Connection {
             .filter(|p| !p.is_empty())
             .map(str::to_owned)
             .ok_or_else(|| Error::new(ErrorKind::Protocol, "terminal.put: the reply has no path"))
+    }
+}
+
+/// Reads a number of the `file.read` reply.
+///
+/// * `answer` - the reply's result.
+/// * `field` - the field's name.
+///
+/// Fails with `Protocol` when it is not an unsigned integer: a missing count must not turn into 0 lines.
+fn file_number(answer: &Value, field: &str) -> Result<u64, Error> {
+    answer[field].as_u64().ok_or_else(|| {
+        Error::new(
+            ErrorKind::Protocol,
+            format!("file.read: the reply has no unsigned integer {field}"),
+        )
+    })
+}
+
+impl FileAccess for Connection {
+    // TEST:herdr_services[a_text_file_is_read_by_lines]
+    fn read_text(
+        &self,
+        machine: &ScopedMachineId,
+        request: &ReadFile,
+        options: CallOptions,
+    ) -> Result<FileText, Error> {
+        require(self, "file.read")?;
+        if request.path.is_empty() {
+            return Err(invalid("a file read needs a path"));
+        }
+        // The core counts lines from 1; an offset of 0 would silently mean the first line, so say so before sending.
+        if request.offset == Some(0) {
+            return Err(invalid("lines are counted from 1: the offset cannot be 0"));
+        }
+        let mut params = json!({ "path": request.path });
+        if let Some(cwd) = &request.cwd {
+            params["cwd"] = cwd.as_str().into();
+        }
+        if let Some(offset) = request.offset {
+            params["offset"] = offset.into();
+        }
+        if let Some(limit) = request.limit {
+            params["limit"] = limit.into();
+        }
+        route(self, &mut params, machine);
+        // A read changes nothing, so a lost reply may be asked again by the caller.
+        let answer = self.call("file.read", params, with_default(options, READ_TIMEOUT))?;
+        let text = answer["text"]
+            .as_str()
+            .ok_or_else(|| Error::new(ErrorKind::Protocol, "file.read: the reply has no text"))?;
+        Ok(FileText {
+            text: text.to_owned(),
+            first: file_number(&answer, "first")?,
+            last: file_number(&answer, "last")?,
+            lines: file_number(&answer, "lines")?,
+        })
     }
 }

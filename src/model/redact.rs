@@ -130,7 +130,7 @@ impl Redactor {
     }
 
     /// Redacts one machine and everything under it.
-    fn machine(&mut self, m: &Machine) -> Machine {
+    pub(crate) fn machine(&mut self, m: &Machine) -> Machine {
         Machine {
             id: self.machine_id(&m.id),
             name: self.text("machine", &m.name),

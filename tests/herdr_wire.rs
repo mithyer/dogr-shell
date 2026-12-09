@@ -261,6 +261,16 @@ fn core_errors_map_to_typed_errors() {
             Some(ActionRequired::InvalidInput),
         ),
         (
+            "not_text",
+            ErrorKind::Protocol,
+            Some(ActionRequired::InvalidInput),
+        ),
+        (
+            "needs_update",
+            ErrorKind::Unsupported,
+            Some(ActionRequired::Incompatible),
+        ),
+        (
             "login_needed",
             ErrorKind::Transport,
             Some(ActionRequired::LoginNeeded),

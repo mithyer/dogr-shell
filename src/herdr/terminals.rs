@@ -7,13 +7,14 @@ use serde_json::{Value, json};
 
 use crate::cancel::CallOptions;
 use crate::commands::{
-    CommandName, Key, ReadKind, ReadOutput, ReadScope, TerminalEntry, Terminals, WaitOutcome,
-    WaitReason, WaitSpec, first_world, foreign,
+    CommandName, Key, MachineEntry, ReadKind, ReadOutput, ReadScope, TerminalEntry, Terminals,
+    WaitOutcome, WaitReason, WaitSpec, first_world, foreign,
 };
 use crate::error::Error;
 use crate::error::ErrorKind;
 use crate::live::Terminal;
 use crate::model::{ActivityState, BackendInfo, MachineId, PaneId, ScopedMachineId};
+use crate::services::{Document, Documents, FileAccess, FileText, MachineAdmin, ReadFile};
 
 use super::mapping::activity_state;
 
@@ -43,6 +44,27 @@ impl HerdrLive {
         match terminal {
             Terminal::Herdr(pane) => Ok(pane),
             _ => Err(foreign("herdr-core")),
+        }
+    }
+
+    /// The machine a command names: the core's own when nothing is named, else the text as an id.
+    ///
+    /// The core takes a machine's name or its id in its `on` parameter and answers `machine_unknown` with the list of
+    /// the ones it has, so the text is passed on as it is and not looked up here (one call fewer, and the core's own
+    /// words when it is wrong).
+    ///
+    /// * `on` - the name or id as typed; `None` for the core's own machine.
+    ///
+    /// # Errors
+    /// `Protocol` with `InvalidInput` for an empty text.
+    fn machine_named(&self, on: Option<&str>) -> Result<ScopedMachineId, Error> {
+        match on {
+            None => Ok(self.host().clone()),
+            Some("") => Err(invalid("the machine's name or id is empty")),
+            Some(text) => Ok(ScopedMachineId::new(
+                self.connection_id().clone(),
+                MachineId::new(text),
+            )),
         }
     }
 
@@ -94,8 +116,34 @@ impl Terminals for HerdrLive {
             CommandName::Wait => "terminal.wait",
             // The layout of herdr-core is a document the client writes, not something the core edits for it (D29).
             CommandName::Layout => return false,
+            CommandName::MachineLs => "machine.list",
+            CommandName::FileRead => "file.read",
+            CommandName::DocGet => "doc.get",
         };
         self.connection().has_method(method)
+    }
+
+    // TEST:commands_herdr[machines_files_and_documents_are_read]
+    fn machines(&self, call: CallOptions) -> Result<Vec<MachineEntry>, Error> {
+        let machines = self.connection().list(self.connection_id(), call)?;
+        Ok(machines.iter().map(MachineEntry::from_machine).collect())
+    }
+
+    // TEST:commands_herdr[machines_files_and_documents_are_read]
+    fn read_file(
+        &self,
+        on: Option<&str>,
+        file: &ReadFile,
+        call: CallOptions,
+    ) -> Result<FileText, Error> {
+        let machine = self.machine_named(on)?;
+        self.connection().read_text(&machine, file, call)
+    }
+
+    // TEST:commands_herdr[machines_files_and_documents_are_read]
+    fn document(&self, on: Option<&str>, name: &str, call: CallOptions) -> Result<Document, Error> {
+        let machine = self.machine_named(on)?;
+        self.connection().get(&machine, name, call)
     }
 
     // TEST:commands_herdr[a_terminal_address_is_read_from_text]

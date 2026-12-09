@@ -11,6 +11,7 @@
 mod command;
 mod key;
 mod layout;
+mod machine;
 mod read;
 mod wait;
 
@@ -18,6 +19,7 @@ use crate::cancel::CallOptions;
 use crate::error::{Error, ErrorKind};
 use crate::live::{DEFAULT_CALL, Live, StartOptions, Terminal};
 use crate::model::{BackendInfo, World};
+use crate::services::{Document, FileText, ReadFile};
 use crate::watch::{WatchState, WorldWatch};
 
 pub use command::{
@@ -25,6 +27,7 @@ pub use command::{
 };
 pub use key::{Key, KeyCode};
 pub use layout::{LayoutAction, LayoutPlacement, LayoutResult, LayoutSide};
+pub use machine::MachineEntry;
 pub use read::{ReadKind, ReadOutput, ReadScope};
 pub use wait::{DEFAULT_WAIT_MS, WaitOutcome, WaitReason, WaitSpec};
 
@@ -299,6 +302,75 @@ pub trait Terminals: Live {
         ))
     }
 
+    /// Lists the machines the backend reaches: its own host first, then the ones added to it. Only what the call
+    /// knows; the terminals of a machine are in [`Terminals::list`].
+    ///
+    /// # Parameters
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// The machines, each with the `id` and `name` that `--on` takes.
+    ///
+    /// # Errors
+    /// `Unsupported` for a backend with no machine list, `Transport`, `Timeout`, `Closed`.
+    // TEST:commands_herdr[machines_files_and_documents_are_read]
+    fn machines(&self, call: CallOptions) -> Result<Vec<MachineEntry>, Error> {
+        let _ = call;
+        Err(self.unsupported("a machine list"))
+    }
+
+    /// Reads lines of a text file on a machine.
+    ///
+    /// # Parameters
+    /// - `on`: the machine's name or id as [`Terminals::machines`] shows it; the backend's own host when `None`.
+    /// - `file`: the file and the lines.
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// The lines and where they sit in the file.
+    ///
+    /// # Errors
+    /// `Protocol` with `ActionRequired::InvalidInput` for an empty `on`, an empty path, an offset of 0 or a file that is
+    /// not text; `NotFound` for a file or a machine that is not there; `Unsupported`; `Transport`, `Timeout`.
+    // TEST:commands_herdr[machines_files_and_documents_are_read]
+    fn read_file(
+        &self,
+        on: Option<&str>,
+        file: &ReadFile,
+        call: CallOptions,
+    ) -> Result<FileText, Error> {
+        let _ = (on, file, call);
+        Err(self.unsupported("file reads"))
+    }
+
+    /// Reads a named document of a machine: a small JSON value that clients keep there, with its version.
+    ///
+    /// # Parameters
+    /// - `on`: the machine, as for [`Terminals::read_file`].
+    /// - `name`: the document's name.
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// The document; version 0 and a `null` value when it was never written.
+    ///
+    /// # Errors
+    /// As [`Terminals::read_file`], without the file errors.
+    // TEST:commands_herdr[machines_files_and_documents_are_read]
+    fn document(&self, on: Option<&str>, name: &str, call: CallOptions) -> Result<Document, Error> {
+        let _ = (on, name, call);
+        Err(self.unsupported("documents"))
+    }
+
+    /// The error of a command this backend does not have, in one place so every default says it the same way.
+    ///
+    /// * `what` - what the backend lacks, as a noun phrase.
+    fn unsupported(&self, what: &str) -> Error {
+        Error::new(
+            ErrorKind::Unsupported,
+            format!("the {} backend has no {what}", self.kind().as_str()),
+        )
+    }
+
     /// Runs a command given as data: the one place where a [`Command`] becomes a method call.
     ///
     /// # Parameters
@@ -361,6 +433,13 @@ pub trait Terminals: Live {
             Command::Read { terminal, scope } => Reply::Read(self.read(terminal, *scope, call)?),
             Command::Wait { terminal, spec } => Reply::Wait(self.wait(terminal, spec, call)?),
             Command::Layout { action } => Reply::Layout(self.layout(action, call)?),
+            Command::MachineLs => Reply::MachineLs(self.machines(call)?),
+            Command::FileRead { on, file } => {
+                Reply::FileRead(self.read_file(on.as_deref(), file, call)?)
+            }
+            Command::DocGet { on, name } => {
+                Reply::DocGet(self.document(on.as_deref(), name, call)?)
+            }
         })
     }
 }

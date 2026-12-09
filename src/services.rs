@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cancel::CallOptions;
@@ -29,7 +30,7 @@ use crate::stream::DisplayFacts;
 /// A document that was never written has version 0 and a `null` value. Deleting a document keeps its version, so
 /// a caller that deleted and then writes again still sends the version it saw.
 // TEST:herdr_services[a_document_is_read_and_written_with_its_version]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Document {
     /// The version the backend holds; the next write must name it.
     pub version: u64,
@@ -326,6 +327,65 @@ pub trait TerminalAdmin {
         labels: &[(String, String)],
         call: CallOptions,
     ) -> Result<(), Error>;
+}
+
+/// Which lines of a text file to read, and where.
+///
+/// A path that is not absolute starts at `cwd`, else at the folder the backend itself runs in (on another machine,
+/// at the home folder there).
+// TEST:herdr_services[a_text_file_is_read_by_lines]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadFile {
+    /// The file: absolute, or from `cwd`.
+    pub path: String,
+    /// Where a relative path starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The first line to give, counted from 1; the first line when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    /// At most this many lines; all of them (up to the backend's size limit) when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+}
+
+/// The lines of a text file that a read gave.
+// TEST:herdr_services[a_text_file_is_read_by_lines]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileText {
+    /// The lines as they are in the file, line ends kept.
+    pub text: String,
+    /// The number of the first line given, from 1.
+    pub first: u64,
+    /// The number of the last line given; below `first` when no line was given.
+    pub last: u64,
+    /// How many lines the file has.
+    pub lines: u64,
+}
+
+/// Reading the text files of a machine (a config, a log, a note).
+pub trait FileAccess {
+    /// Reads lines of a text file, here or on another machine.
+    ///
+    /// # Parameters
+    /// - `machine`: the machine that holds the file.
+    /// - `request`: the file and the lines.
+    /// - `options`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// The lines, and where they sit in the file.
+    ///
+    /// # Errors
+    /// `Protocol` with `ActionRequired::InvalidInput` for an empty path or an offset of 0 (nothing is sent), and
+    /// for a file that is not text; `NotFound` for a file or a machine that is not there; `Unsupported` when the
+    /// backend cannot read files (or the machine's version cannot); `Transport` or `Timeout` when the machine
+    /// cannot be reached in time.
+    fn read_text(
+        &self,
+        machine: &ScopedMachineId,
+        request: &ReadFile,
+        options: CallOptions,
+    ) -> Result<FileText, Error>;
 }
 
 /// Putting a file next to a terminal, on the terminal's own machine (a pasted picture, a dropped file).

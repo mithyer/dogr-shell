@@ -16,7 +16,7 @@ use dogr_shell::commands::{
 use dogr_shell::live::{StartOptions, Terminal};
 use dogr_shell::rex::RexLive;
 use dogr_shell::{
-    ActivityState, Axis, CallOptions, ConnectionId, ErrorKind, Limits, MachineId, PaneId,
+    ActivityState, Axis, CallOptions, ConnectionId, ErrorKind, Limits, MachineId, PaneId, ReadFile,
     ScopedMachineId,
 };
 use rexcommon::{Answer, FakeRex, open_with};
@@ -565,6 +565,47 @@ fn label_keep_and_interrupt_are_unsupported() {
         assert_eq!(error.kind, ErrorKind::Unsupported);
     }
     assert!(sent(&fake, "block.event").is_empty());
+}
+
+/// Rex has no machine registry, no file reads and no documents (D34): the three commands say so, and nothing about
+/// them goes on the wire.
+// TEST:commands_rex[machines_files_and_documents_are_unsupported]
+#[test]
+fn machines_files_and_documents_are_unsupported() {
+    let (fake, _blocks, live) = start();
+    for command in [
+        CommandName::MachineLs,
+        CommandName::FileRead,
+        CommandName::DocGet,
+    ] {
+        assert!(!live.supports(command), "{command}");
+    }
+    let calls = [
+        Command::MachineLs,
+        Command::FileRead {
+            on: None,
+            file: ReadFile {
+                path: "/etc/motd".into(),
+                cwd: None,
+                offset: None,
+                limit: None,
+            },
+        },
+        Command::DocGet {
+            on: None,
+            name: "notes".into(),
+        },
+    ];
+    let before = fake.requests.lock().unwrap().len();
+    for command in calls {
+        let error = live.execute(&command, quick()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{command:?}");
+    }
+    assert_eq!(
+        fake.requests.lock().unwrap().len(),
+        before,
+        "a refused command sent something"
+    );
 }
 
 /// A send without Enter pastes and presses nothing else; an empty key list and a terminal of herdr-core are
