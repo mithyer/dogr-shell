@@ -95,3 +95,24 @@ What this means for M3:
 These rules are now built into `tests/rexcommon/isolated.rs`, which the live tests of `tests/rex_live.rs` use
 (`design.md` section 13). The scratch server there is started with a clean environment and stopped by process id; a
 test fails when a process below it is still alive after the stop.
+
+## 7. Layout calls (2026-12-09)
+
+Question Q1 asked who edits the layout when the backend owns it. The five calls below were tried one by one against a
+scratch Rex 1.0.1 (API revision 31) in a scratch folder (clean environment, socket in the folder, server stopped
+afterwards, no process left). Every payload carries `session_id`; every answer carries the new `revision`.
+
+| Call | Payload (besides `session_id`) | Answer | Seen |
+|---|---|---|---|
+| `session.new_split` | `anchor_id` (a block or a split), `direction` (`horizontal` or `vertical`), `side` (`before` or `after`), `layout` (`{"block": {"flavor": "com.superlogical.terminal.shell"}}`), optional `ratio` (0 to 1, default 0.5), optional `focus` (default false) | `block_ids`, `split_ids` | A shell appears beside the anchor; `horizontal` puts the two side by side. |
+| `session.move_block` | `block_id`, `anchor_block_id`, optional `direction`, `side`, `ratio` | `created_split_id`, optional `removed_split_id` | The block leaves its split (which collapses) and goes beside the anchor; a block moved out of a window's last place closes that window. |
+| `session.swap_blocks` | `block_id`, `other_block_id` | `revision` | Only the two blocks trade places; splits and sizes stay; it works across windows and layers; the same block twice is `bad_request`. |
+| `session.resize_pane` | `direction`, `before_block_id`, `after_block_id`, `ratio` | `revision` | The server takes the innermost split of that direction with the first block on its first side and the second block on its second side; any block below each side names it. No such split: `bad_request` ("no vertical split has block X before it and block Y after it"). |
+| `session.new_window` | `layout`, optional `window_label`, optional `focus` (default true) | `window_id`, `block_ids` | A new tab with one shell; `focus: false` keeps the window other clients are in. |
+
+What the library does with this (design D29): it wraps the five calls as methods of `RexLive`, refuses a share outside 0
+to 1 and the same block twice itself (in the shape of the server's `bad_request`), and sends the share rounded to four
+decimals. A change is read back through the watch: the tab's `Layout` shows the new splits, so `tests/rex_live.rs`
+compares compact text such as `H700(V500(b1,b3),b2)` (a split is its axis, the first part's share in thousandths and its
+two children). Not wrapped: floating layers (`session.float_block`, `session.new_layer` and the others), zoom and the
+order of windows; they exist on the server and are not needed by the desktop, which floats panes itself.
