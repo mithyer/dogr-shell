@@ -18,6 +18,73 @@ use dogr_shell::rex::{OpenOptions, RexConnection, UnixDialer};
 /// is no default on purpose: a default found on `PATH` could belong to the owner's installation.
 pub const REX_VARIABLE: &str = "DOGR_SHELL_REX";
 
+/// The `rex` program the live tests run: the file [`REX_VARIABLE`] names.
+///
+/// # Panics
+/// When the variable is not set, or does not name an absolute path of a file.
+pub fn rex_program() -> PathBuf {
+    let program = std::env::var_os(REX_VARIABLE)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            panic!("set {REX_VARIABLE} to the `rex` program to run the live tests (there is no default)")
+        });
+    assert!(
+        program.is_absolute() && program.is_file(),
+        "{REX_VARIABLE} must be the absolute path of the `rex` program"
+    );
+    program
+}
+
+/// The whole environment a scratch Rex process runs with, built from nothing: nothing of the real one (an inherited
+/// `REX_*` or `XDG_*` variable, the real `HOME`) can reach it.
+///
+/// * `root` - the scratch folder that holds `home`, `run`, `state`, `tmp`, `config`, `cache` and `data`.
+pub fn environment(root: &Path) -> Vec<(String, String)> {
+    let path = |d: &str| root.join(d).to_string_lossy().into_owned();
+    [
+        ("HOME", path("home")),
+        ("ZDOTDIR", path("home")),
+        ("XDG_CONFIG_HOME", path("config")),
+        ("XDG_STATE_HOME", path("state")),
+        ("XDG_CACHE_HOME", path("cache")),
+        ("XDG_DATA_HOME", path("data")),
+        ("XDG_RUNTIME_DIR", path("run")),
+        ("REX_RUNTIME_DIR", path("run")),
+        ("TMPDIR", path("tmp")),
+        ("REX_AUTOSTART", "0".to_owned()),
+        ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin".to_owned()),
+        ("LANG", "en_US.UTF-8".to_owned()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v))
+    .collect()
+}
+
+/// What a command run through a scratch `sshd` needs to find the scratch Rex: the environment, the folder that
+/// holds `.local/bin/rex`, and the program that wrapper runs.
+pub struct RemoteEnv {
+    /// The scratch folder (the same layout as an [`IsolatedRex`] root).
+    pub root: PathBuf,
+    /// The `rex` program.
+    pub program: PathBuf,
+}
+
+impl RemoteEnv {
+    /// A scratch folder with the layout of an isolated Rex but no server: the other computer has Rex installed and
+    /// nothing running.
+    ///
+    /// * `root` - the folder to make (it must be a scratch path; its parent exists).
+    pub fn without_server(root: &Path) -> RemoteEnv {
+        for dir in ["home", "run", "state", "tmp", "config", "cache", "data"] {
+            std::fs::create_dir_all(root.join(dir)).expect("create the scratch folders");
+        }
+        RemoteEnv {
+            root: root.to_owned(),
+            program: rex_program(),
+        }
+    }
+}
+
 /// Live tests of one process share a scratch folder name, so they run one after the other.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
@@ -27,8 +94,11 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 pub struct IsolatedRex {
     /// The scratch folder, `/tmp/dsr-<pid>`. A Unix socket path must stay short (104 bytes on macOS).
     pub root: PathBuf,
-    /// The socket the server listens on, inside the scratch folder.
+    /// The socket the server listens on, inside the scratch folder. It has the default name (`server.sock` in the
+    /// runtime folder), so `rex server status` finds it from the scratch environment alone.
     pub socket: PathBuf,
+    /// The `rex` program this server runs (the one [`REX_VARIABLE`] names).
+    pub program: PathBuf,
     /// The server process.
     child: Child,
     /// The Rex server processes that existed before this one started (the owner's own, among others).
@@ -44,15 +114,7 @@ impl IsolatedRex {
     /// When [`REX_VARIABLE`] is not set, does not name a file, or the server does not start listening in time.
     pub fn start() -> IsolatedRex {
         let turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        let program = std::env::var_os(REX_VARIABLE)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                panic!("set {REX_VARIABLE} to the `rex` program to run the live tests (there is no default)")
-            });
-        assert!(
-            program.is_absolute() && program.is_file(),
-            "{REX_VARIABLE} must be the absolute path of the `rex` program"
-        );
+        let program = rex_program();
         let root = PathBuf::from(format!("/tmp/dsr-{}", std::process::id()));
         // A folder left by a killed run with the same pid is ours: nothing of it is reused.
         let _ = std::fs::remove_dir_all(&root);
@@ -62,7 +124,7 @@ impl IsolatedRex {
         // An empty history file name and a plain prompt: nothing of the real shell setup is read or written.
         std::fs::write(root.join("home/.zshrc"), "PROMPT='%% '\nSAVEHIST=0\n").unwrap();
         std::fs::write(root.join("rex.conf"), "").unwrap();
-        let socket = root.join("run/rex.sock");
+        let socket = root.join("run/server.sock");
         let before = Self::server_processes()
             .into_iter()
             .map(|(pid, _)| pid)
@@ -78,18 +140,7 @@ impl IsolatedRex {
             .arg(path("rex.conf"))
             .arg("--no-fs")
             .env_clear()
-            .env("HOME", path("home"))
-            .env("ZDOTDIR", path("home"))
-            .env("XDG_CONFIG_HOME", path("config"))
-            .env("XDG_STATE_HOME", path("state"))
-            .env("XDG_CACHE_HOME", path("cache"))
-            .env("XDG_DATA_HOME", path("data"))
-            .env("XDG_RUNTIME_DIR", path("run"))
-            .env("REX_RUNTIME_DIR", path("run"))
-            .env("TMPDIR", path("tmp"))
-            .env("REX_AUTOSTART", "0")
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("LANG", "en_US.UTF-8")
+            .envs(environment(&root))
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -98,12 +149,21 @@ impl IsolatedRex {
         let rex = IsolatedRex {
             root,
             socket,
+            program,
             child,
             before,
             _turn: turn,
         };
         rex.wait_listening();
         rex
+    }
+
+    /// What a scratch `sshd` needs to run commands that find this server, as if this were the other computer.
+    pub fn remote_env(&self) -> RemoteEnv {
+        RemoteEnv {
+            root: self.root.clone(),
+            program: self.program.clone(),
+        }
     }
 
     /// Waits until the server accepts a connection.
@@ -169,7 +229,7 @@ impl IsolatedRex {
     }
 
     /// Whether any process still has the scratch folder in its command line (a terminal's shell, for example).
-    fn processes_in(root: &Path) -> Vec<(u32, String)> {
+    pub fn processes_in(root: &Path) -> Vec<(u32, String)> {
         let Ok(out) = Command::new("ps").args(["-axo", "pid=,command="]).output() else {
             return Vec::new();
         };
@@ -190,7 +250,7 @@ impl IsolatedRex {
     /// The ids of every process below `root` in the process tree (children, their children and so on).
     ///
     /// * `root` - the process whose descendants are wanted.
-    fn descendants(root: u32) -> Vec<u32> {
+    pub fn descendants(root: u32) -> Vec<u32> {
         let Ok(out) = Command::new("ps").args(["-axo", "pid=,ppid="]).output() else {
             return Vec::new();
         };
@@ -220,7 +280,7 @@ impl IsolatedRex {
     /// fail with a permission error (the terminals' `login` runs as root).
     ///
     /// * `pid` - the process id.
-    fn alive(pid: u32) -> bool {
+    pub fn alive(pid: u32) -> bool {
         Command::new("ps")
             .args(["-p", &pid.to_string(), "-o", "pid="])
             .output()
