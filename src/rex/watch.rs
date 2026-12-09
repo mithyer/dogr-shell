@@ -291,6 +291,24 @@ impl Watch {
     }
 }
 
+impl crate::watch::WorldWatch for Watch {
+    fn world(&self) -> World {
+        Watch::world(self)
+    }
+
+    fn wait_newer(&self, seen: Option<(u64, u64)>, timeout: Duration) -> Option<World> {
+        Watch::wait_newer(self, seen, timeout)
+    }
+
+    fn state(&self) -> WatchState {
+        self.status().state
+    }
+
+    fn refresh(&self) {
+        Watch::refresh(self);
+    }
+}
+
 impl Drop for Watch {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
