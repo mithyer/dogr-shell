@@ -11,8 +11,11 @@ for a server on this computer, is built (control connection, world watch, termin
 input, resize and size ownership) and checked against a real Rex on an isolated socket. Milestone 4 is built: Rex over SSH
 (the system `ssh` program forwards the server's Unix socket, and a scratch `sshd` checks it), the `dgr` command-line tool
 with live sources (`--socket`, `--rex`), and the benchmark (`dgr bench run` and `dgr bench compare`) that measures herdr-core
-and Rex with the same scenarios. A stable API and releases do not exist yet.
-Until the first tag the API may change at any time.
+and Rex with the same scenarios. The library side of Milestone 5 is built too: the small `live::Live` trait (the calls both
+backends share: show the world, start a terminal, attach, stop, close; implemented by `herdr::HerdrLive` and
+`rex::RexLive`), closing one Rex block without ending its session, and the Rex layout calls (split, move, swap, resize a
+border, new window). Dogr Desktop uses both backends through them. The remaining benchmark scenarios (Milestone 6) are
+not built. A stable API and releases do not exist yet. Until the first tag the API may change at any time.
 
 ## Scope
 
@@ -24,7 +27,7 @@ Until the first tag the API may change at any time.
 
 | Use | How | State |
 |---|---|---|
-| Inside Dogr Desktop | A path dependency on the `dogr-shell/` submodule. | Built; the adoption in Dogr Desktop is in progress. |
+| Inside Dogr Desktop | A path dependency on the `dogr-shell/` submodule. | Built; Dogr Desktop runs on the library's types and offers herdr-core or Rex when a machine is added. |
 | As a library in your own program | A git dependency with a release tag, `dogr-shell = { git = "https://github.com/mithyer/dogr-shell", tag = "vX.Y.Z" }`. Not on crates.io yet (`publish = false`; see the design, D20). | No tag exists yet. |
 | As a command-line tool | One program, `dgr`, to look at a backend's world (`info`, `world`, `watch`) and to measure backends against each other (`bench`). | Built (`cargo run -p dogr-shell-cli -- ...`). Sources: built-in synthetic worlds, a saved world file, a running herdr-core or a running Rex (also over SSH). |
 

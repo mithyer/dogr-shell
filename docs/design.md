@@ -10,7 +10,7 @@ Milestone 1 is implemented (2026-12-07): the model types with serde, the typed e
 fixture backend, the pure change detection of D13, redaction, and the `info` and `world` commands. Milestone 2 (the
 herdr-core adapter and the services, section 14) is implemented too, and so are milestones 3 and 4 (the Rex adapter,
 Rex over SSH, `watch`, and the benchmark with five scenarios on both backends, first numbers in section 12.4); the
-remaining scenarios (M6) and the desktop integration (M5) are plans. Facts are marked **verified** (read in
+library side of the desktop integration (M5: the `Live` trait D28, the Rex layout calls D29, `Restore` items) is built, and the desktop's own side is recorded in the desktop repository; the remaining scenarios (M6) are a plan. Facts are marked **verified** (read in
 documentation or source, with the source named) or **unverified** (an assumption that a fixture or a live check must
 settle before code depends on it).
 
