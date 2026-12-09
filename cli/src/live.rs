@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+pub use dogr_shell::commands::Terminals;
 pub use dogr_shell::live::{Live, Route, StartOptions, Terminal};
 use dogr_shell::watch::WatchState;
 use dogr_shell::{BackendKind, CallOptions, Error, ErrorKind, Size, World};
@@ -65,7 +66,7 @@ pub fn snapshot(live: &dyn Live) -> Result<World, Error> {
 }
 
 /// The settings of the system `ssh` the tool runs for an `ssh://` address.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SshFlags {
     /// `ssh -F <file>`.
     pub config: Option<PathBuf>,
@@ -73,7 +74,8 @@ pub struct SshFlags {
     pub identity: Option<PathBuf>,
 }
 
-/// Opens the live backend a source names.
+/// Opens the live backend a source names. What comes back is a [`Terminals`], which is also a [`Live`] (a `&dyn
+/// Terminals` is used where a `&dyn Live` is wanted).
 ///
 /// * `source` - a `--socket` or `--rex` source.
 /// * `ssh` - the settings of the system `ssh`.
@@ -81,19 +83,20 @@ pub struct SshFlags {
 /// Returns the connection, or the error of opening it; a stub or a fixture is refused (nothing can be attached to
 /// data).
 // TEST:live_cli[a_scratch_core_is_shown_and_watched, a_scratch_rex_is_shown_and_watched]
-pub fn open(source: &Source, ssh: &SshFlags) -> Result<Box<dyn Live>, Error> {
+pub fn open(source: &Source, ssh: &SshFlags) -> Result<Box<dyn Terminals>, Error> {
     if !source.is_live() {
         return Err(Error::new(
             ErrorKind::Unsupported,
             "a stub or a world file has no terminals; use --socket or --rex",
-        ));
+        )
+        .with_action(dogr_shell::ActionRequired::InvalidInput));
     }
     open_backend(source, ssh)
 }
 
 /// Opens a running backend (Unix).
 #[cfg(unix)]
-fn open_backend(source: &Source, ssh: &SshFlags) -> Result<Box<dyn Live>, Error> {
+fn open_backend(source: &Source, ssh: &SshFlags) -> Result<Box<dyn Terminals>, Error> {
     use crate::source::RexAddress;
     match source {
         Source::Socket(path) => unix::herdr(path),
@@ -105,7 +108,7 @@ fn open_backend(source: &Source, ssh: &SshFlags) -> Result<Box<dyn Live>, Error>
 
 /// Opening a running backend needs a Unix socket.
 #[cfg(not(unix))]
-fn open_backend(_source: &Source, _ssh: &SshFlags) -> Result<Box<dyn Live>, Error> {
+fn open_backend(_source: &Source, _ssh: &SshFlags) -> Result<Box<dyn Terminals>, Error> {
     Err(Error::new(
         ErrorKind::Unsupported,
         "a running backend is reached over a Unix socket; this system has none",
@@ -124,7 +127,7 @@ mod unix {
     use dogr_shell::transport::UnixTransport;
     use dogr_shell::{ConnectionId, Error, Limits};
 
-    use super::{Live, Route, STEP, SshFlags};
+    use super::{Route, STEP, SshFlags, Terminals};
 
     /// The id the connection's worlds carry.
     fn connection_id() -> ConnectionId {
@@ -134,7 +137,7 @@ mod unix {
     /// Connects to a core's socket.
     ///
     /// * `path` - the absolute path of the core's socket.
-    pub(super) fn herdr(path: &Path) -> Result<Box<dyn Live>, Error> {
+    pub(super) fn herdr(path: &Path) -> Result<Box<dyn Terminals>, Error> {
         let connection = herdr::Connection::open(
             Box::new(UnixTransport::connect(path)),
             herdr::OpenOptions {
@@ -161,7 +164,7 @@ mod unix {
     /// Connects to a Rex socket on this computer.
     ///
     /// * `path` - the absolute path of the server's socket.
-    pub(super) fn rex_unix(path: &Path) -> Result<Box<dyn Live>, Error> {
+    pub(super) fn rex_unix(path: &Path) -> Result<Box<dyn Terminals>, Error> {
         let connection = RexConnection::open(Arc::new(UnixDialer::new(path)), rex_options())?;
         Ok(Box::new(RexLive::new(connection, connection_id())))
     }
@@ -170,7 +173,10 @@ mod unix {
     ///
     /// * `target` - the computer to log in to.
     /// * `flags` - the settings of the system `ssh`.
-    pub(super) fn rex_ssh(target: &SshTarget, flags: &SshFlags) -> Result<Box<dyn Live>, Error> {
+    pub(super) fn rex_ssh(
+        target: &SshTarget,
+        flags: &SshFlags,
+    ) -> Result<Box<dyn Terminals>, Error> {
         let tunnel = TunnelOptions {
             ssh: SshOptions {
                 config_file: flags.config.clone(),

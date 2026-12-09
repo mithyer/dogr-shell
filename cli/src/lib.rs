@@ -11,4 +11,6 @@ pub mod instance;
 pub mod live;
 pub mod probe;
 pub mod render;
+pub mod saved;
 pub mod source;
+pub mod term;

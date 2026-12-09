@@ -1,0 +1,749 @@
+//! The terminal commands of the tool (design D30): which backend a command talks to, the safety rules around changing
+//! things, and running one command into an [`Envelope`].
+//!
+//! The library does the work (`dogr_shell::commands::Terminals`). This module only decides *where* a command goes and
+//! *whether* it may go, and turns what the person typed into a [`Command`]:
+//!
+//! * A command takes its backend from, in this order, a `--socket` or `--rex` flag, the environment variable
+//!   `DGR_BACKEND` (the name of a saved connection), and the connection `dgr use` made current ([`choose`]).
+//! * A saved connection is read-only until it was saved with `--write`. A command that changes a terminal acts only on a
+//!   terminal this tool made, unless `--force` is given ([`allow`]); on herdr-core that is also checked on the terminal's
+//!   own label, because its short ids can be used again after a restart.
+//! * The exit status of a failed command follows the kind of the error ([`exit_code`]).
+
+use std::path::Path;
+use std::str::FromStr;
+
+use dogr_shell::commands::{BackendRef, Command, CommandName, Envelope, Key, Reply, Terminals};
+use dogr_shell::live::Terminal;
+use dogr_shell::{ActionRequired, Error, ErrorKind};
+
+use crate::live::{SshFlags, call};
+use crate::saved::{self, Made, Saved};
+use crate::source::Source;
+
+/// The label every terminal this tool starts on herdr-core carries. It is checked again before a change, so an id that
+/// the core hands out a second time after a restart is not taken for one of ours.
+pub const MADE_LABEL: (&str, &str) = ("dgr.made", "1");
+
+/// The error of a request the person must change.
+fn invalid(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::Unsupported, message).with_action(ActionRequired::InvalidInput)
+}
+
+/// The backend a command goes to, and what is known about the way it was chosen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chosen {
+    /// The running backend.
+    pub source: Source,
+    /// The settings of the system `ssh` for an `ssh://` address.
+    pub ssh: SshFlags,
+    /// The name of the saved connection, when the choice came from one.
+    pub connection: Option<String>,
+    /// Whether commands that change things are allowed. False only for a saved connection saved without `--write`;
+    /// an address typed on this very command line is the person's explicit choice.
+    pub writable: bool,
+    /// The key under which the terminals made on this backend are kept.
+    pub key: String,
+}
+
+impl Chosen {
+    /// Makes the choice for an address given on the command line.
+    fn named(source: Source, ssh: SshFlags) -> Option<Chosen> {
+        let key = saved::backend_key(&source)?;
+        Some(Chosen {
+            source,
+            ssh,
+            connection: None,
+            writable: true,
+            key,
+        })
+    }
+
+    /// Makes the choice for a saved connection.
+    fn saved(name: &str, saved: &Saved) -> Result<Chosen, Error> {
+        let connection = saved.get(name)?;
+        let source = connection.source()?;
+        let key = saved::backend_key(&source).ok_or_else(|| invalid("not a running backend"))?;
+        Ok(Chosen {
+            source,
+            ssh: connection.ssh(),
+            connection: Some(name.to_owned()),
+            writable: connection.write,
+            key,
+        })
+    }
+}
+
+/// Chooses the backend of a command.
+///
+/// * `named` - the source the command line named (`--socket`, `--rex`, `--stub` or `--fixture`), if any.
+/// * `ssh` - the `--ssh-config` and `--ssh-identity` of the command line.
+/// * `env_name` - the value of `DGR_BACKEND`, if set.
+/// * `saved` - the saved connections.
+///
+/// Returns the backend, or `None` when nothing names one. An error when the command line names a stub or a world file
+/// (nothing can be done to data), or a saved connection that does not exist or whose address cannot be used.
+// TEST:term[a_command_takes_its_backend_from_the_flag_then_the_variable_then_the_saved_one]
+pub fn choose(
+    named: Option<Source>,
+    ssh: SshFlags,
+    env_name: Option<&str>,
+    saved: &Saved,
+) -> Result<Option<Chosen>, Error> {
+    if let Some(source) = named {
+        return Chosen::named(source, ssh).map(Some).ok_or_else(|| {
+            invalid("a stub or a world file has no terminals; use --socket or --rex")
+        });
+    }
+    if let Some(name) = env_name.filter(|name| !name.is_empty()) {
+        return Chosen::saved(name, saved).map(Some);
+    }
+    match &saved.current {
+        Some(name) => Chosen::saved(name, saved).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The error a terminal command gives when nothing names a backend.
+// TEST:term[a_terminal_command_with_no_backend_is_refused]
+pub fn no_backend() -> Error {
+    invalid(format!(
+        "no backend chosen: use --socket or --rex, set {}, or save one with `dgr use <name> --socket|--rex <address>`",
+        saved::BACKEND_VARIABLE
+    ))
+}
+
+/// The command the person typed, before the backend has read the terminal's address. Texts only, so the command line
+/// parser needs nothing from the library.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Request {
+    /// List the terminals.
+    Ls,
+    /// Show one terminal.
+    Get {
+        /// The terminal, as typed.
+        terminal: String,
+    },
+    /// Start a terminal.
+    Run {
+        /// The program and its arguments; empty is the machine's own shell.
+        argv: Vec<String>,
+        /// The working directory there.
+        cwd: Option<String>,
+        /// Labels as `key=value`.
+        labels: Vec<String>,
+        /// Replace a lost program with a shell in place.
+        keep: bool,
+        /// The size as `COLSxROWS`.
+        size: Option<String>,
+    },
+    /// End a terminal's program.
+    Kill {
+        /// The terminal, as typed.
+        terminal: String,
+    },
+    /// Remove what is left of an ended terminal.
+    Rm {
+        /// The terminal, as typed.
+        terminal: String,
+    },
+    /// Set or remove labels.
+    Label {
+        /// The terminal, as typed.
+        terminal: String,
+        /// Labels as `key=value`; `key=` removes.
+        labels: Vec<String>,
+    },
+    /// Choose whether a lost program is replaced by a shell in place.
+    Keep {
+        /// The terminal, as typed.
+        terminal: String,
+        /// The choice.
+        keep: bool,
+    },
+    /// Paste text.
+    Send {
+        /// The terminal, as typed.
+        terminal: String,
+        /// The text.
+        text: String,
+        /// Press Enter after it.
+        submit: bool,
+    },
+    /// Press keys.
+    Keys {
+        /// The terminal, as typed.
+        terminal: String,
+        /// The keys, as typed.
+        keys: Vec<String>,
+    },
+    /// Press the stop key.
+    Interrupt {
+        /// The terminal, as typed.
+        terminal: String,
+    },
+}
+
+/// Reads `key=value` into a pair; a missing `=` is an error because it would silently be a label with no value.
+fn label_pair(text: &str) -> Result<(String, String), Error> {
+    match text.split_once('=') {
+        Some((key, value)) if !key.is_empty() => Ok((key.to_owned(), value.to_owned())),
+        _ => Err(invalid(format!(
+            "a label is written key=value (key= removes it); got `{text}`"
+        ))),
+    }
+}
+
+/// Reads the text of a terminal's address; only the backend can do it (`t7`, or a Rex session and block).
+pub type ParseTerminal<'a> = &'a dyn Fn(&str) -> Result<Terminal, Error>;
+
+/// Reads the `dgr.made` label of a terminal, asking the backend; `None` when the terminal has no such label.
+pub type MadeMark<'a> = &'a dyn Fn(&Terminal) -> Result<Option<String>, Error>;
+
+impl Request {
+    /// Reads what the person typed into a [`Command`].
+    ///
+    /// * `parse` - reads a terminal address as typed (the backend's own reader: `Terminals::terminal`).
+    ///
+    /// Returns the command, or an error that asks the person to change what was typed.
+    // TEST:term[a_request_becomes_a_command, a_bad_request_asks_for_a_change]
+    pub fn to_command(&self, parse: ParseTerminal) -> Result<Command, Error> {
+        let one = |text: &str| parse(text);
+        Ok(match self {
+            Request::Ls => Command::Ls,
+            Request::Get { terminal } => Command::Get {
+                terminal: one(terminal)?,
+            },
+            Request::Run {
+                argv,
+                cwd,
+                labels,
+                keep,
+                size,
+            } => {
+                let mut options = dogr_shell::live::StartOptions::new();
+                options.argv = argv.clone();
+                options.cwd = cwd.clone();
+                options.labels = labels
+                    .iter()
+                    .map(|text| label_pair(text))
+                    .collect::<Result<_, _>>()?;
+                options.keep = *keep;
+                options.size = size.as_deref().map(crate::bench::parse_grid).transpose()?;
+                Command::Run { options }
+            }
+            Request::Kill { terminal } => Command::Kill {
+                terminal: one(terminal)?,
+            },
+            Request::Rm { terminal } => Command::Rm {
+                terminal: one(terminal)?,
+            },
+            Request::Label { terminal, labels } => {
+                if labels.is_empty() {
+                    return Err(invalid("name at least one label, as key=value"));
+                }
+                Command::Label {
+                    terminal: one(terminal)?,
+                    labels: labels
+                        .iter()
+                        .map(|text| label_pair(text))
+                        .collect::<Result<_, _>>()?,
+                }
+            }
+            Request::Keep { terminal, keep } => Command::Keep {
+                terminal: one(terminal)?,
+                keep: *keep,
+            },
+            Request::Send {
+                terminal,
+                text,
+                submit,
+            } => Command::Send {
+                terminal: one(terminal)?,
+                text: text.clone(),
+                submit: *submit,
+            },
+            Request::Keys { terminal, keys } => {
+                if keys.is_empty() {
+                    return Err(invalid("name at least one key, for example ctrl+c"));
+                }
+                Command::Keys {
+                    terminal: one(terminal)?,
+                    keys: keys
+                        .iter()
+                        .map(|text| Key::from_str(text))
+                        .collect::<Result<_, _>>()?,
+                }
+            }
+            Request::Interrupt { terminal } => Command::Interrupt {
+                terminal: one(terminal)?,
+            },
+        })
+    }
+}
+
+/// The terminal a changing command acts on, when it acts on one.
+fn target(command: &Command) -> Option<&Terminal> {
+    match command {
+        Command::Get { terminal }
+        | Command::Kill { terminal }
+        | Command::Rm { terminal }
+        | Command::Label { terminal, .. }
+        | Command::Keep { terminal, .. }
+        | Command::Send { terminal, .. }
+        | Command::Keys { terminal, .. }
+        | Command::Interrupt { terminal } => Some(terminal),
+        _ => None,
+    }
+}
+
+/// Decides whether a command may go to the backend (design D30 (6)).
+///
+/// * `chosen` - the backend and how it was chosen.
+/// * `mark` - reads the `dgr.made` label of a terminal, or `None` for a backend without labels (Rex).
+/// * `command` - the command.
+/// * `force` - the person allowed a change to a terminal this tool did not make.
+/// * `made` - the terminals this tool made.
+///
+/// Returns `Ok` when it may, otherwise an error that asks the person to change the request and says how.
+// TEST:term[a_saved_connection_is_read_only_until_it_is_saved_with_write, a_change_needs_a_terminal_this_tool_made, a_reused_id_is_not_taken_for_ours]
+pub fn allow(
+    chosen: &Chosen,
+    mark: Option<MadeMark>,
+    command: &Command,
+    force: bool,
+    made: &Made,
+) -> Result<(), Error> {
+    if !command.name().changes() {
+        return Ok(());
+    }
+    if !chosen.writable {
+        let name = chosen.connection.as_deref().unwrap_or("name");
+        return Err(invalid(format!(
+            "the saved connection `{name}` is read-only; save it again with `dgr use {name} --write`"
+        )));
+    }
+    // A new terminal is ours by definition.
+    if command.name() == CommandName::Run {
+        return Ok(());
+    }
+    let Some(terminal) = target(command) else {
+        // A command this check does not know changes something it cannot see: refuse until it has been looked at.
+        return if force {
+            Ok(())
+        } else {
+            Err(invalid(
+                "this command is not covered by the safety check; add --force to run it anyway",
+            ))
+        };
+    };
+    if force {
+        return Ok(());
+    }
+    let not_ours = || {
+        invalid(format!(
+            "{terminal} was not made by this tool; add --force to change it anyway"
+        ))
+    };
+    if !made.contains(&chosen.key, &terminal.to_string()) {
+        return Err(not_ours());
+    }
+    // herdr-core reuses short ids after a restart: the terminal must carry the label this tool put on it.
+    if let Some(mark) = mark {
+        match mark(terminal) {
+            Ok(label) => {
+                if label.as_deref() != Some(MADE_LABEL.1) {
+                    return Err(not_ours());
+                }
+            }
+            // The command itself reports a terminal that is gone.
+            Err(error) if error.kind == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// What running a command gave.
+#[derive(Debug)]
+pub struct Done {
+    /// What to print.
+    pub envelope: Envelope,
+    /// Things the person should know that did not change the result (for example that the list of made terminals could
+    /// not be written). They go to standard error.
+    pub warnings: Vec<String>,
+}
+
+/// Runs one command on an open connection and makes the envelope.
+///
+/// * `chosen` - the backend and how it was chosen.
+/// * `terminals` - the open connection.
+/// * `request` - what the person typed.
+/// * `force` - the person allowed a change to a terminal this tool did not make.
+/// * `dir` - the folder of the saved files, where the made terminals are noted.
+///
+/// Returns the envelope (also when the command failed: its `error` is the library's) and the warnings.
+// TEST:live_terminals[every_command_runs_through_the_tool_on_both_backends]
+pub fn run(
+    chosen: &Chosen,
+    terminals: &dyn Terminals,
+    request: &Request,
+    force: bool,
+    dir: &Path,
+) -> Done {
+    let info = terminals.info();
+    let backend = BackendRef {
+        kind: info.kind,
+        version: Some(info.version.clone()),
+        transport: terminals.route().transport.to_owned(),
+        connection: chosen.connection.clone(),
+    };
+    let mut warnings = Vec::new();
+    let mut name = match request {
+        Request::Ls => CommandName::Ls,
+        Request::Get { .. } => CommandName::Get,
+        Request::Run { .. } => CommandName::Run,
+        Request::Kill { .. } => CommandName::Kill,
+        Request::Rm { .. } => CommandName::Rm,
+        Request::Label { .. } => CommandName::Label,
+        Request::Keep { .. } => CommandName::Keep,
+        Request::Send { .. } => CommandName::Send,
+        Request::Keys { .. } => CommandName::Keys,
+        Request::Interrupt { .. } => CommandName::Interrupt,
+    };
+    let outcome = (|| -> Result<Reply, Error> {
+        let parse = |text: &str| terminals.terminal(text);
+        let mut command = request.to_command(&parse)?;
+        name = command.name();
+        let made = Made::load(dir)?;
+        let read_mark = |terminal: &Terminal| {
+            terminals
+                .get(terminal, call())
+                .map(|entry| entry.pane.labels.get(MADE_LABEL.0).cloned())
+        };
+        let mark: Option<MadeMark> = terminals
+            .supports(CommandName::Label)
+            .then_some(&read_mark as MadeMark);
+        allow(chosen, mark, &command, force, &made)?;
+        // On a backend that has labels, a terminal this tool starts is marked, so the mark can be checked later.
+        if let Command::Run { options } = &mut command
+            && terminals.supports(CommandName::Label)
+        {
+            options
+                .labels
+                .push((MADE_LABEL.0.to_owned(), MADE_LABEL.1.to_owned()));
+        }
+        let reply = terminals.execute(&command, call())?;
+        if let Err(error) = note(chosen, &command, &reply, dir) {
+            warnings.push(format!(
+                "the command worked, but the list of terminals made by this tool could not be updated: {error}"
+            ));
+        }
+        Ok(reply)
+    })();
+    Done {
+        envelope: Envelope::new(backend, name, outcome),
+        warnings,
+    }
+}
+
+/// Keeps the list of made terminals in step with a command that worked.
+///
+/// * `chosen` - the backend.
+/// * `command` - the command that ran.
+/// * `reply` - its answer.
+/// * `dir` - the folder of the saved files.
+fn note(chosen: &Chosen, command: &Command, reply: &Reply, dir: &Path) -> Result<(), Error> {
+    let now = saved::now();
+    match (command, reply) {
+        (Command::Run { .. }, Reply::Run(terminal)) => {
+            let mut made = Made::load(dir)?;
+            made.record(&chosen.key, &terminal.to_string(), now);
+            made.store(dir, now)
+        }
+        (Command::Rm { terminal }, Reply::Rm) => {
+            let mut made = Made::load(dir)?;
+            made.forget(&chosen.key, &terminal.to_string());
+            made.store(dir, now)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The exit status a failed command gives: 2 when the person must change the request, 3 when the backend cannot do
+/// it, 1 for everything else (a backend, connection or file error).
+///
+/// * `error` - the error.
+// TEST:term[exit_statuses_follow_the_error]
+pub fn exit_code(error: &Error) -> u8 {
+    if error.action == Some(ActionRequired::InvalidInput) {
+        2
+    } else if error.kind == ErrorKind::Unsupported {
+        3
+    } else {
+        1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::saved::{SavedConnection, SavedKind};
+
+    /// A Rex terminal address in the text form `<session>/<block>`, read the way the backend reads it.
+    fn parse(text: &str) -> Result<Terminal, Error> {
+        match text.split_once('/') {
+            Some((session, block)) => Ok(Terminal::Rex {
+                session: session.to_owned(),
+                block: block.to_owned(),
+            }),
+            None => Err(invalid(format!("not an address: {text}"))),
+        }
+    }
+
+    /// A saved Rex connection with an address nobody listens on.
+    fn connection(write: bool) -> SavedConnection {
+        SavedConnection {
+            kind: SavedKind::Rex,
+            address: "unix:///tmp/dgr-term-test.sock".to_owned(),
+            ssh_config: None,
+            ssh_identity: None,
+            write,
+        }
+    }
+
+    /// The backend of a saved connection.
+    fn chosen(write: bool) -> Chosen {
+        let mut saved = Saved::default();
+        saved.save("lab", connection(write)).unwrap();
+        choose(None, SshFlags::default(), None, &saved)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The flag wins over the variable, the variable over the saved current one, and nothing named means `None`.
+    // TEST:term[a_command_takes_its_backend_from_the_flag_then_the_variable_then_the_saved_one]
+    #[test]
+    fn a_command_takes_its_backend_from_the_flag_then_the_variable_then_the_saved_one() {
+        let mut saved = Saved::default();
+        assert_eq!(
+            choose(None, SshFlags::default(), None, &saved).unwrap(),
+            None
+        );
+        saved.save("current", connection(false)).unwrap();
+        let mut other = connection(true);
+        other.address = "unix:///tmp/dgr-term-other.sock".to_owned();
+        saved.save("other", other).unwrap();
+        saved.select("current").unwrap();
+        // The saved current connection.
+        let chosen = choose(None, SshFlags::default(), None, &saved)
+            .unwrap()
+            .unwrap();
+        assert_eq!(chosen.connection.as_deref(), Some("current"));
+        assert!(!chosen.writable);
+        // The variable beats it; an empty variable is as if it were not set.
+        let chosen = choose(None, SshFlags::default(), Some("other"), &saved)
+            .unwrap()
+            .unwrap();
+        assert_eq!(chosen.connection.as_deref(), Some("other"));
+        assert!(chosen.writable);
+        let chosen = choose(None, SshFlags::default(), Some(""), &saved)
+            .unwrap()
+            .unwrap();
+        assert_eq!(chosen.connection.as_deref(), Some("current"));
+        // A flag beats both, and an address typed on the command line is the person's own choice.
+        let typed =
+            Source::Rex(crate::source::parse_rex("unix:///tmp/dgr-term-flag.sock").unwrap());
+        let chosen = choose(Some(typed), SshFlags::default(), Some("other"), &saved)
+            .unwrap()
+            .unwrap();
+        assert_eq!(chosen.connection, None);
+        assert!(chosen.writable);
+        assert!(chosen.key.starts_with("rex:unix:"), "{}", chosen.key);
+        // A name that was never saved is an error the person can fix.
+        let error = choose(None, SshFlags::default(), Some("nope"), &saved).unwrap_err();
+        assert_eq!(exit_code(&error), 2);
+        assert!(error.message.contains("nope"), "{error}");
+    }
+
+    /// A stub or a world file has no terminals, and the error says what to use instead.
+    // TEST:term[a_stub_has_no_terminals]
+    #[test]
+    fn a_stub_has_no_terminals() {
+        let error = choose(
+            Some(Source::Stub(crate::source::Stub::Herdr)),
+            SshFlags::default(),
+            None,
+            &Saved::default(),
+        )
+        .unwrap_err();
+        assert_eq!(exit_code(&error), 2);
+        assert!(error.message.contains("--socket or --rex"), "{error}");
+    }
+
+    /// Without any backend the error names the three ways to choose one, and the exit status is 2.
+    // TEST:term[a_terminal_command_with_no_backend_is_refused]
+    #[test]
+    fn a_terminal_command_with_no_backend_is_refused() {
+        let error = no_backend();
+        assert_eq!(exit_code(&error), 2);
+        for word in ["--socket", "--rex", "DGR_BACKEND", "dgr use"] {
+            assert!(error.message.contains(word), "{word}: {error}");
+        }
+    }
+
+    /// What the person typed becomes a command: addresses are read by the backend, labels and sizes are checked.
+    // TEST:term[a_request_becomes_a_command, a_bad_request_asks_for_a_change]
+    #[test]
+    fn a_request_becomes_a_command() {
+        let run = Request::Run {
+            argv: vec!["sleep".into(), "9".into()],
+            cwd: Some("/work".into()),
+            labels: vec!["a=b".into(), "empty=".into()],
+            keep: true,
+            size: Some("90x25".into()),
+        };
+        let Command::Run { options } = run.to_command(&parse).unwrap() else {
+            panic!("a run request is a run command");
+        };
+        assert_eq!(options.argv, ["sleep", "9"]);
+        assert_eq!(options.cwd.as_deref(), Some("/work"));
+        assert_eq!(
+            options.labels,
+            [("a".into(), "b".into()), ("empty".into(), String::new())]
+        );
+        assert!(options.keep);
+        assert_eq!(options.size.map(|s| (s.cols, s.rows)), Some((90, 25)));
+        let kill = Request::Kill {
+            terminal: "s/b".into(),
+        };
+        assert_eq!(kill.to_command(&parse).unwrap().name(), CommandName::Kill);
+        let keys = Request::Keys {
+            terminal: "s/b".into(),
+            keys: vec!["ctrl+c".into(), "enter".into()],
+        };
+        let Command::Keys { keys, .. } = keys.to_command(&parse).unwrap() else {
+            panic!("a keys request is a keys command");
+        };
+        assert_eq!(keys.len(), 2);
+    }
+
+    /// A bad address, label, size or key is an error the person must change, never a guess.
+    // TEST:term[a_request_becomes_a_command, a_bad_request_asks_for_a_change]
+    #[test]
+    fn a_bad_request_asks_for_a_change() {
+        let bad = |request: Request| {
+            let error = request.to_command(&parse).unwrap_err();
+            assert_eq!(exit_code(&error), 2, "{error}");
+        };
+        bad(Request::Get {
+            terminal: "nowhere".into(),
+        });
+        bad(Request::Label {
+            terminal: "s/b".into(),
+            labels: vec!["no-equals-sign".into()],
+        });
+        bad(Request::Label {
+            terminal: "s/b".into(),
+            labels: Vec::new(),
+        });
+        bad(Request::Keys {
+            terminal: "s/b".into(),
+            keys: Vec::new(),
+        });
+        bad(Request::Keys {
+            terminal: "s/b".into(),
+            keys: vec!["not-a-real-key".into()],
+        });
+        bad(Request::Run {
+            argv: Vec::new(),
+            cwd: None,
+            labels: Vec::new(),
+            keep: false,
+            size: Some("wide".into()),
+        });
+    }
+
+    /// A saved connection allows reading at once and changing only after it was saved with `--write`.
+    // TEST:term[a_saved_connection_is_read_only_until_it_is_saved_with_write]
+    #[test]
+    fn a_saved_connection_is_read_only_until_it_is_saved_with_write() {
+        let made = Made::default();
+        let kill = Command::Kill {
+            terminal: parse("s/b").unwrap(),
+        };
+        assert!(allow(&chosen(false), None, &Command::Ls, false, &made).is_ok());
+        let error = allow(&chosen(false), None, &kill, true, &made).unwrap_err();
+        assert_eq!(exit_code(&error), 2);
+        assert!(error.message.contains("dgr use lab --write"), "{error}");
+        // Even a start is a change: a read-only connection does not start terminals either.
+        let run = Command::Run {
+            options: dogr_shell::live::StartOptions::new(),
+        };
+        assert!(allow(&chosen(false), None, &run, false, &made).is_err());
+        assert!(allow(&chosen(true), None, &run, false, &made).is_ok());
+    }
+
+    /// A change goes only to a terminal this tool made, unless `--force` says otherwise.
+    // TEST:term[a_change_needs_a_terminal_this_tool_made]
+    #[test]
+    fn a_change_needs_a_terminal_this_tool_made() {
+        let chosen = chosen(true);
+        let terminal = parse("s/b").unwrap();
+        let kill = Command::Kill {
+            terminal: terminal.clone(),
+        };
+        let mut made = Made::default();
+        let error = allow(&chosen, None, &kill, false, &made).unwrap_err();
+        assert_eq!(exit_code(&error), 2);
+        assert!(error.message.contains("--force"), "{error}");
+        assert!(allow(&chosen, None, &kill, true, &made).is_ok());
+        made.record(&chosen.key, &terminal.to_string(), 1);
+        assert!(allow(&chosen, None, &kill, false, &made).is_ok());
+        // The list of made terminals is per backend: the same address on another one is not ours.
+        let mut elsewhere = chosen.clone();
+        elsewhere.key = "rex:unix:/tmp/other".to_owned();
+        assert!(allow(&elsewhere, None, &kill, false, &made).is_err());
+        // Reading a terminal that is not ours is fine.
+        let get = Command::Get { terminal };
+        assert!(allow(&elsewhere, None, &get, false, &made).is_ok());
+    }
+
+    /// herdr-core hands out an id again after a restart: the label put on the terminal decides, not the id alone.
+    // TEST:term[a_reused_id_is_not_taken_for_ours]
+    #[test]
+    fn a_reused_id_is_not_taken_for_ours() {
+        let chosen = chosen(true);
+        let terminal = parse("s/b").unwrap();
+        let kill = Command::Kill {
+            terminal: terminal.clone(),
+        };
+        let mut made = Made::default();
+        made.record(&chosen.key, &terminal.to_string(), 1);
+        let marked = |_: &Terminal| Ok(Some(MADE_LABEL.1.to_owned()));
+        let unmarked = |_: &Terminal| Ok(None);
+        let other_mark = |_: &Terminal| Ok(Some("0".to_owned()));
+        let gone = |_: &Terminal| Err(Error::new(ErrorKind::NotFound, "no such terminal"));
+        let broken = |_: &Terminal| Err(Error::new(ErrorKind::Transport, "link down"));
+        assert!(allow(&chosen, Some(&marked), &kill, false, &made).is_ok());
+        assert!(allow(&chosen, Some(&unmarked), &kill, false, &made).is_err());
+        assert!(allow(&chosen, Some(&other_mark), &kill, false, &made).is_err());
+        // `--force` skips the label; a terminal that is gone is left to the command, which says so itself.
+        assert!(allow(&chosen, Some(&unmarked), &kill, true, &made).is_ok());
+        assert!(allow(&chosen, Some(&gone), &kill, false, &made).is_ok());
+        // A link that fails is the person's to see, not a silent yes.
+        let error = allow(&chosen, Some(&broken), &kill, false, &made).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Transport);
+    }
+
+    /// 2 when the request must change, 3 when the backend cannot do it, 1 for everything else.
+    // TEST:term[exit_statuses_follow_the_error]
+    #[test]
+    fn exit_statuses_follow_the_error() {
+        assert_eq!(exit_code(&invalid("x")), 2);
+        assert_eq!(exit_code(&Error::new(ErrorKind::Unsupported, "x")), 3);
+        assert_eq!(exit_code(&Error::new(ErrorKind::Transport, "x")), 1);
+        assert_eq!(exit_code(&Error::new(ErrorKind::NotFound, "x")), 1);
+    }
+}

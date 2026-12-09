@@ -1,0 +1,198 @@
+//! Runs the real `dgr` binary for the terminal commands and `use`, with a scratch configuration folder each. No
+//! backend is started here: what needs one is in `live_terminals.rs`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// A fresh configuration folder for one test.
+fn config(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cli-terminals-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Runs the tool with a configuration folder, and without a backend chosen by the environment.
+fn run(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_dgr"))
+        .args(args)
+        .env("DGR_CONFIG_DIR", dir)
+        .env_remove("DGR_BACKEND")
+        .output()
+        .expect("the tool starts")
+}
+
+/// The standard output as one JSON value (piped output is JSON).
+fn json(output: &Output) -> serde_json::Value {
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("one JSON value")
+}
+
+/// The standard error as text.
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// A terminal command with no backend chosen is refused with status 2 and a message that says how to choose one.
+// TEST:cli_terminals[a_terminal_command_with_no_backend_is_refused]
+#[test]
+fn a_terminal_command_with_no_backend_is_refused() {
+    let dir = config("none");
+    for args in [&["ls"][..], &["get", "t1"], &["run"], &["kill", "t1"]] {
+        let output = run(&dir, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let text = stderr(&output);
+        assert!(
+            text.contains("--socket") && text.contains("DGR_BACKEND"),
+            "{text}"
+        );
+        assert!(output.stdout.is_empty(), "no envelope before a connection");
+    }
+}
+
+/// A stub or a world file is data: terminal commands refuse it and say what to use.
+// TEST:cli_terminals[a_stub_has_no_terminals]
+#[test]
+fn a_stub_has_no_terminals() {
+    let dir = config("stub");
+    let output = run(&dir, &["--stub", "rex", "ls"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("--socket or --rex"));
+}
+
+/// Bad arguments are refused before anything connects: status 2.
+// TEST:cli_terminals[bad_arguments_exit_with_2]
+#[test]
+fn bad_arguments_exit_with_2() {
+    let dir = config("bad");
+    // clap's own refusals (a missing argument) are status 2 as well.
+    assert_eq!(run(&dir, &["label", "t1"]).status.code(), Some(2));
+    assert_eq!(run(&dir, &["keys", "t1"]).status.code(), Some(2));
+    assert_eq!(run(&dir, &["send", "t1"]).status.code(), Some(2));
+    assert_eq!(run(&dir, &["frobnicate"]).status.code(), Some(2));
+}
+
+/// A connection is saved, listed, made current, given write permission and forgotten.
+// TEST:cli_terminals[a_connection_is_saved_selected_and_forgotten]
+#[test]
+fn a_connection_is_saved_selected_and_forgotten() {
+    let dir = config("saved");
+    let list = json(&run(&dir, &["use", "--list"]));
+    assert_eq!(list["schema"], "dgr.connections/1");
+    assert!(list["current"].is_null());
+    assert_eq!(list["connections"].as_object().unwrap().len(), 0);
+
+    let saved = json(&run(
+        &dir,
+        &["use", "lab", "--rex", "unix:///tmp/dgr-cli-lab.sock"],
+    ));
+    assert_eq!(saved["current"], "lab");
+    assert_eq!(saved["connections"]["lab"]["kind"], "rex");
+    assert_eq!(saved["connections"]["lab"]["write"], false);
+    assert_eq!(
+        saved["connections"]["lab"]["address"],
+        "unix:///tmp/dgr-cli-lab.sock"
+    );
+
+    let second = json(&run(
+        &dir,
+        &["use", "core", "--socket", "/tmp/dgr-cli.sock"],
+    ));
+    assert_eq!(second["current"], "core");
+    assert_eq!(second["connections"]["core"]["kind"], "socket");
+
+    // Selecting by name, and changing the permission without the address.
+    assert_eq!(json(&run(&dir, &["use", "lab"]))["current"], "lab");
+    let allowed = json(&run(&dir, &["use", "lab", "--write"]));
+    assert_eq!(allowed["connections"]["lab"]["write"], true);
+    assert_eq!(allowed["connections"]["core"]["write"], false);
+
+    // `--redact` leaves the addresses out.
+    let redacted = json(&run(&dir, &["use", "--list", "--redact"]));
+    assert!(redacted["connections"]["lab"].get("address").is_none());
+
+    let forgotten = json(&run(&dir, &["use", "lab", "--forget"]));
+    assert!(forgotten["connections"].get("lab").is_none());
+    assert!(forgotten["current"].is_null());
+    // The file is private: it names hosts.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains("connections")
+            })
+            .expect("the connections file is in the folder");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{file:?} is {mode:o}");
+    }
+}
+
+/// `use` refuses what does not make sense, with status 2 and a message that lists the forms.
+// TEST:cli_terminals[use_refuses_what_does_not_make_sense]
+#[test]
+fn use_refuses_what_does_not_make_sense() {
+    let dir = config("use-bad");
+    let refused = |args: &[&str]| {
+        let output = run(&dir, args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        stderr(&output)
+    };
+    // An address with no name, a name that was never saved, a bad name, a relative socket and a stub.
+    refused(&["use", "--rex", "unix:///tmp/x.sock"]);
+    assert!(refused(&["use", "ghost"]).contains("ghost"));
+    refused(&["use", "bad name", "--rex", "unix:///tmp/x.sock"]);
+    refused(&["use", "rel", "--socket", "relative.sock"]);
+    refused(&["use", "stub", "--stub", "rex"]);
+    refused(&["use", "ghost", "--forget"]);
+    refused(&["use", "ghost", "--write"]);
+    // Both address kinds at once.
+    refused(&[
+        "use",
+        "both",
+        "--socket",
+        "/tmp/a.sock",
+        "--rex",
+        "unix:///tmp/b.sock",
+    ]);
+}
+
+/// A showing command follows the saved connection; a source flag still wins, and so does a named stub.
+// TEST:cli_terminals[a_showing_command_follows_the_saved_connection]
+#[test]
+fn a_showing_command_follows_the_saved_connection() {
+    let dir = config("follow");
+    // Nothing saved: the stub of herdr answers, so a first try needs no setup.
+    assert_eq!(json(&run(&dir, &["info"]))["kind"], "herdr");
+    run(
+        &dir,
+        &["use", "lab", "--rex", "unix:///tmp/dgr-cli-nobody.sock"],
+    );
+    // Now `info` goes to the saved Rex, which is not running: a failure, not the stub.
+    let output = run(&dir, &["info"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    // The environment variable beats the saved current connection and a name that does not exist is refused.
+    let named = Command::new(env!("CARGO_BIN_EXE_dgr"))
+        .args(["info"])
+        .env("DGR_CONFIG_DIR", &dir)
+        .env("DGR_BACKEND", "ghost")
+        .output()
+        .unwrap();
+    assert_eq!(named.status.code(), Some(2));
+    // A flag beats the saved connection.
+    assert_eq!(json(&run(&dir, &["info", "--stub", "rex"]))["kind"], "rex");
+}

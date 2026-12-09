@@ -6,6 +6,12 @@ use std::process::{Command, Output};
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_dgr"))
         .args(args)
+        // An empty configuration folder: the saved connections of whoever runs the tests must not change the result.
+        .env(
+            "DGR_CONFIG_DIR",
+            concat!(env!("CARGO_TARGET_TMPDIR"), "/cli-empty-config"),
+        )
+        .env_remove("DGR_BACKEND")
         .output()
         .expect("the tool starts")
 }

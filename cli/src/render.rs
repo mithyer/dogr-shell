@@ -2,6 +2,9 @@
 
 use std::fmt::Write as _;
 
+use dogr_shell::commands::{CommandName, Reply, TerminalEntry};
+
+use crate::saved::{Saved, SavedKind};
 use dogr_shell::{
     ActivityState, BackendInfo, Capability, CapabilityScope, LinkState, Machine, Origin, Pane,
     RouteKind, SizeOwner, Tab, Workspace, World,
@@ -126,8 +129,10 @@ fn tab_lines(out: &mut String, t: &Tab) {
     }
 }
 
-/// Writes one pane on one line, indented by `indent` spaces.
-fn pane_line(out: &mut String, p: &Pane, indent: usize) {
+/// The facts of one pane on one line, each with a leading space: its state, size, program, folder and title.
+///
+/// * `p` - the pane.
+fn pane_summary(p: &Pane) -> String {
     let state = match p.activity.state {
         ActivityState::Idle => "idle",
         ActivityState::Working => "working",
@@ -161,11 +166,156 @@ fn pane_line(out: &mut String, p: &Pane, indent: usize) {
         .as_deref()
         .map(|x| format!(" title={x:?}"))
         .unwrap_or_default();
+    format!(" {state}{failed}{size}{owner}{program}{cwd}{title}")
+}
+
+/// Writes one pane on one line, indented by `indent` spaces.
+fn pane_line(out: &mut String, p: &Pane, indent: usize) {
     let _ = writeln!(
         out,
-        "{:indent$}pane {} {state}{failed}{size}{owner}{program}{cwd}{title}",
-        "", p.id.0.native
+        "{:indent$}pane {}{}",
+        "",
+        p.id.0.native,
+        pane_summary(p)
     );
+}
+
+/// Renders the answer of `ls`: one line per terminal, starting with the address that every other command accepts.
+///
+/// * `entries` - the terminals.
+///
+/// Returns text that ends with a newline (`no terminals` when the list is empty). It shows the user's own folders and
+/// titles unless the entries were redacted.
+// TEST:render[terminals_are_listed_one_per_line]
+pub fn terminals_table(entries: &[TerminalEntry]) -> String {
+    if entries.is_empty() {
+        return "no terminals\n".to_owned();
+    }
+    let width = entries.iter().map(|e| e.text.len()).max().unwrap_or(0);
+    let mut out = String::new();
+    for entry in entries {
+        let name = entry
+            .pane
+            .name
+            .as_deref()
+            .map(|n| format!(" name={n:?}"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "{:<width$}{}{name}",
+            entry.text,
+            pane_summary(&entry.pane)
+        );
+    }
+    out
+}
+
+/// Renders the answer of `get`: the address, then one line for each fact.
+///
+/// * `entry` - the terminal.
+///
+/// Returns text that ends with a newline.
+// TEST:render[a_terminal_is_shown_fact_by_fact]
+pub fn entry_table(entry: &TerminalEntry) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "terminal     {}", entry.text);
+    if let Some(name) = &entry.pane.name {
+        let _ = writeln!(out, "name         {name}");
+    }
+    let _ = writeln!(out, "status      {}", pane_summary(&entry.pane));
+    for (key, value) in &entry.pane.labels {
+        let _ = writeln!(out, "label        {key}={value}");
+    }
+    out
+}
+
+/// Renders what a command answered, for a person at a terminal.
+///
+/// * `reply` - the answer.
+///
+/// Returns text that ends with a newline: the list or the facts for `ls` and `get`, the new terminal's address for
+/// `run`, and `done` for a command with nothing to return.
+// TEST:render[a_reply_is_shown_for_a_person]
+pub fn reply_table(reply: &Reply) -> String {
+    match reply {
+        Reply::Ls(entries) => terminals_table(entries),
+        Reply::Get(entry) => entry_table(entry),
+        Reply::Run(terminal) => format!("{terminal}\n"),
+        _ => "done\n".to_owned(),
+    }
+}
+
+/// Renders the commands a connection supports, as one line.
+///
+/// * `commands` - the names.
+///
+/// Returns text that ends with a newline.
+pub fn commands_line(commands: &[CommandName]) -> String {
+    let names: Vec<&str> = commands.iter().map(|c| c.as_str()).collect();
+    format!("commands     {}\n", names.join(" "))
+}
+
+/// The saved connections as JSON: which one is current, and each one's kind, permission and (unless redacted) address.
+///
+/// * `saved` - the saved connections.
+/// * `redact` - leave the addresses out so the output can be shared.
+// TEST:render[connections_are_shown_with_a_star_on_the_current_one]
+pub fn connections_value(saved: &Saved, redact: bool) -> serde_json::Value {
+    let connections: serde_json::Map<String, serde_json::Value> = saved
+        .connections
+        .iter()
+        .map(|(name, connection)| {
+            let mut value =
+                serde_json::json!({ "kind": connection.kind, "write": connection.write });
+            if !redact {
+                value["address"] = serde_json::json!(connection.address);
+            }
+            (name.clone(), value)
+        })
+        .collect();
+    serde_json::json!({
+        "schema": "dgr.connections/1",
+        "current": saved.current,
+        "connections": connections,
+    })
+}
+
+/// The saved connections for a person: one line each, the current one marked with a star.
+///
+/// * `saved` - the saved connections.
+/// * `redact` - leave the addresses out.
+///
+/// Returns text that ends with a newline (`no saved connections` when there are none).
+// TEST:render[connections_are_shown_with_a_star_on_the_current_one]
+pub fn connections_table(saved: &Saved, redact: bool) -> String {
+    if saved.connections.is_empty() {
+        return "no saved connections\n".to_owned();
+    }
+    let width = saved.connections.keys().map(String::len).max().unwrap_or(0);
+    let mut out = String::new();
+    for (name, connection) in &saved.connections {
+        let star = if saved.current.as_deref() == Some(name.as_str()) {
+            '*'
+        } else {
+            ' '
+        };
+        let kind = match connection.kind {
+            SavedKind::Socket => "socket",
+            SavedKind::Rex => "rex",
+        };
+        let write = if connection.write {
+            "write"
+        } else {
+            "read-only"
+        };
+        let address = if redact {
+            ""
+        } else {
+            connection.address.as_str()
+        };
+        let _ = writeln!(out, "{star} {name:<width$}  {kind:<6} {write:<9} {address}");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -194,5 +344,94 @@ mod tests {
         assert!(text.contains("unplaced"));
         assert!(text.contains("pane t9 done"));
         assert!(text.contains("(failed)"));
+    }
+
+    /// A pane for the terminal tables.
+    fn entry(text: &str, name: &str) -> TerminalEntry {
+        let mut pane = samples::herdr_like().machines[0].workspaces[0].tabs[0].panes[0].clone();
+        pane.name = Some(name.to_owned());
+        pane.labels.insert("dgr.made".to_owned(), "1".to_owned());
+        let mut entry =
+            TerminalEntry::new(dogr_shell::live::Terminal::Herdr(pane.id.clone()), pane);
+        entry.text = text.to_owned();
+        entry
+    }
+
+    /// `ls` shows one line per terminal with the address first, and says so when there is none.
+    // TEST:render[terminals_are_listed_one_per_line]
+    #[test]
+    fn terminals_are_listed_one_per_line() {
+        assert_eq!(terminals_table(&[]), "no terminals\n");
+        let text = terminals_table(&[entry("herdr:t1", "a"), entry("rex:s/b-long", "b")]);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("herdr:t1     idle"), "{}", lines[0]);
+        assert!(lines[1].starts_with("rex:s/b-long idle"), "{}", lines[1]);
+        assert!(lines[0].ends_with("name=\"a\""), "{}", lines[0]);
+    }
+
+    /// `get` shows the address, the name, the status and each label.
+    // TEST:render[a_terminal_is_shown_fact_by_fact]
+    #[test]
+    fn a_terminal_is_shown_fact_by_fact() {
+        let text = entry_table(&entry("herdr:t1", "build"));
+        assert!(text.contains("terminal     herdr:t1\n"));
+        assert!(text.contains("name         build\n"));
+        assert!(text.contains("label        dgr.made=1\n"));
+    }
+
+    /// Each kind of answer has a plain form: the list, the facts, the new address, or `done`.
+    // TEST:render[a_reply_is_shown_for_a_person]
+    #[test]
+    fn a_reply_is_shown_for_a_person() {
+        let terminal = dogr_shell::live::Terminal::Rex {
+            session: "s".into(),
+            block: "b".into(),
+        };
+        assert_eq!(reply_table(&Reply::Run(terminal)), "rex:s/b\n");
+        assert_eq!(reply_table(&Reply::Kill), "done\n");
+        assert_eq!(reply_table(&Reply::Ls(Vec::new())), "no terminals\n");
+        assert_eq!(
+            commands_line(&[CommandName::Ls, CommandName::Kill]),
+            "commands     ls kill\n"
+        );
+    }
+
+    /// The current connection has a star; a redacted list has no addresses; `write` and `read-only` are shown.
+    // TEST:render[connections_are_shown_with_a_star_on_the_current_one]
+    #[test]
+    fn connections_are_shown_with_a_star_on_the_current_one() {
+        use crate::saved::SavedConnection;
+        let mut saved = Saved::default();
+        let make = |address: &str, write: bool| SavedConnection {
+            kind: SavedKind::Rex,
+            address: address.to_owned(),
+            ssh_config: None,
+            ssh_identity: None,
+            write,
+        };
+        assert_eq!(connections_table(&saved, false), "no saved connections\n");
+        saved.save("a", make("/tmp/a.sock", false)).unwrap();
+        saved.save("lab", make("ssh://me@box", true)).unwrap();
+        saved.select("a").unwrap();
+        let text = connections_table(&saved, false);
+        assert!(
+            text.contains("* a    rex    read-only /tmp/a.sock"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  lab  rex    write     ssh://me@box"),
+            "{text}"
+        );
+        let redacted = connections_table(&saved, true);
+        assert!(!redacted.contains("box") && !redacted.contains("a.sock"));
+        let value = connections_value(&saved, true);
+        assert_eq!(value["current"], "a");
+        assert_eq!(value["connections"]["lab"]["write"], true);
+        assert!(value["connections"]["lab"].get("address").is_none());
+        assert_eq!(
+            connections_value(&saved, false)["connections"]["a"]["address"],
+            "/tmp/a.sock"
+        );
     }
 }
