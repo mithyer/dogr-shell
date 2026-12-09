@@ -164,6 +164,30 @@ fn a_rex_terminal_is_started_and_stopped_through_live() {
     );
 }
 
+/// Closing one block sends `block.close` with the session and the block, and never `session.destroy`.
+// TEST:live_start[a_rex_block_is_closed_without_ending_its_session]
+#[test]
+fn a_rex_block_is_closed_without_ending_its_session() {
+    let (conn, fake) = open_with(
+        |method, payload| {
+            if method == "block.close" {
+                assert_eq!(
+                    payload,
+                    &json!({"session_id": "session-1", "block_id": "block-2"})
+                );
+            }
+            Answer::Ok(json!({}))
+        },
+        dogr_shell::Limits::default(),
+    );
+    let live = RexLive::new(conn, connection_id());
+    live.close_block("session-1", "block-2", quick()).unwrap();
+    live.close();
+    let methods = fake.methods();
+    assert!(methods.iter().any(|m| m == "block.close"));
+    assert!(methods.iter().all(|m| m != "session.destroy"));
+}
+
 /// A field Rex cannot apply, or a machine of another connection, fails the start before any call.
 // TEST:live_start[a_start_with_a_field_the_backend_cannot_honor_is_refused]
 #[test]

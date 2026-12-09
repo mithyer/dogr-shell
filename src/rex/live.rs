@@ -83,6 +83,33 @@ impl RexLive {
     pub fn connection(&self) -> &RexConnection {
         &self.connection
     }
+
+    /// Closes one terminal block and leaves its session, and the session's other blocks, alone.
+    ///
+    /// [`Live::stop`] ends the whole session, which is right for a terminal that [`Live::start`] made (that session
+    /// holds nothing else) but not for a block that sits among others in a session a person made.
+    ///
+    /// # Parameters
+    /// - `session`: the session that holds the block.
+    /// - `block`: the block to close.
+    /// - `call`: deadline and cancellation; the call is a changing one, whatever the options say.
+    ///
+    /// # Errors
+    /// `NotFound` for an unknown session or block, `Transport`, `Timeout`, `OutcomeUnknown` (the block may be closed).
+    // TEST:live_start[a_rex_block_is_closed_without_ending_its_session]
+    pub fn close_block(&self, session: &str, block: &str, call: CallOptions) -> Result<(), Error> {
+        self.connection
+            .session_call(
+                session,
+                "block.close",
+                json!({ "session_id": session, "block_id": block }),
+                CallOptions {
+                    mutating: true,
+                    ..call
+                },
+            )
+            .map(|_| ())
+    }
 }
 
 /// Reads a text field of a reply that must have it.
