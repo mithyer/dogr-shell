@@ -33,4 +33,4 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 # `bench` is the command-line tool of design decision D1; the library never depends on it.
 [workspace]
 resolver = "3"
-members = ["bench"]
+members = ["cli"]

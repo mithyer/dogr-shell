@@ -1,10 +1,10 @@
-//! Runs the real `dogr-shell-bench` binary. Its output is piped here, so it is JSON (design section 11).
+//! Runs the real `dgr` binary. Its output is piped here, so it is JSON (design section 11).
 
 use std::process::{Command, Output};
 
 /// Runs the tool with arguments and returns what it did.
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_dogr-shell-bench"))
+    Command::new(env!("CARGO_BIN_EXE_dgr"))
         .args(args)
         .output()
         .expect("the tool starts")
@@ -71,5 +71,39 @@ fn bad_fixture_fails_cleanly() {
     let broken = run(&["world", "--fixture", source]);
     assert!(!broken.status.success());
     let stderr = String::from_utf8_lossy(&broken.stderr);
-    assert!(stderr.starts_with("error: ") && !stderr.contains("dogr-shell-bench"));
+    assert!(stderr.starts_with("error: ") && !stderr.contains("dgr"));
+}
+
+/// Two sources at once are refused before anything is opened.
+// TEST:cli[two_sources_are_refused]
+#[test]
+fn two_sources_are_refused() {
+    let both = run(&["world", "--stub", "rex", "--socket", "/tmp/x.sock"]);
+    assert!(!both.status.success());
+    assert!(both.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&both.stderr).contains("choose one source"));
+}
+
+/// A socket path must be absolute, and a Rex address must be one of the three forms.
+// TEST:cli[bad_addresses_are_refused]
+#[test]
+fn bad_addresses_are_refused() {
+    for args in [
+        ["world", "--socket", "relative.sock"],
+        ["world", "--rex", "box.example"],
+    ] {
+        let output = run(&args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).starts_with("error: "));
+    }
+}
+
+/// `watch` on data prints its one world as one line and ends.
+// TEST:cli[watch_of_data_prints_one_line]
+#[test]
+fn watch_of_data_prints_one_line() {
+    let value = json(&run(&["watch", "--stub", "rex"]));
+    assert_eq!(value["schema"], "dogr-shell.world/1");
+    assert_eq!(value["backend"]["kind"], "rex");
 }
