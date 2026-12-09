@@ -14,8 +14,12 @@ with live sources (`--socket`, `--rex`), and the benchmark (`dgr bench run` and 
 and Rex with the same scenarios. The library side of Milestone 5 is built too: the small `live::Live` trait (the calls both
 backends share: show the world, start a terminal, attach, stop, close; implemented by `herdr::HerdrLive` and
 `rex::RexLive`), closing one Rex block without ending its session, and the Rex layout calls (split, move, swap, resize a
-border, new window). Dogr Desktop uses both backends through them. The remaining benchmark scenarios (Milestone 6) are
-not built. A stable API and releases do not exist yet. Until the first tag the API may change at any time.
+border, new window). Dogr Desktop uses both backends through them. The first phase of the terminal commands (design D30)
+is built too: `dgr ls`, `get`, `run`, `kill`, `rm`, `label`, `keep`, `send`, `keys` and `interrupt` work on either
+backend through one library trait (`terminals::Terminals`), `dgr use` saves connections, and `dgr scratch` starts a
+backend that is not yours to try them on. Reading a terminal's screen and waiting (`read`, `wait`) are not built. The
+remaining benchmark scenarios (Milestone 6) are not built. A stable API and releases do not exist yet. Until the first tag
+the API may change at any time.
 
 ## Scope
 
@@ -29,7 +33,7 @@ not built. A stable API and releases do not exist yet. Until the first tag the A
 |---|---|---|
 | Inside Dogr Desktop | A path dependency on the `dogr-shell/` submodule. | Built; Dogr Desktop runs on the library's types and offers herdr-core or Rex when a machine is added. |
 | As a library in your own program | A git dependency with a release tag, `dogr-shell = { git = "https://github.com/mithyer/dogr-shell", tag = "vX.Y.Z" }`. Not on crates.io yet (`publish = false`; see the design, D20). | No tag exists yet. |
-| As a command-line tool | One program, `dgr`, to look at a backend's world (`info`, `world`, `watch`) and to measure backends against each other (`bench`). | Built (`cargo run -p dogr-shell-cli -- ...`). Sources: built-in synthetic worlds, a saved world file, a running herdr-core or a running Rex (also over SSH). |
+| As a command-line tool | One program, `dgr`, to look at a backend's world (`info`, `world`, `watch`), to work on its terminals (`ls`, `run`, `send`, `keys` and so on), and to measure backends against each other (`bench`). | Built (`cargo run -p dogr-shell-cli -- ...`). Sources: built-in synthetic worlds, a saved world file, a running herdr-core or a running Rex (also over SSH), or a connection saved with `dgr use`. |
 
 Cargo features: `herdr` (the herdr-core adapter) and `rex` (the Rex adapter; it brings in `tungstenite` for the WebSocket framing), both on by default.
 
@@ -46,11 +50,39 @@ calls of herdr-core and of Rex it makes. The facts are from the code (`src/herdr
 | `dgr info` | Which backend, its version, and what it can do (the capabilities a client decides by). | No |
 | `dgr world` | One snapshot of the world: machines, workspaces, tabs, panes. A table on a terminal, JSON when piped. | No |
 | `dgr watch` | The world again at every change, one JSON object per line, until the backend goes away. | No |
+| `dgr ls` | The terminals of the backend, one per line, each with the address every other command accepts. | No |
+| `dgr get <address>` | One terminal: its address, title, folder, program and state. | No |
+| `dgr run [-- program args]` | Starts a terminal (a program, or the machine's own shell) and prints its address. `--cwd`, `--label key=value`, `--keep` and `--size COLSxROWS` are accepted where the backend can do them. | Yes: one new terminal. Needs a connection that allows changes. |
+| `dgr kill <address>` / `dgr rm <address>` | Ends the program of a terminal this tool made / removes what is left of it. | Yes, only terminals this tool made |
+| `dgr label <address> key=value...` / `dgr keep <address> [--off]` | Sets labels (`key=` removes one) / chooses whether a terminal whose program is lost gets a shell instead of closing. | Yes, only terminals this tool made |
+| `dgr send <address> <text>` / `dgr keys <address> <key>...` / `dgr interrupt <address>` | Pastes text and presses Enter after it (`--no-enter` leaves it out, on Rex only: herdr-core pastes and presses Enter in one call) / presses keys such as `ctrl+c` or `up enter` / presses `ctrl+c`. | Yes, only terminals this tool made |
+| `dgr use <name>` | Saves a connection under a name (with `--socket` or `--rex`), makes it current, lists (`--list`) or forgets (`--forget`) them. `--write` allows the commands that change terminals. | No backend contact; writes `connections.json` in the tool's own folder |
+| `dgr scratch start herdr\|rex` / `list` / `stop [id]` | Starts a backend of its own in `/tmp/dgr-s...` that keeps running after the command ends, lists those, and stops one with its folder. `--use NAME` saves a connection to it and makes it current. | Only its own instances |
 | `dgr bench run <scenario>` | Measures one scenario and prints JSON Lines (a short summary goes to standard error). | Yes: starts and ends one terminal. It does so on a scratch instance it makes itself, unless `--allow-attach` is given. |
 | `dgr bench compare a.jsonl b.jsonl` | Compares two record files; exit status 2 when they were measured differently (`--force` compares anyway). | No (reads files) |
 
 Options of every command: `--json` (also the default when the output is not a terminal) and `--redact` (replaces names,
-folders, titles, hosts and ids with placeholders, so the output can be shared).
+folders, titles, hosts and ids with placeholders, so the output can be shared; for the terminal commands it covers `ls`
+and `get`).
+
+**Terminal commands, safety.** A command that changes a terminal acts only on a terminal this tool made (it keeps a list in
+`made.json`, next to `connections.json`, under `$DGR_CONFIG_DIR`, `$XDG_CONFIG_HOME/dgr` or `$HOME/.config/dgr`); `--force`
+on the command allows one that it did not make. A connection saved with `dgr use` is read-only until it was saved with
+`--write`; an address given with `--socket` or `--rex` on the command line is the person's explicit choice and needs no
+`--write`. The result of every terminal command is one JSON object that names the backend, so the output reads the same
+on herdr-core and on Rex. Exit status: 0 done, 1 the backend or the connection failed, 2 the request is wrong (including a
+refused change), 3 the backend does not support it.
+
+A first try on a backend that is not yours (the programs come from `--hc` / `--rex-program` or from `DOGR_SHELL_HC` /
+`DOGR_SHELL_REX`):
+
+```text
+dgr scratch start herdr --use lab    # a herdr-core of its own in /tmp/dgr-s..., saved as the current connection `lab`
+dgr run                              # starts its shell and prints the new terminal (its address is, for example, herdr:t1)
+dgr send herdr:t1 'echo hello'
+dgr ls                               # one line per terminal
+dgr scratch stop                     # stops it, removes its folder and forgets `lab`
+```
 
 ### Choosing the backend (the source)
 
@@ -61,6 +93,7 @@ folders, titles, hosts and ids with placeholders, so the output can be shared).
 | `--socket <path>` | A running herdr-core, through its own Unix socket (an absolute path; a session name is not looked up yet). | Yes |
 | `--rex <address>` | A running Rex server: `unix:///path`, an absolute path, or `ssh://[user@]host[:port]` (with `--ssh-config` and `--ssh-identity`). The system `ssh` forwards the server's socket; the tool never starts a Rex server. | Yes |
 | `--backend herdr` or `--backend rex` (only `bench run`) | A scratch instance that `dgr` starts and removes itself. The programs come from `--hc` and `--rex-program`, or from `DOGR_SHELL_HC` and `DOGR_SHELL_REX`. | Only its own |
+| `DGR_BACKEND=<name>`, or the connection `dgr use <name>` made current | A saved connection. Used by every command when no source flag is given; the environment variable wins over the current one. | Yes |
 
 ### What each backend is asked
 
@@ -74,6 +107,18 @@ folders, titles, hosts and ids with placeholders, so the output can be shared).
 | Type | `bench run` | A DATA frame of bytes | `com.superlogical.terminal.write`, UTF-8 text only (no byte-safe route) |
 | Resize | `bench run` | A RESIZE frame (the newest viewer leads) | `session.own_block`, `com.superlogical.terminal.resize`, `session.disown_block` |
 | End the terminal | `bench run` | `terminal.kill` | `session.destroy` (the session that the benchmark made for it) |
+
+The terminal commands (`dgr ls` and the ones after it) ask the backends for this:
+
+| Command | herdr-core | Rex |
+|---|---|---|
+| `ls`, `get` | The world read as above (the terminals of every machine) | The world read as above (the terminal blocks of every session, also a block no window shows) |
+| `run` | `terminal.run`, then a `dgr.made` label on the new terminal | `session.create` (one window, the shell flavor); only a program-less shell |
+| `kill` | `terminal.kill` | `block.close` (the session stays, empty) |
+| `rm` | `terminal.rm` | `session.destroy`, only when the session has no terminal left |
+| `label`, `keep`, `interrupt` | `terminal.label`, `terminal.keep`, `terminal.interrupt` | Not supported (exit status 3) |
+| `send` | `terminal.send` (the core holds the text back until the terminal has been quiet for about three seconds, so the answer can take that long) | `block.event`: a paste, then Enter |
+| `keys` | `terminal.keys` | `block.event`: key presses |
 
 The library also has calls that `dgr` does not use: herdr-core's `machine.add`, `machine.rm`, `machine.connect`,
 `machine.exec`, `doc.set` and `terminal.put`; Rex's `block.close` and the layout calls `session.new_split`,
@@ -97,7 +142,9 @@ loss. The first numbers are in `docs/design.md`, section 12.4.
 | Gap | Why, and what is planned |
 |---|---|
 | Six scenarios are not built: `input_integrity`, `flood`, `reconnect`, `world_latency`, `scale`, `transport` | They are Milestone 6. Until then nothing measures SSH latency, a flood of output, reconnection, many panes, memory or a slow consumer, and the first numbers are one run each on one computer over a local socket. |
-| No command that starts, attaches to, types into, resizes or ends a terminal by itself | Only `bench` does these, on a scratch instance. The commands that connect to a running backend only read (design D21). The library has the calls; a command for them needs its own safety rules. Planned, not built: `dgr use <name>` saves a connection and the commands of `hc` (`ls`, `run`, `kill`, `send` and so on) then work on whichever backend it names, with the backend in every JSON result (design D30, section 11.1, milestone M7). |
+| No `read` and no `wait`: nothing shows what a terminal prints, and nothing waits for a program to finish | Phase 2 of design D30. It needs the screen text of a terminal on both backends (Q17: herdr-core has `terminal.read`; for Rex the method is not chosen yet). Until then the terminal commands start, type into and end terminals, and `bench` measures what comes back. |
+| `attach`, `resize`, and the commands for tabs, panes and windows are not commands | Phase 3 of D30. The library has the calls (Rex layout calls, herdr-core documents); a command for them needs its own safety rules. |
+| On Rex: `run` starts only the machine's shell, and `label`, `keep` and `interrupt` do nothing | Rex has no labels, no keep-alive setting and no stop-key call, and its terminal creator has one flavor with no verified command option. A program, `--cwd`, `--label` and `--keep` on `run`, and the three commands, end with exit status 3 and say why (`keys <address> ctrl+c` does what `interrupt` does). `--size` is not sent: a Rex terminal takes the size of the first window that attaches. |
 | herdr-core is reached only by an absolute socket path, and only on this computer | Finding the socket from a session name needs the endpoint rules of the design (Q4). Rex has `ssh://`; for herdr-core the core reaches its other machines itself. |
 | No release | There is no tag and no install step: build it with `cargo build --release -p dogr-shell-cli` (D20). |
 
@@ -143,6 +190,18 @@ Look at a running backend (read only; `watch` prints one world per change, as JS
 ```sh
 cargo run -p dogr-shell-cli -- world --socket /path/to/herdr.sock
 cargo run -p dogr-shell-cli -- watch --count 3 --rex ssh://me@host
+```
+
+Work on terminals. The commands that change a terminal are meant for a backend that is not yours, so first make one with
+`dgr scratch` (see the example under "Commands"); `--use lab` saves it as the current connection, and `dgr scratch stop`
+removes it. The live tests of these commands (`tests/commands_herdr_live.rs`, `tests/commands_rex_live.rs`,
+`cli/tests/live_terminals.rs`, `cli/tests/live_scratch.rs`) start scratch instances of their own:
+
+```sh
+export DOGR_SHELL_HC=$(command -v hc)
+export DOGR_SHELL_REX="/path/to/Rex Server.rex/Contents/MacOS/rex"
+cargo test -p dogr-shell --test commands_herdr_live --test commands_rex_live -- --ignored --test-threads=1
+cargo test -p dogr-shell-cli --test live_terminals --test live_scratch -- --ignored --test-threads=1
 ```
 
 Measure a backend. By default `bench run` starts a scratch instance of the backend it is told to (its own folder under
