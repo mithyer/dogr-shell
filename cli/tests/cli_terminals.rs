@@ -42,7 +42,13 @@ fn stderr(output: &Output) -> String {
 #[test]
 fn a_terminal_command_with_no_backend_is_refused() {
     let dir = config("none");
-    for args in [&["ls"][..], &["get", "t1"], &["run"], &["kill", "t1"]] {
+    for args in [
+        &["ls"][..],
+        &["get", "t1"],
+        &["run"],
+        &["kill", "t1"],
+        &["read", "t1"],
+    ] {
         let output = run(&dir, args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         let text = stderr(&output);
@@ -74,6 +80,29 @@ fn bad_arguments_exit_with_2() {
     assert_eq!(run(&dir, &["keys", "t1"]).status.code(), Some(2));
     assert_eq!(run(&dir, &["send", "t1"]).status.code(), Some(2));
     assert_eq!(run(&dir, &["frobnicate"]).status.code(), Some(2));
+    // `read` takes a number of lines or the whole scrollback, never both, and a number is a number.
+    assert_eq!(
+        run(&dir, &["read", "t1", "--lines", "5", "--all"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(&dir, &["read", "t1", "--lines", "many"]).status.code(),
+        Some(2)
+    );
+}
+
+/// What a terminal shows cannot be made safe to share, so `--redact` with `read` is refused, with the reason, before
+/// anything connects.
+// TEST:cli_terminals[read_refuses_redaction]
+#[test]
+fn read_refuses_redaction() {
+    let dir = config("redact");
+    let output = run(&dir, &["--redact", "read", "t1"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("cannot be redacted"));
+    assert!(output.stdout.is_empty());
 }
 
 /// A connection is saved, listed, made current, given write permission and forgotten.

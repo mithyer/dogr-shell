@@ -14,7 +14,9 @@
 use std::path::Path;
 use std::str::FromStr;
 
-use dogr_shell::commands::{BackendRef, Command, CommandName, Envelope, Key, Reply, Terminals};
+use dogr_shell::commands::{
+    BackendRef, Command, CommandName, Envelope, Key, ReadScope, Reply, Terminals,
+};
 use dogr_shell::live::Terminal;
 use dogr_shell::{ActionRequired, Error, ErrorKind};
 
@@ -183,6 +185,15 @@ pub enum Request {
         /// The terminal, as typed.
         terminal: String,
     },
+    /// Read the text of a terminal.
+    Read {
+        /// The terminal, as typed.
+        terminal: String,
+        /// History lines above the screen (herdr-core), when given.
+        lines: Option<u32>,
+        /// The whole scrollback (Rex).
+        all: bool,
+    },
 }
 
 /// Reads `key=value` into a pair; a missing `=` is an error because it would silently be a label with no value.
@@ -279,6 +290,21 @@ impl Request {
             Request::Interrupt { terminal } => Command::Interrupt {
                 terminal: one(terminal)?,
             },
+            Request::Read {
+                terminal,
+                lines,
+                all,
+            } => Command::Read {
+                terminal: one(terminal)?,
+                scope: match (lines, all) {
+                    (Some(_), true) => {
+                        return Err(invalid("--lines and --all cannot be given together"));
+                    }
+                    (Some(lines), false) => ReadScope::Lines(*lines),
+                    (None, true) => ReadScope::All,
+                    (None, false) => ReadScope::Default,
+                },
+            },
         })
     }
 }
@@ -293,7 +319,8 @@ fn target(command: &Command) -> Option<&Terminal> {
         | Command::Keep { terminal, .. }
         | Command::Send { terminal, .. }
         | Command::Keys { terminal, .. }
-        | Command::Interrupt { terminal } => Some(terminal),
+        | Command::Interrupt { terminal }
+        | Command::Read { terminal, .. } => Some(terminal),
         _ => None,
     }
 }
@@ -411,6 +438,7 @@ pub fn run(
         Request::Send { .. } => CommandName::Send,
         Request::Keys { .. } => CommandName::Keys,
         Request::Interrupt { .. } => CommandName::Interrupt,
+        Request::Read { .. } => CommandName::Read,
     };
     let outcome = (|| -> Result<Reply, Error> {
         let parse = |text: &str| terminals.terminal(text);

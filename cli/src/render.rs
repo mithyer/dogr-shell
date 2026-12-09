@@ -234,13 +234,21 @@ pub fn entry_table(entry: &TerminalEntry) -> String {
 /// * `reply` - the answer.
 ///
 /// Returns text that ends with a newline: the list or the facts for `ls` and `get`, the new terminal's address for
-/// `run`, and `done` for a command with nothing to return.
+/// `run`, the text itself for `read`, and `done` for a command with nothing to return.
 // TEST:render[a_reply_is_shown_for_a_person]
 pub fn reply_table(reply: &Reply) -> String {
     match reply {
         Reply::Ls(entries) => terminals_table(entries),
         Reply::Get(entry) => entry_table(entry),
         Reply::Run(terminal) => format!("{terminal}\n"),
+        Reply::Read(out) => {
+            // The text as it is, with the one newline a terminal expects at the end.
+            let mut text = out.text.clone();
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text
+        }
         _ => "done\n".to_owned(),
     }
 }
@@ -391,6 +399,18 @@ mod tests {
         assert_eq!(reply_table(&Reply::Run(terminal)), "rex:s/b\n");
         assert_eq!(reply_table(&Reply::Kill), "done\n");
         assert_eq!(reply_table(&Reply::Ls(Vec::new())), "no terminals\n");
+        // A text read from a terminal is printed as it is, with exactly one newline at the end.
+        let read = |text: &str| {
+            reply_table(&Reply::Read(dogr_shell::commands::ReadOutput {
+                text: text.to_owned(),
+                kind: dogr_shell::commands::ReadKind::Screen,
+                complete: true,
+                note: None,
+            }))
+        };
+        assert_eq!(read("a\nb"), "a\nb\n");
+        assert_eq!(read("a\n"), "a\n");
+        assert_eq!(read(""), "\n");
         assert_eq!(
             commands_line(&[CommandName::Ls, CommandName::Kill]),
             "commands     ls kill\n"

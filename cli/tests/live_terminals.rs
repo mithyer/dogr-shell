@@ -231,6 +231,33 @@ fn walk(kind: &str, name: &str) {
 
     // The ordinary commands.
     rig.cmd(&["send", &address, "echo hello"]).ok(kind, "send");
+    // `read` shows what the terminal shows: the typed line is echoed on both backends. Herdr-core gives the screen,
+    // Rex the whole scrollback, and each refuses the other's way (status 3).
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    let read = loop {
+        let read = rig.cmd(&["read", &address]);
+        let result = read.ok(kind, "read")["result"].clone();
+        if result["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("echo hello"))
+        {
+            break result;
+        }
+        assert!(std::time::Instant::now() < end, "never showed: {result}");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    };
+    assert_eq!(read["kind"], if labels { "screen" } else { "all" });
+    assert_eq!(read["complete"], true);
+    if labels {
+        rig.cmd(&["read", &address, "--lines", "20"])
+            .ok(kind, "read");
+        rig.cmd(&["read", &address, "--all"])
+            .failed(3, "unsupported");
+    } else {
+        rig.cmd(&["read", &address, "--all"]).ok(kind, "read");
+        rig.cmd(&["read", &address, "--lines", "20"])
+            .failed(3, "unsupported");
+    }
     rig.cmd(&["keys", &address, "ctrl+c"]).ok(kind, "keys");
     if labels {
         rig.cmd(&["label", &address, "extra=1", "case="])

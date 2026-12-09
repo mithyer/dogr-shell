@@ -227,6 +227,18 @@ enum Command {
     },
     /// Press the stop key (ctrl+c) in a terminal.
     Interrupt(Aim),
+    /// Print the text of a terminal. The backends give different amounts: herdr-core reads the screen and, with
+    /// `--lines N`, N lines of history above it; Rex always reads the whole scrollback.
+    Read {
+        /// The terminal: an address from `ls`.
+        terminal: String,
+        /// Also this many lines of history above the screen (herdr-core only).
+        #[arg(long, value_name = "N", conflicts_with = "all")]
+        lines: Option<u32>,
+        /// The whole scrollback and the screen (Rex only; it is also what Rex reads without an option).
+        #[arg(long)]
+        all: bool,
+    },
     /// Save a connection under a name, choose the current one, list or forget them.
     Use(UseArgs),
     /// Start, list and stop scratch backends that are not yours, to try the commands that change terminals on.
@@ -336,6 +348,19 @@ impl Command {
                     terminal: one(&aim.terminal),
                 },
                 aim.force,
+            ),
+            // Reading changes nothing, so there is nothing to force.
+            Command::Read {
+                terminal,
+                lines,
+                all,
+            } => (
+                R::Read {
+                    terminal: one(terminal),
+                    lines: *lines,
+                    all: *all,
+                },
+                false,
             ),
             _ => return None,
         })
@@ -798,6 +823,13 @@ fn run_terminal(
     out: &mut impl Write,
     is_terminal: bool,
 ) -> Result<(), Error> {
+    // What a terminal shows cannot be made safe to share by replacing names, so a request to do so is refused before
+    // anything is read.
+    if cli.redact && matches!(request, term::Request::Read { .. }) {
+        return Err(source_error(
+            "the text of a terminal cannot be redacted; leave --redact out",
+        ));
+    }
     let chosen = cli
         .saved_choice(cli.named_source()?)?
         .ok_or_else(term::no_backend)?;
