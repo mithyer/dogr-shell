@@ -107,3 +107,82 @@ fn watch_of_data_prints_one_line() {
     assert_eq!(value["schema"], "dogr-shell.world/1");
     assert_eq!(value["backend"]["kind"], "rex");
 }
+
+/// A benchmark needs a backend: with no `--backend` and no running source it explains what to choose, and a running
+/// source is refused without `--allow-attach`. Exit status 2 marks a mistake of the person.
+// TEST:cli[bench_asks_for_a_backend]
+#[test]
+fn bench_asks_for_a_backend() {
+    let output = run(&["bench", "run", "echo-latency"]);
+    assert_eq!(output.status.code(), Some(2));
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(text.contains("--backend"), "{text}");
+    let output = run(&[
+        "bench",
+        "run",
+        "echo-latency",
+        "--socket",
+        "/nonexistent/dgr.sock",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(text.contains("--allow-attach"), "{text}");
+    // A bad grid is refused before anything starts.
+    let output = run(&[
+        "bench",
+        "run",
+        "echo-latency",
+        "--backend",
+        "herdr",
+        "--grid",
+        "wide",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("COLUMNSxROWS"));
+}
+
+/// One summary line, as `dgr bench run` writes it.
+///
+/// * `kind` - `herdr` or `rex`.
+/// * `grid` - the grid text.
+/// * `p50` - the median in microseconds.
+fn summary_line(kind: &str, grid: &str, p50: u64) -> String {
+    serde_json::json!({
+        "schema": "dogr-shell.bench/1", "type": "summary", "run_id": format!("run-{kind}"),
+        "scenario": "echo_latency", "metric": "echo", "unit": "us",
+        "config": {"history_lines": 0, "grid": grid, "credit_policy": "on_take",
+                   "hops": 0, "probe": "dgr-probe/1", "settle_ms": 100},
+        "backend": {"kind": kind, "version": "1.0", "revision": null},
+        "transport": "unix-socket", "env": {"os": "macos", "arch": "aarch64", "cpu": "X"},
+        "count": 200, "censored": 0, "p50": p50, "p95": p50 * 2, "p99": p50 * 3,
+    })
+    .to_string()
+}
+
+/// `bench compare` reads two files, prints one JSON document when piped, refuses two runs measured differently
+/// (exit status 2) and compares them anyway with `--force`.
+// TEST:cli[bench_compare_reads_two_files]
+#[test]
+fn bench_compare_reads_two_files() {
+    let dir = std::env::temp_dir().join(format!("dgr-cli-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |name: &str, text: String| {
+        let path = dir.join(name);
+        std::fs::write(&path, text + "\n").unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let a = write("a.jsonl", summary_line("herdr", "100x30", 1_000));
+    let b = write("b.jsonl", summary_line("rex", "100x30", 1_500));
+    let other = write("c.jsonl", summary_line("rex", "120x40", 1_500));
+    let compared = json(&run(&["bench", "compare", &a, &b]));
+    assert_eq!(compared["schema"], "dogr-shell.compare/1");
+    assert_eq!(compared["rows"][0]["ratio_p50"], 1.5);
+    let refused = run(&["bench", "compare", &a, &other]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--force"));
+    let forced = json(&run(&["bench", "compare", &a, &other, "--force"]));
+    assert!(!forced["warnings"].as_array().unwrap().is_empty());
+    let missing = run(&["bench", "compare", &a, "/nonexistent/x.jsonl"]);
+    assert_eq!(missing.status.code(), Some(1));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

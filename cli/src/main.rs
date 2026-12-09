@@ -14,6 +14,7 @@ use dogr_shell::fixture::samples;
 use dogr_shell::watch::WatchState;
 use dogr_shell::{Backend, Error, ErrorKind, FixtureBackend, World};
 
+use dogr_shell_cli::bench::{self, BackendChoice, Plan, Scenario, Target, compare};
 use dogr_shell_cli::live::{self, Live, SshFlags};
 use dogr_shell_cli::source::{self, Source, Stub};
 use dogr_shell_cli::{probe, render};
@@ -64,11 +65,11 @@ struct Cli {
 }
 
 impl Cli {
-    /// The source the flags name.
+    /// The source the flags name, when they name one.
     ///
-    /// Returns the stub of herdr when no flag names a source, and an error when more than one does.
+    /// Returns `None` when no flag names a source, and an error when more than one does.
     // TEST:cli[two_sources_are_refused]
-    fn source(&self) -> Result<Source, Error> {
+    fn named_source(&self) -> Result<Option<Source>, Error> {
         let named = [
             self.fixture.is_some(),
             self.stub.is_some(),
@@ -84,15 +85,22 @@ impl Cli {
             ));
         }
         if let Some(path) = &self.fixture {
-            return Ok(Source::Fixture(path.clone()));
+            return Ok(Some(Source::Fixture(path.clone())));
         }
         if let Some(path) = &self.socket {
-            return Ok(Source::Socket(source::check_socket(path.clone())?));
+            return Ok(Some(Source::Socket(source::check_socket(path.clone())?)));
         }
         if let Some(text) = &self.rex {
-            return Ok(Source::Rex(source::parse_rex(text)?));
+            return Ok(Some(Source::Rex(source::parse_rex(text)?)));
         }
-        Ok(Source::Stub(self.stub.unwrap_or(Stub::Herdr)))
+        Ok(self.stub.map(Source::Stub))
+    }
+
+    /// The source the flags name, or the stub of herdr when none is named.
+    ///
+    /// Returns an error when more than one source is named or an address is not usable.
+    fn source(&self) -> Result<Source, Error> {
+        Ok(self.named_source()?.unwrap_or(Source::Stub(Stub::Herdr)))
     }
 
     /// The settings of the system `ssh` the flags name.
@@ -122,9 +130,83 @@ enum Command {
         #[arg(long, value_name = "N")]
         count: Option<u64>,
     },
+    /// Measure a backend, or compare two measurements.
+    Bench {
+        /// What to do.
+        #[command(subcommand)]
+        command: BenchCommand,
+    },
     /// The program the benchmark runs inside the terminal under test. Not meant to be run by hand.
     #[command(hide = true)]
     Probe(ProbeArgs),
+}
+
+/// The commands of `bench`.
+#[derive(Subcommand, Debug)]
+enum BenchCommand {
+    /// Run one scenario and print JSON Lines: one record per sample and one summary per series. A short summary
+    /// for a person goes to standard error.
+    Run(BenchRun),
+    /// Put the summaries of two runs side by side. Refuses when the two were not measured the same way.
+    Compare(BenchCompare),
+}
+
+/// The arguments of `bench run`.
+#[derive(clap::Args, Debug)]
+struct BenchRun {
+    /// The scenario to run.
+    #[arg(value_enum)]
+    scenario: Scenario,
+
+    /// How many samples count (the scenario has its own default).
+    #[arg(long, value_name = "N")]
+    samples: Option<usize>,
+
+    /// How many samples are thrown away first (the scenario has its own default).
+    #[arg(long, value_name = "N")]
+    warmup: Option<usize>,
+
+    /// The lines of history the terminal has and the attachments ask for, as a list; one fresh terminal each.
+    #[arg(long, value_name = "N[,N...]", value_delimiter = ',')]
+    history: Vec<usize>,
+
+    /// The terminal size, as COLUMNSxROWS.
+    #[arg(long, value_name = "COLSxROWS", default_value = "100x30")]
+    grid: String,
+
+    /// Start a scratch instance of this backend and run on it. Without `--socket` and `--rex` this is required.
+    #[arg(long, value_enum)]
+    backend: Option<BackendChoice>,
+
+    /// The `hc` program for a scratch herdr-core (else the environment variable DOGR_SHELL_HC).
+    #[arg(long, value_name = "PATH")]
+    hc: Option<PathBuf>,
+
+    /// The Rex server program for a scratch Rex (else the environment variable DOGR_SHELL_REX).
+    #[arg(long, value_name = "PATH")]
+    rex_program: Option<PathBuf>,
+
+    /// The path of `dgr` on the backend's own computer, when it is not this one (the probe runs inside the terminal).
+    #[arg(long, value_name = "PATH")]
+    probe_path: Option<PathBuf>,
+
+    /// Agree to run on a backend that is already running (`--socket` or `--rex`): the run adds and removes a terminal.
+    #[arg(long)]
+    allow_attach: bool,
+}
+
+/// The arguments of `bench compare`.
+#[derive(clap::Args, Debug)]
+struct BenchCompare {
+    /// The first run's JSON Lines file.
+    a: PathBuf,
+
+    /// The second run's JSON Lines file.
+    b: PathBuf,
+
+    /// Compare even when the grid, the credit policy, the probe or the transport differ.
+    #[arg(long)]
+    force: bool,
 }
 
 /// The arguments of the hidden `probe` command.
@@ -184,28 +266,12 @@ fn open(cli: &Cli) -> Result<Opened, Error> {
     }
 }
 
-/// Reads the first world of a running backend.
-///
-/// * `live` - the connection.
-///
-/// Returns the world, the reason the watch ended, or a timeout error.
-fn live_world(live: &dyn Live) -> Result<World, Error> {
-    let watch = live.watch(1)?;
-    if let Some(world) = watch.wait_newer(None, live::STEP) {
-        return Ok(world);
-    }
-    match watch.state() {
-        WatchState::Ended(error) => Err(error),
-        WatchState::Live => Err(Error::new(ErrorKind::Timeout, "no world arrived in time")),
-    }
-}
-
 impl Opened {
     /// One snapshot of the world.
     fn world(&self) -> Result<World, Error> {
         match self {
             Opened::Data(backend) => backend.world(),
-            Opened::Live(live) => live_world(live.as_ref()),
+            Opened::Live(live) => live::snapshot(live.as_ref()),
         }
     }
 
@@ -213,7 +279,7 @@ impl Opened {
     fn info(&self) -> Result<dogr_shell::BackendInfo, Error> {
         match self {
             Opened::Data(backend) => backend.info(),
-            Opened::Live(live) => Ok(live_world(live.as_ref())?.backend),
+            Opened::Live(live) => Ok(live::snapshot(live.as_ref())?.backend),
         }
     }
 }
@@ -313,6 +379,9 @@ fn run(cli: &Cli, out: &mut impl Write, is_terminal: bool) -> Result<(), Error> 
     if let Command::Probe(args) = &cli.command {
         return run_probe(args);
     }
+    if let Command::Bench { command } = &cli.command {
+        return run_bench(cli, command, out, is_terminal);
+    }
     let opened = open(cli)?;
     let result = show(cli, &opened, out, is_terminal);
     if let Opened::Live(live) = &opened {
@@ -370,11 +439,106 @@ fn show(cli: &Cli, opened: &Opened, out: &mut impl Write, is_terminal: bool) -> 
                 write_json(out, &world, false).map_err(io_err)
             }
         },
-        Command::Probe(_) => unreachable!("handled before the source is opened"),
+        Command::Probe(_) | Command::Bench { .. } => {
+            unreachable!("handled before the source is opened")
+        }
     }
 }
 
-/// Entry point: parses the command line, runs the command and turns an error into exit status 1.
+/// Runs a `bench` command.
+///
+/// * `cli` - the parsed command line.
+/// * `command` - the bench command.
+/// * `out` - where to write.
+/// * `is_terminal` - whether `out` is a terminal; decides between a table and JSON for `compare`.
+// TEST:cli[bench_asks_for_a_backend, bench_compare_reads_two_files]
+fn run_bench(
+    cli: &Cli,
+    command: &BenchCommand,
+    out: &mut impl Write,
+    is_terminal: bool,
+) -> Result<(), Error> {
+    match command {
+        BenchCommand::Run(args) => {
+            let grid = bench::parse_grid(&args.grid)?;
+            let probe_exe = match &args.probe_path {
+                Some(path) => path.clone(),
+                None => std::env::current_exe().map_err(|e| {
+                    Error::new(
+                        ErrorKind::NotFound,
+                        format!("cannot find this program: {}", e.kind()),
+                    )
+                })?,
+            };
+            let mut plan = Plan::new(args.scenario, grid, probe_exe);
+            if let Some(samples) = args.samples {
+                plan.samples = samples;
+            }
+            if let Some(warmup) = args.warmup {
+                plan.warmup = warmup;
+            }
+            if !args.history.is_empty() {
+                plan.histories = args.history.clone();
+            }
+            let target = Target {
+                named: cli.named_source()?,
+                ssh: cli.ssh(),
+                backend: args.backend,
+                hc: args.hc.clone(),
+                rex_program: args.rex_program.clone(),
+                allow_attach: args.allow_attach,
+            };
+            let mut notes = io::stderr().lock();
+            bench::run_target(&target, &plan, out, &mut notes)
+        }
+        BenchCommand::Compare(args) => {
+            let read = |path: &PathBuf| -> Result<_, Error> {
+                let text = std::fs::read_to_string(path).map_err(|e| {
+                    Error::new(
+                        ErrorKind::NotFound,
+                        format!("cannot read {}: {}", path.display(), e.kind()),
+                    )
+                })?;
+                let (rows, repeated) = compare::read_summaries(&text)?;
+                for key in repeated {
+                    eprintln!(
+                        "warning: {} has more than one run of {} {} history={}; the last one is used",
+                        path.display(),
+                        key.scenario,
+                        key.metric,
+                        key.history_lines
+                    );
+                }
+                Ok(rows)
+            };
+            let (a, b) = (read(&args.a)?, read(&args.b)?);
+            let comparison = compare::compare(&a, &b, args.force)?;
+            for warning in &comparison.warnings {
+                eprintln!("warning: {warning}");
+            }
+            let io_err = |e: io::Error| {
+                Error::new(
+                    ErrorKind::Transport,
+                    format!("cannot write output: {}", e.kind()),
+                )
+            };
+            if cli.json || !is_terminal {
+                write_json(out, &compare::to_json(&comparison), is_terminal).map_err(io_err)
+            } else {
+                let (label_a, label_b) = (compare::label_of(&a), compare::label_of(&b));
+                write!(
+                    out,
+                    "{}",
+                    compare::render_table(&comparison, &label_a, &label_b)
+                )
+                .map_err(io_err)
+            }
+        }
+    }
+}
+
+/// Entry point: parses the command line, runs the command and turns an error into an exit status: 2 when the command
+/// line cannot be followed (the person must change it), 1 for everything else.
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let stdout = io::stdout();
@@ -384,7 +548,11 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
-            ExitCode::FAILURE
+            if error.action == Some(dogr_shell::ActionRequired::InvalidInput) {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
