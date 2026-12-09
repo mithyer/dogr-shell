@@ -50,6 +50,9 @@ fn a_terminal_command_with_no_backend_is_refused() {
         &["read", "t1"],
         &["wait", "t1"],
         &["wait", "t1", "--idle", "--timeout", "5"],
+        &["layout", "split", "t1"],
+        &["layout", "swap", "t1", "t2"],
+        &["layout", "new-window", "t1"],
     ] {
         let output = run(&dir, args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -105,6 +108,25 @@ fn bad_arguments_exit_with_2() {
         run(&dir, &["wait", "t1", "--output"]).status.code(),
         Some(2)
     );
+    // `layout` needs its terminals, a known place, and a resize needs its two words and a share; a share outside 0
+    // to 1 is refused before anything connects (here the error is the missing backend, still status 2).
+    for args in [
+        &["layout"][..],
+        &["layout", "split"],
+        &["layout", "split", "t1", "--place", "diagonal"],
+        &["layout", "split", "t1", "--ratio", "half"],
+        &["layout", "move", "t1"],
+        &["layout", "swap", "t1"],
+        &["layout", "resize", "t1", "t2"],
+        &["layout", "resize", "t1", "t2", "--along", "horizontal"],
+        &["layout", "resize", "t1", "t2", "--ratio", "0.5"],
+        &[
+            "layout", "resize", "t1", "t2", "--along", "sideways", "--ratio", "0.5",
+        ],
+        &["layout", "new-window"],
+    ] {
+        assert_eq!(run(&dir, args).status.code(), Some(2), "{args:?}");
+    }
 }
 
 /// What a terminal shows cannot be made safe to share, so `--redact` with `read` is refused, with the reason, before

@@ -2,7 +2,9 @@
 
 use std::fmt::Write as _;
 
-use dogr_shell::commands::{CommandName, Reply, TerminalEntry, WaitOutcome, WaitReason};
+use dogr_shell::commands::{
+    CommandName, LayoutResult, Reply, TerminalEntry, WaitOutcome, WaitReason,
+};
 
 use crate::saved::{Saved, SavedKind};
 use dogr_shell::{
@@ -271,7 +273,8 @@ pub fn wait_line(outcome: &WaitOutcome) -> String {
 /// * `reply` - the answer.
 ///
 /// Returns text that ends with a newline: the list or the facts for `ls` and `get`, the new terminal's address for
-/// `run`, the text itself for `read`, and `done` for a command with nothing to return.
+/// `run` and `layout split`, the window and the terminal for `layout new-window`, the text itself for `read`, and
+/// `done` for a command with nothing to return.
 // TEST:render[a_reply_is_shown_for_a_person]
 pub fn reply_table(reply: &Reply) -> String {
     match reply {
@@ -287,6 +290,11 @@ pub fn reply_table(reply: &Reply) -> String {
             text
         }
         Reply::Wait(outcome) => wait_line(outcome),
+        // A split prints the new terminal like `run` does; a new window prints its id first, then the terminal.
+        Reply::Layout(LayoutResult::Split { terminal }) => format!("{terminal}\n"),
+        Reply::Layout(LayoutResult::NewWindow { window, terminal }) => {
+            format!("window {window}\n{terminal}\n")
+        }
         _ => "done\n".to_owned(),
     }
 }
@@ -491,6 +499,23 @@ mod tests {
             })),
             "reason=timeout waited=1.5s\n"
         );
+        // A split prints the new terminal, a new window its id and its terminal, the rest is `done`.
+        let rex = |block: &str| dogr_shell::live::Terminal::Rex {
+            session: "s".to_owned(),
+            block: block.to_owned(),
+        };
+        assert_eq!(
+            reply_table(&Reply::Layout(LayoutResult::Split { terminal: rex("n") })),
+            "rex:s/n\n"
+        );
+        assert_eq!(
+            reply_table(&Reply::Layout(LayoutResult::NewWindow {
+                window: "w".to_owned(),
+                terminal: rex("m")
+            })),
+            "window w\nrex:s/m\n"
+        );
+        assert_eq!(reply_table(&Reply::Layout(LayoutResult::Swap)), "done\n");
         assert_eq!(
             commands_line(&[CommandName::Ls, CommandName::Kill]),
             "commands     ls kill\n"

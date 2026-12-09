@@ -261,6 +261,13 @@ enum Command {
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<f64>,
     },
+    /// Change how the terminals of a Rex window are arranged: split, move, swap, resize, add a window. herdr-core keeps
+    /// its layout in a document, not behind a terminal command, so there these end with exit status 3.
+    Layout {
+        /// What to do.
+        #[command(subcommand)]
+        command: LayoutCommand,
+    },
     /// Save a connection under a name, choose the current one, list or forget them.
     Use(UseArgs),
     /// Start, list and stop scratch backends that are not yours, to try the commands that change terminals on.
@@ -403,8 +410,153 @@ impl Command {
                 },
                 false,
             ),
+            Command::Layout { command } => command.request(),
             _ => return None,
         })
+    }
+}
+
+/// The commands of `layout`. Every terminal they name must have been made by this tool, unless `--force` is given.
+#[derive(Subcommand, Debug)]
+enum LayoutCommand {
+    /// Start a shell beside a terminal: the terminal's space is divided and the new shell takes one part. Prints the
+    /// new terminal's address.
+    Split {
+        /// The terminal to split: an address from `ls`.
+        anchor: String,
+        /// Where the new terminal goes.
+        #[arg(long, value_enum, default_value = "right")]
+        place: term::Place,
+        /// The share the left or upper part gets, above 0 and below 1 (an even split without it).
+        #[arg(long, value_name = "SHARE")]
+        ratio: Option<f32>,
+        /// Change a terminal that this tool did not make.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Move a terminal into a new split beside another one. It may come from another window of the same session.
+    Move {
+        /// The terminal to move: an address from `ls`.
+        terminal: String,
+        /// The terminal to place it beside: an address from `ls`.
+        anchor: String,
+        /// Where the moved terminal goes.
+        #[arg(long, value_enum, default_value = "right")]
+        place: term::Place,
+        /// The share the left or upper part gets, above 0 and below 1 (an even split without it).
+        #[arg(long, value_name = "SHARE")]
+        ratio: Option<f32>,
+        /// Change a terminal that this tool did not make.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Swap the places of two terminals. Only the two move; the splits and their sizes stay.
+    Swap {
+        /// One terminal: an address from `ls`.
+        first: String,
+        /// The other terminal: an address from `ls`.
+        second: String,
+        /// Change terminals that this tool did not make.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Move the border between two terminals. Name the one on the left (or above) first.
+    Resize {
+        /// The terminal on the left of the border, or above it: an address from `ls`.
+        before: String,
+        /// The terminal on the right of the border, or below it: an address from `ls`.
+        after: String,
+        /// How the two sit: side by side (`horizontal`) or one above the other (`vertical`).
+        #[arg(long, value_enum)]
+        along: term::Along,
+        /// The share the left or upper part gets, above 0 and below 1.
+        #[arg(long, value_name = "SHARE")]
+        ratio: f32,
+        /// Change terminals that this tool did not make.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Add a window with one shell to the session of a terminal, without taking the view of anyone who looks at the
+    /// session. Prints the window and the new terminal's address.
+    NewWindow {
+        /// Any terminal of that session: an address from `ls`.
+        terminal: String,
+        /// Change a session whose terminal this tool did not make.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+impl LayoutCommand {
+    /// What the command asks of a backend.
+    ///
+    /// Returns the request and whether `--force` was given.
+    // TEST:cli_terminals[a_request_becomes_a_command]
+    fn request(&self) -> (term::Request, bool) {
+        use term::LayoutRequest as L;
+        let (request, force) = match self {
+            LayoutCommand::Split {
+                anchor,
+                place,
+                ratio,
+                force,
+            } => (
+                L::Split {
+                    anchor: anchor.clone(),
+                    place: *place,
+                    ratio: *ratio,
+                },
+                *force,
+            ),
+            LayoutCommand::Move {
+                terminal,
+                anchor,
+                place,
+                ratio,
+                force,
+            } => (
+                L::Move {
+                    terminal: terminal.clone(),
+                    anchor: anchor.clone(),
+                    place: *place,
+                    ratio: *ratio,
+                },
+                *force,
+            ),
+            LayoutCommand::Swap {
+                first,
+                second,
+                force,
+            } => (
+                L::Swap {
+                    first: first.clone(),
+                    second: second.clone(),
+                },
+                *force,
+            ),
+            LayoutCommand::Resize {
+                before,
+                after,
+                along,
+                ratio,
+                force,
+            } => (
+                L::Resize {
+                    before: before.clone(),
+                    after: after.clone(),
+                    along: *along,
+                    ratio: *ratio,
+                },
+                *force,
+            ),
+            LayoutCommand::NewWindow { terminal, force } => (
+                L::NewWindow {
+                    terminal: terminal.clone(),
+                },
+                *force,
+            ),
+        };
+        (term::Request::Layout(request), force)
     }
 }
 

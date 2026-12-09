@@ -316,13 +316,88 @@ fn walk(kind: &str, name: &str) {
         rig.cmd(&["interrupt", &address]).failed(3, "unsupported");
     }
 
+    // `layout`: herdr-core keeps its layout in a document, so every change ends with status 3, also for a person who
+    // did not make the terminal (what the backend cannot do is said before `--force` is asked for). Rex changes its
+    // windows, and the terminals a split or a new window starts are ours without further ado.
+    let mut extra: Vec<String> = Vec::new();
+    if labels {
+        for args in [
+            &["layout", "new-window", &address][..],
+            &["layout", "split", &address, "--place", "below"],
+            &["layout", "swap", &address, &address],
+        ] {
+            rig.cmd(args).failed(3, "unsupported");
+            rig.go(&stranger, None, args, true).failed(3, "unsupported");
+        }
+    } else {
+        // A stranger may not rearrange it; a share outside 0 to 1 is the person's to change.
+        let refused = rig.go(&stranger, None, &["layout", "split", &address], true);
+        assert_eq!(refused.code, 2, "{}", refused.stderr);
+        assert!(refused.stderr.contains("--force"), "{}", refused.stderr);
+        assert_eq!(
+            rig.cmd(&["layout", "split", &address, "--ratio", "1.5"])
+                .code,
+            2
+        );
+
+        // A split below: one new terminal in the same session, and it is ours (the swap that follows needs both).
+        let known = addresses(&rig.cmd(&["ls"]), kind);
+        rig.cmd(&[
+            "layout", "split", &address, "--place", "below", "--ratio", "0.4",
+        ])
+        .ok(kind, "layout");
+        let now = addresses(&rig.cmd(&["ls"]), kind);
+        let started: Vec<&String> = now.iter().filter(|a| !known.contains(a)).collect();
+        assert_eq!(started.len(), 1, "one new terminal: {known:?} -> {now:?}");
+        let second = started[0].clone();
+        let session_of = |a: &str| a.rsplit_once('/').map(|(s, _)| s.to_owned());
+        assert_eq!(session_of(&second), session_of(&address));
+        extra.push(second.clone());
+
+        rig.cmd(&["layout", "swap", &address, &second])
+            .ok(kind, "layout");
+        // After the swap the new terminal is the upper one. They sit one above the other, so the border between
+        // them is named as a vertical stack.
+        rig.cmd(&[
+            "layout", "resize", &second, &address, "--along", "vertical", "--ratio", "0.6",
+        ])
+        .ok(kind, "layout");
+        // The server's own refusal comes back as it is: there is no border between side-by-side parts here.
+        let refused = rig.cmd(&[
+            "layout",
+            "resize",
+            &second,
+            &address,
+            "--along",
+            "horizontal",
+            "--ratio",
+            "0.6",
+        ]);
+        assert_eq!(refused.code, 2, "{}", refused.stderr);
+        rig.cmd(&["layout", "move", &second, &address, "--place", "right"])
+            .ok(kind, "layout");
+
+        // A new window adds one terminal to the session and prints its address.
+        let known = addresses(&rig.cmd(&["ls"]), kind);
+        rig.cmd(&["layout", "new-window", &address])
+            .ok(kind, "layout");
+        let now = addresses(&rig.cmd(&["ls"]), kind);
+        let started: Vec<&String> = now.iter().filter(|a| !known.contains(a)).collect();
+        assert_eq!(started.len(), 1, "one new terminal: {known:?} -> {now:?}");
+        extra.push(started[0].clone());
+    }
+
     // `--redact` hides the address, the folder and the labels in a list.
     let redacted = rig.cmd(&["ls", "--redact"]);
     let text = redacted.envelope.as_ref().unwrap().to_string();
     assert!(!text.contains(&address), "{text}");
     assert!(!text.contains(&rig.path()), "{text}");
 
-    // The way out: kill, then remove what is left. The terminal is gone from the list at the end.
+    // The way out: kill, then remove what is left. The terminal is gone from the list at the end. What `layout` started
+    // goes first, so the session of the terminal is empty when it is removed.
+    for terminal in &extra {
+        rig.cmd(&["kill", terminal]).ok(kind, "kill");
+    }
     rig.cmd(&["kill", &address]).ok(kind, "kill");
     rig.cmd(&["rm", &address]).ok(kind, "rm");
     let last = addresses(&rig.cmd(&["ls"]), kind);

@@ -8,18 +8,19 @@
 //!   `DGR_BACKEND` (the name of a saved connection), and the connection `dgr use` made current ([`choose`]).
 //! * A saved connection is read-only until it was saved with `--write`. A command that changes a terminal acts only on a
 //!   terminal this tool made, unless `--force` is given ([`allow`]); on herdr-core that is also checked on the terminal's
-//!   own label, because its short ids can be used again after a restart.
+//!   own label, because its short ids can be used again after a restart. A change of the arrangement (`layout`) names
+//!   several terminals and every one of them must be ours.
 //! * The exit status of a failed command follows the kind of the error ([`exit_code`]).
 
 use std::path::Path;
 use std::str::FromStr;
 
 use dogr_shell::commands::{
-    BackendRef, Command, CommandName, Envelope, Key, ReadScope, Reply, Terminals, WaitReason,
-    WaitSpec,
+    BackendRef, Command, CommandName, Envelope, Key, LayoutAction, LayoutPlacement, LayoutSide,
+    ReadScope, Reply, Terminals, WaitReason, WaitSpec,
 };
 use dogr_shell::live::Terminal;
-use dogr_shell::{ActionRequired, ActivityState, Error, ErrorKind};
+use dogr_shell::{ActionRequired, ActivityState, Axis, Error, ErrorKind};
 
 use crate::live::{SshFlags, call};
 use crate::saved::{self, Made, Saved};
@@ -210,6 +211,113 @@ pub enum Request {
         /// The longest wait in seconds; the library's default when not given.
         timeout_secs: Option<f64>,
     },
+    /// Change how the terminals of one Rex window are arranged.
+    Layout(LayoutRequest),
+}
+
+/// Where a terminal goes next to another one, in the words of the command line.
+// TEST:term[a_layout_request_becomes_a_command]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Place {
+    /// To the right of the other terminal (side by side); the default.
+    Right,
+    /// To the left of it.
+    Left,
+    /// Below it (one above the other).
+    Below,
+    /// Above it.
+    Above,
+}
+
+impl Place {
+    /// Turns the words into the library's placement.
+    ///
+    /// * `ratio` - the share the left or upper part gets, or `None` for an even split.
+    // TEST:term[a_layout_request_becomes_a_command]
+    fn placement(self, ratio: Option<f32>) -> LayoutPlacement {
+        let (axis, side) = match self {
+            Place::Right => (Axis::Horizontal, LayoutSide::After),
+            Place::Left => (Axis::Horizontal, LayoutSide::Before),
+            Place::Below => (Axis::Vertical, LayoutSide::After),
+            Place::Above => (Axis::Vertical, LayoutSide::Before),
+        };
+        LayoutPlacement { axis, side, ratio }
+    }
+}
+
+/// How two terminals sit next to each other, in the words of the command line.
+// TEST:term[a_layout_request_becomes_a_command]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Along {
+    /// Side by side: one is on the left of the other.
+    Horizontal,
+    /// One above the other.
+    Vertical,
+}
+
+/// A change of the arrangement as typed: texts and words only.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LayoutRequest {
+    /// Start a shell beside a terminal.
+    Split {
+        /// The terminal to split, as typed.
+        anchor: String,
+        /// Where the new terminal goes.
+        place: Place,
+        /// The share the left or upper part gets; an even split when not given.
+        ratio: Option<f32>,
+    },
+    /// Move a terminal into a new split beside another one.
+    Move {
+        /// The terminal to move, as typed.
+        terminal: String,
+        /// The terminal to place it beside, as typed.
+        anchor: String,
+        /// Where the moved terminal goes.
+        place: Place,
+        /// The share the left or upper part gets; an even split when not given.
+        ratio: Option<f32>,
+    },
+    /// Swap the places of two terminals.
+    Swap {
+        /// One terminal, as typed.
+        first: String,
+        /// The other terminal, as typed.
+        second: String,
+    },
+    /// Move the border between two terminals.
+    Resize {
+        /// The terminal on the left of the border, or above it, as typed.
+        before: String,
+        /// The terminal on the right of the border, or below it, as typed.
+        after: String,
+        /// How the two sit.
+        along: Along,
+        /// The share the left or upper part gets.
+        ratio: f32,
+    },
+    /// Add a window with one shell to the session of a terminal.
+    NewWindow {
+        /// Any terminal of the session, as typed.
+        terminal: String,
+    },
+}
+
+/// Checks a share the way the command line promises it: a number above 0 and below 1.
+///
+/// * `ratio` - what was typed.
+///
+/// Returns the share, or an error (exit status 2) that says what a share is. The same message on every backend, so a
+/// wrong number never depends on which one is connected.
+// TEST:term[a_bad_request_asks_for_a_change]
+fn checked_ratio(ratio: f32) -> Result<f32, Error> {
+    if ratio.is_finite() && ratio > 0.0 && ratio < 1.0 {
+        Ok(ratio)
+    } else {
+        Err(invalid(format!(
+            "--ratio needs a number above 0 and below 1, not {ratio}"
+        )))
+    }
 }
 
 /// The longest limit of a wait the command line takes, in seconds: a day. A longer one is a mistake in the unit.
@@ -380,13 +488,59 @@ impl Request {
                 terminal: one(terminal)?,
                 spec: wait_spec(*idle, *done, *blocked, output.as_deref(), *timeout_secs)?,
             },
+            Request::Layout(request) => Command::Layout {
+                action: match request {
+                    LayoutRequest::Split {
+                        anchor,
+                        place,
+                        ratio,
+                    } => LayoutAction::Split {
+                        anchor: one(anchor)?,
+                        placement: place.placement(ratio.map(checked_ratio).transpose()?),
+                    },
+                    LayoutRequest::Move {
+                        terminal,
+                        anchor,
+                        place,
+                        ratio,
+                    } => LayoutAction::Move {
+                        terminal: one(terminal)?,
+                        anchor: one(anchor)?,
+                        placement: place.placement(ratio.map(checked_ratio).transpose()?),
+                    },
+                    LayoutRequest::Swap { first, second } => LayoutAction::Swap {
+                        first: one(first)?,
+                        second: one(second)?,
+                    },
+                    LayoutRequest::Resize {
+                        before,
+                        after,
+                        along,
+                        ratio,
+                    } => LayoutAction::Resize {
+                        before: one(before)?,
+                        after: one(after)?,
+                        axis: match along {
+                            Along::Horizontal => Axis::Horizontal,
+                            Along::Vertical => Axis::Vertical,
+                        },
+                        ratio: checked_ratio(*ratio)?,
+                    },
+                    LayoutRequest::NewWindow { terminal } => LayoutAction::NewWindow {
+                        terminal: one(terminal)?,
+                    },
+                },
+            },
         })
     }
 }
 
-/// The terminal a changing command acts on, when it acts on one.
-fn target(command: &Command) -> Option<&Terminal> {
+/// The terminals a command acts on: one for most commands, several for a change of the arrangement, none for the
+/// commands that name no terminal.
+// TEST:term[a_layout_change_needs_every_terminal_to_be_ours]
+fn targets(command: &Command) -> Vec<&Terminal> {
     match command {
+        Command::Layout { action } => action.terminals(),
         Command::Get { terminal }
         | Command::Kill { terminal }
         | Command::Rm { terminal }
@@ -396,8 +550,8 @@ fn target(command: &Command) -> Option<&Terminal> {
         | Command::Keys { terminal, .. }
         | Command::Interrupt { terminal }
         | Command::Read { terminal, .. }
-        | Command::Wait { terminal, .. } => Some(terminal),
-        _ => None,
+        | Command::Wait { terminal, .. } => vec![terminal],
+        _ => Vec::new(),
     }
 }
 
@@ -431,7 +585,8 @@ pub fn allow(
     if command.name() == CommandName::Run {
         return Ok(());
     }
-    let Some(terminal) = target(command) else {
+    let terminals = targets(command);
+    if terminals.is_empty() {
         // A command this check does not know changes something it cannot see: refuse until it has been looked at.
         return if force {
             Ok(())
@@ -440,29 +595,33 @@ pub fn allow(
                 "this command is not covered by the safety check; add --force to run it anyway",
             ))
         };
-    };
+    }
     if force {
         return Ok(());
     }
-    let not_ours = || {
-        invalid(format!(
-            "{terminal} was not made by this tool; add --force to change it anyway"
-        ))
-    };
-    if !made.contains(&chosen.key, &terminal.to_string()) {
-        return Err(not_ours());
-    }
-    // herdr-core reuses short ids after a restart: the terminal must carry the label this tool put on it.
-    if let Some(mark) = mark {
-        match mark(terminal) {
-            Ok(label) => {
-                if label.as_deref() != Some(MADE_LABEL.1) {
-                    return Err(not_ours());
+    // Every terminal the command names must be ours: a swap or a move changes the place of both, and a split or a new
+    // window changes the arrangement of the window the named terminal is in.
+    for terminal in terminals {
+        let not_ours = || {
+            invalid(format!(
+                "{terminal} was not made by this tool; add --force to change it anyway"
+            ))
+        };
+        if !made.contains(&chosen.key, &terminal.to_string()) {
+            return Err(not_ours());
+        }
+        // herdr-core reuses short ids after a restart: the terminal must carry the label this tool put on it.
+        if let Some(mark) = mark {
+            match mark(terminal) {
+                Ok(label) => {
+                    if label.as_deref() != Some(MADE_LABEL.1) {
+                        return Err(not_ours());
+                    }
                 }
+                // The command itself reports a terminal that is gone.
+                Err(error) if error.kind == ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
-            // The command itself reports a terminal that is gone.
-            Err(error) if error.kind == ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
         }
     }
     Ok(())
@@ -516,6 +675,7 @@ pub fn run(
         Request::Interrupt { .. } => CommandName::Interrupt,
         Request::Read { .. } => CommandName::Read,
         Request::Wait { .. } => CommandName::Wait,
+        Request::Layout(_) => CommandName::Layout,
     };
     let outcome = (|| -> Result<Reply, Error> {
         let parse = |text: &str| terminals.terminal(text);
@@ -530,7 +690,11 @@ pub fn run(
         let mark: Option<MadeMark> = terminals
             .supports(CommandName::Label)
             .then_some(&read_mark as MadeMark);
-        allow(chosen, mark, &command, force, &made)?;
+        // A command the backend cannot do is reported as that: asking for `--force` first would send the person to a
+        // second failure. The backend's own refusal (`Unsupported`, exit status 3) comes from `execute` below.
+        if terminals.supports(name) {
+            allow(chosen, mark, &command, force, &made)?;
+        }
         // On a backend that has labels, a terminal this tool starts is marked, so the mark can be checked later.
         if let Command::Run { options } = &mut command
             && terminals.supports(CommandName::Label)
@@ -572,6 +736,15 @@ fn note(chosen: &Chosen, command: &Command, reply: &Reply, dir: &Path) -> Result
             made.forget(&chosen.key, &terminal.to_string());
             made.store(dir, now)
         }
+        // A split or a new window starts a terminal; it is ours as much as one `run` starts.
+        (Command::Layout { .. }, Reply::Layout(result)) => match result.started() {
+            Some(terminal) => {
+                let mut made = Made::load(dir)?;
+                made.record(&chosen.key, &terminal.to_string(), now);
+                made.store(dir, now)
+            }
+            None => Ok(()),
+        },
         _ => Ok(()),
     }
 }
@@ -784,6 +957,99 @@ mod tests {
             keep: false,
             size: Some("wide".into()),
         });
+        // A share outside 0 to 1, or not a number, is refused the same way on every backend.
+        for ratio in [0.0, 1.0, -0.5, 1.5, f32::NAN, f32::INFINITY] {
+            bad(Request::Layout(LayoutRequest::Split {
+                anchor: "s/b".into(),
+                place: Place::Right,
+                ratio: Some(ratio),
+            }));
+            bad(Request::Layout(LayoutRequest::Resize {
+                before: "s/a".into(),
+                after: "s/b".into(),
+                along: Along::Vertical,
+                ratio,
+            }));
+        }
+    }
+
+    /// The words of `layout` become the library's change: the four places are an axis and a side, a share is kept as
+    /// typed, and every address is read by the backend.
+    // TEST:term[a_layout_request_becomes_a_command]
+    #[test]
+    fn a_layout_request_becomes_a_command() {
+        let action = |request: LayoutRequest| match Request::Layout(request).to_command(&parse) {
+            Ok(Command::Layout { action }) => action,
+            other => panic!("{other:?}"),
+        };
+        for (place, axis, side) in [
+            (Place::Right, Axis::Horizontal, LayoutSide::After),
+            (Place::Left, Axis::Horizontal, LayoutSide::Before),
+            (Place::Below, Axis::Vertical, LayoutSide::After),
+            (Place::Above, Axis::Vertical, LayoutSide::Before),
+        ] {
+            let split = action(LayoutRequest::Split {
+                anchor: "s/a".into(),
+                place,
+                ratio: Some(0.3),
+            });
+            assert_eq!(
+                split,
+                LayoutAction::Split {
+                    anchor: parse("s/a").unwrap(),
+                    placement: LayoutPlacement {
+                        axis,
+                        side,
+                        ratio: Some(0.3)
+                    },
+                }
+            );
+        }
+        // No share is an even split, and a move names both terminals.
+        let moved = action(LayoutRequest::Move {
+            terminal: "s/a".into(),
+            anchor: "s/b".into(),
+            place: Place::Below,
+            ratio: None,
+        });
+        assert_eq!(
+            moved,
+            LayoutAction::Move {
+                terminal: parse("s/a").unwrap(),
+                anchor: parse("s/b").unwrap(),
+                placement: LayoutPlacement {
+                    axis: Axis::Vertical,
+                    side: LayoutSide::After,
+                    ratio: None
+                },
+            }
+        );
+        let resize = action(LayoutRequest::Resize {
+            before: "s/a".into(),
+            after: "s/b".into(),
+            along: Along::Horizontal,
+            ratio: 0.5,
+        });
+        assert_eq!(
+            resize,
+            LayoutAction::Resize {
+                before: parse("s/a").unwrap(),
+                after: parse("s/b").unwrap(),
+                axis: Axis::Horizontal,
+                ratio: 0.5
+            }
+        );
+        // The name is the one command, whichever change it carries.
+        let swap = Request::Layout(LayoutRequest::Swap {
+            first: "s/a".into(),
+            second: "s/b".into(),
+        });
+        assert_eq!(swap.to_command(&parse).unwrap().name(), CommandName::Layout);
+        // An address the backend cannot read is the person's to fix.
+        let bad = Request::Layout(LayoutRequest::NewWindow {
+            terminal: "nowhere".into(),
+        });
+        assert_eq!(exit_code(&bad.to_command(&parse).unwrap_err()), 2);
     }
 
     /// The flags of `wait` become the library's request: the program's ending always, each activity flag adds one,
@@ -894,6 +1160,42 @@ mod tests {
         // Reading a terminal that is not ours is fine.
         let get = Command::Get { terminal };
         assert!(allow(&elsewhere, None, &get, false, &made).is_ok());
+    }
+
+    /// A change of the arrangement names several terminals, and every one of them must be ours; a terminal that is
+    /// the odd one out is named in the refusal, and `--force` lets all of them through.
+    // TEST:term[a_layout_change_needs_every_terminal_to_be_ours]
+    #[test]
+    fn a_layout_change_needs_every_terminal_to_be_ours() {
+        let chosen = chosen(true);
+        let (mine, theirs) = (parse("s/mine").unwrap(), parse("s/theirs").unwrap());
+        let mut made = Made::default();
+        made.record(&chosen.key, &mine.to_string(), 1);
+        let swap = Command::Layout {
+            action: LayoutAction::Swap {
+                first: mine.clone(),
+                second: theirs.clone(),
+            },
+        };
+        let error = allow(&chosen, None, &swap, false, &made).unwrap_err();
+        assert_eq!(exit_code(&error), 2);
+        assert!(error.message.contains("s/theirs"), "{error}");
+        assert!(!error.message.contains("s/mine"), "{error}");
+        assert!(allow(&chosen, None, &swap, true, &made).is_ok());
+        // Once both are ours, it goes through, whichever one is named first.
+        made.record(&chosen.key, &theirs.to_string(), 2);
+        assert!(allow(&chosen, None, &swap, false, &made).is_ok());
+        // A new window names one terminal, which has to be ours as well.
+        let window = Command::Layout {
+            action: LayoutAction::NewWindow {
+                terminal: parse("s/other").unwrap(),
+            },
+        };
+        assert!(allow(&chosen, None, &window, false, &made).is_err());
+        // A saved connection without `--write` refuses it before the terminals are looked at.
+        let mut read_only = chosen.clone();
+        read_only.writable = false;
+        assert!(allow(&read_only, None, &swap, true, &made).is_err());
     }
 
     /// herdr-core hands out an id again after a restart: the label put on the terminal decides, not the id alone.
