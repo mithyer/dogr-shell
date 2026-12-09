@@ -48,6 +48,8 @@ fn a_terminal_command_with_no_backend_is_refused() {
         &["run"],
         &["kill", "t1"],
         &["read", "t1"],
+        &["wait", "t1"],
+        &["wait", "t1", "--idle", "--timeout", "5"],
     ] {
         let output = run(&dir, args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -89,6 +91,18 @@ fn bad_arguments_exit_with_2() {
     );
     assert_eq!(
         run(&dir, &["read", "t1", "--lines", "many"]).status.code(),
+        Some(2)
+    );
+    // `wait` needs a terminal, and its limit is a number of seconds.
+    assert_eq!(run(&dir, &["wait"]).status.code(), Some(2));
+    assert_eq!(
+        run(&dir, &["wait", "t1", "--timeout", "soon"])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(&dir, &["wait", "t1", "--output"]).status.code(),
         Some(2)
     );
 }

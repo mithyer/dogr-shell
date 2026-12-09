@@ -258,6 +258,45 @@ fn walk(kind: &str, name: &str) {
         rig.cmd(&["read", &address, "--lines", "20"])
             .failed(3, "unsupported");
     }
+    // `wait`: a text printed after it began ends it, and a limit is an answer with its own status, 4, and a normal
+    // envelope. The wait starts first and the text is typed while it runs: on herdr-core the terminal's program is a
+    // loop that never reads, so the echo of the typed line is the text that appears (the same on Rex's shell).
+    let printed = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            rig.cmd(&[
+                "wait",
+                &address,
+                "--output",
+                "dogr-after-wait",
+                "--timeout",
+                "20",
+            ])
+        });
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        rig.cmd(&["send", &address, "dogr-after-wait"])
+            .ok(kind, "send");
+        waiting.join().expect("the waiting command ends")
+    });
+    assert_eq!(
+        printed.ok(kind, "wait")["result"]["reason"],
+        "output",
+        "{:?}",
+        printed.envelope
+    );
+    let quiet = rig.cmd(&[
+        "wait",
+        &address,
+        "--output",
+        "never-printed",
+        "--timeout",
+        "1.5",
+    ]);
+    assert_eq!(quiet.code, 4, "{}", quiet.stderr);
+    let envelope = quiet.envelope.as_ref().expect("a timeout has an envelope");
+    assert_eq!(envelope["ok"], true, "{envelope}");
+    assert_eq!(envelope["result"]["reason"], "timeout", "{envelope}");
+    // A limit that makes no sense is the person's to change: status 2, nothing waited.
+    assert_eq!(rig.cmd(&["wait", &address, "--timeout", "0"]).code, 2);
     rig.cmd(&["keys", &address, "ctrl+c"]).ok(kind, "keys");
     if labels {
         rig.cmd(&["label", &address, "extra=1", "case="])

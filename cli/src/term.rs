@@ -15,10 +15,11 @@ use std::path::Path;
 use std::str::FromStr;
 
 use dogr_shell::commands::{
-    BackendRef, Command, CommandName, Envelope, Key, ReadScope, Reply, Terminals,
+    BackendRef, Command, CommandName, Envelope, Key, ReadScope, Reply, Terminals, WaitReason,
+    WaitSpec,
 };
 use dogr_shell::live::Terminal;
-use dogr_shell::{ActionRequired, Error, ErrorKind};
+use dogr_shell::{ActionRequired, ActivityState, Error, ErrorKind};
 
 use crate::live::{SshFlags, call};
 use crate::saved::{self, Made, Saved};
@@ -194,6 +195,69 @@ pub enum Request {
         /// The whole scrollback (Rex).
         all: bool,
     },
+    /// Wait for a terminal.
+    Wait {
+        /// The terminal, as typed.
+        terminal: String,
+        /// End when the program is idle.
+        idle: bool,
+        /// End when the program is done.
+        done: bool,
+        /// End when the program is blocked.
+        blocked: bool,
+        /// End when this text is printed.
+        output: Option<String>,
+        /// The longest wait in seconds; the library's default when not given.
+        timeout_secs: Option<f64>,
+    },
+}
+
+/// The longest limit of a wait the command line takes, in seconds: a day. A longer one is a mistake in the unit.
+const MAX_WAIT_SECS: f64 = 86_400.0;
+
+/// Turns the flags of `wait` into the library's request.
+///
+/// * `idle`, `done`, `blocked` - the activities that end the wait.
+/// * `output` - the text that ends the wait.
+/// * `timeout_secs` - the limit in seconds, or `None` for the default.
+///
+/// Returns the request; `Err` (exit status 2) for an empty text, and for a limit that is not above zero, not a number
+/// or longer than a day.
+// TEST:term[a_wait_request_is_built_from_the_flags]
+fn wait_spec(
+    idle: bool,
+    done: bool,
+    blocked: bool,
+    output: Option<&str>,
+    timeout_secs: Option<f64>,
+) -> Result<WaitSpec, Error> {
+    let mut spec = WaitSpec::exit();
+    for (wanted, state) in [
+        (idle, ActivityState::Idle),
+        (done, ActivityState::Done),
+        (blocked, ActivityState::Blocked),
+    ] {
+        if wanted {
+            spec.states.push(state);
+        }
+    }
+    if let Some(text) = output {
+        // An empty text is in every text, so it would end the wait at once or never, whichever way it is counted.
+        if text.is_empty() {
+            return Err(invalid("--output needs a text"));
+        }
+        spec.output = Some(text.to_owned());
+    }
+    if let Some(secs) = timeout_secs {
+        if !(secs.is_finite() && secs > 0.0 && secs <= MAX_WAIT_SECS) {
+            return Err(invalid(
+                "--timeout needs a number of seconds above 0 and at most 86400",
+            ));
+        }
+        // Milliseconds are the finest the library counts; a limit below one is rounded up so it stays above zero.
+        spec.timeout_ms = ((secs * 1000.0).round() as u64).max(1);
+    }
+    Ok(spec)
 }
 
 /// Reads `key=value` into a pair; a missing `=` is an error because it would silently be a label with no value.
@@ -305,6 +369,17 @@ impl Request {
                     (None, false) => ReadScope::Default,
                 },
             },
+            Request::Wait {
+                terminal,
+                idle,
+                done,
+                blocked,
+                output,
+                timeout_secs,
+            } => Command::Wait {
+                terminal: one(terminal)?,
+                spec: wait_spec(*idle, *done, *blocked, output.as_deref(), *timeout_secs)?,
+            },
         })
     }
 }
@@ -320,7 +395,8 @@ fn target(command: &Command) -> Option<&Terminal> {
         | Command::Send { terminal, .. }
         | Command::Keys { terminal, .. }
         | Command::Interrupt { terminal }
-        | Command::Read { terminal, .. } => Some(terminal),
+        | Command::Read { terminal, .. }
+        | Command::Wait { terminal, .. } => Some(terminal),
         _ => None,
     }
 }
@@ -439,6 +515,7 @@ pub fn run(
         Request::Keys { .. } => CommandName::Keys,
         Request::Interrupt { .. } => CommandName::Interrupt,
         Request::Read { .. } => CommandName::Read,
+        Request::Wait { .. } => CommandName::Wait,
     };
     let outcome = (|| -> Result<Reply, Error> {
         let parse = |text: &str| terminals.terminal(text);
@@ -514,10 +591,26 @@ pub fn exit_code(error: &Error) -> u8 {
     }
 }
 
+/// The exit status of a command that worked: 0, except 4 for a wait that ended because its time ran out, so that a
+/// script can tell "it happened" from "it did not happen yet" without reading the answer.
+///
+/// * `reply` - the answer.
+// TEST:term[a_wait_that_ran_out_of_time_has_status_4]
+pub fn reply_status(reply: &Reply) -> u8 {
+    match reply {
+        Reply::Wait(outcome) if outcome.reason == WaitReason::Timeout => EXIT_TIMEOUT,
+        _ => 0,
+    }
+}
+
+/// The exit status of a wait that ran out of time.
+pub const EXIT_TIMEOUT: u8 = 4;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::saved::{SavedConnection, SavedKind};
+    use dogr_shell::commands::WaitOutcome;
 
     /// A Rex terminal address in the text form `<session>/<block>`, read the way the backend reads it.
     fn parse(text: &str) -> Result<Terminal, Error> {
@@ -691,6 +784,71 @@ mod tests {
             keep: false,
             size: Some("wide".into()),
         });
+    }
+
+    /// The flags of `wait` become the library's request: the program's ending always, each activity flag adds one,
+    /// the limit is counted in milliseconds, and what cannot be waited for is asked to change.
+    // TEST:term[a_wait_request_is_built_from_the_flags]
+    #[test]
+    fn a_wait_request_is_built_from_the_flags() {
+        let wait = |idle, done, blocked, output: Option<&str>, timeout: Option<f64>| {
+            Request::Wait {
+                terminal: "s/b".into(),
+                idle,
+                done,
+                blocked,
+                output: output.map(str::to_owned),
+                timeout_secs: timeout,
+            }
+            .to_command(&parse)
+        };
+        let Command::Wait { spec, .. } = wait(false, false, false, None, None).unwrap() else {
+            panic!("a wait request is a wait command");
+        };
+        assert_eq!(spec, WaitSpec::exit());
+        let Command::Wait { spec, .. } = wait(true, false, true, Some("ready"), Some(2.5)).unwrap()
+        else {
+            panic!("a wait request is a wait command");
+        };
+        assert_eq!(spec.states, [ActivityState::Idle, ActivityState::Blocked]);
+        assert_eq!(spec.output.as_deref(), Some("ready"));
+        assert_eq!(spec.timeout_ms, 2_500);
+        // A limit below a millisecond is kept above zero instead of becoming "no wait".
+        let Command::Wait { spec, .. } = wait(false, false, false, None, Some(0.0001)).unwrap()
+        else {
+            panic!("a wait request is a wait command");
+        };
+        assert_eq!(spec.timeout_ms, 1);
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, 86_401.0] {
+            let error = wait(false, false, false, None, Some(bad)).unwrap_err();
+            assert_eq!(exit_code(&error), 2, "{bad}: {error}");
+        }
+        let error = wait(false, false, false, Some(""), None).unwrap_err();
+        assert_eq!(exit_code(&error), 2, "{error}");
+        // A wait reads, so it needs no mark and no `--force`.
+        let command = wait(true, false, false, None, None).unwrap();
+        assert!(!command.name().changes());
+    }
+
+    /// Only a wait that ran out of time has a status other than 0.
+    // TEST:term[a_wait_that_ran_out_of_time_has_status_4]
+    #[test]
+    fn a_wait_that_ran_out_of_time_has_status_4() {
+        let outcome = |reason| {
+            Reply::Wait(WaitOutcome {
+                reason,
+                state: None,
+                exit_code: None,
+                signal: None,
+                waited_ms: 5,
+            })
+        };
+        assert_eq!(reply_status(&outcome(WaitReason::Timeout)), EXIT_TIMEOUT);
+        assert_eq!(EXIT_TIMEOUT, 4);
+        for reason in [WaitReason::Exit, WaitReason::State, WaitReason::Output] {
+            assert_eq!(reply_status(&outcome(reason)), 0);
+        }
+        assert_eq!(reply_status(&Reply::Kill), 0);
     }
 
     /// A saved connection allows reading at once and changing only after it was saved with `--write`.

@@ -239,6 +239,28 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Hold until a terminal's program ends, reaches an activity, prints a text, or the time runs out. The program's
+    /// ending always counts. A time limit is an answer, not a failure: it ends with exit status 4.
+    Wait {
+        /// The terminal: an address from `ls`.
+        terminal: String,
+        /// Also end when the program is idle (an idle terminal ends it at once).
+        #[arg(long)]
+        idle: bool,
+        /// Also end when the program is done.
+        #[arg(long)]
+        done: bool,
+        /// Also end when the program is blocked (it waits for an answer, or failed).
+        #[arg(long)]
+        blocked: bool,
+        /// Also end when the terminal prints this text after the wait began (the text on the screen now does not
+        /// count).
+        #[arg(long, value_name = "TEXT")]
+        output: Option<String>,
+        /// The longest wait, in seconds (default 180).
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<f64>,
+    },
     /// Save a connection under a name, choose the current one, list or forget them.
     Use(UseArgs),
     /// Start, list and stop scratch backends that are not yours, to try the commands that change terminals on.
@@ -359,6 +381,25 @@ impl Command {
                     terminal: one(terminal),
                     lines: *lines,
                     all: *all,
+                },
+                false,
+            ),
+            // Waiting changes nothing either.
+            Command::Wait {
+                terminal,
+                idle,
+                done,
+                blocked,
+                output,
+                timeout,
+            } => (
+                R::Wait {
+                    terminal: one(terminal),
+                    idle: *idle,
+                    done: *done,
+                    blocked: *blocked,
+                    output: output.clone(),
+                    timeout_secs: *timeout,
                 },
                 false,
             ),
@@ -701,20 +742,21 @@ fn watch_live(
 /// * `out` - where to write.
 /// * `is_terminal` - whether `out` is a terminal; decides between a table and JSON.
 ///
-/// Returns an error from the backend, or an I/O error text wrapped as a transport error.
-fn run(cli: &Cli, out: &mut impl Write, is_terminal: bool) -> Result<(), Error> {
+/// Returns the exit status of a command that worked (0, or 4 for a wait that ran out of time), or an error from the
+/// backend, or an I/O error text wrapped as a transport error.
+fn run(cli: &Cli, out: &mut impl Write, is_terminal: bool) -> Result<u8, Error> {
     // The probe is not a view of a backend: it runs inside a terminal and talks to the benchmark.
     if let Command::Probe(args) = &cli.command {
-        return run_probe(args);
+        return run_probe(args).map(|()| 0);
     }
     if let Command::Bench { command } = &cli.command {
-        return run_bench(cli, command, out, is_terminal);
+        return run_bench(cli, command, out, is_terminal).map(|()| 0);
     }
     if let Command::Use(args) = &cli.command {
-        return run_use(cli, args, out, is_terminal);
+        return run_use(cli, args, out, is_terminal).map(|()| 0);
     }
     if let Command::Scratch { command } = &cli.command {
-        return run_scratch(cli, command, out, is_terminal);
+        return run_scratch(cli, command, out, is_terminal).map(|()| 0);
     }
     if let Some((request, force)) = cli.command.request() {
         return run_terminal(cli, &request, force, out, is_terminal);
@@ -724,7 +766,7 @@ fn run(cli: &Cli, out: &mut impl Write, is_terminal: bool) -> Result<(), Error> 
     if let Opened::Live(live) = &opened {
         live.close();
     }
-    result
+    result.map(|()| 0)
 }
 
 /// Runs a command that shows a source.
@@ -822,7 +864,7 @@ fn run_terminal(
     force: bool,
     out: &mut impl Write,
     is_terminal: bool,
-) -> Result<(), Error> {
+) -> Result<u8, Error> {
     // What a terminal shows cannot be made safe to share by replacing names, so a request to do so is refused before
     // anything is read.
     if cli.redact && matches!(request, term::Request::Read { .. }) {
@@ -862,10 +904,11 @@ fn run_terminal(
     match &done.envelope.outcome {
         Ok(reply) => {
             if json {
-                write_json(out, &done.envelope, is_terminal).map_err(write_error)
+                write_json(out, &done.envelope, is_terminal).map_err(write_error)?;
             } else {
-                write!(out, "{}", render::reply_table(reply)).map_err(write_error)
+                write!(out, "{}", render::reply_table(reply)).map_err(write_error)?;
             }
+            Ok(term::reply_status(reply))
         }
         Err(error) => {
             if json {
@@ -1130,14 +1173,15 @@ fn run_bench(
 
 /// Entry point: parses the command line, runs the command and turns an error into an exit status: 2 when the command
 /// line cannot be followed (the person must change it), 3 when the backend cannot do what was asked, 1 for everything
-/// else (see [`term::exit_code`]).
+/// else (see [`term::exit_code`]). A wait that ran out of time worked and has the status 4
+/// (see [`term::reply_status`]).
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let stdout = io::stdout();
     let is_terminal = stdout.is_terminal();
     let mut out = stdout.lock();
     match run(&cli, &mut out, is_terminal) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(status) => ExitCode::from(status),
         Err(error) => {
             eprintln!("error: {error}");
             ExitCode::from(term::exit_code(&error))

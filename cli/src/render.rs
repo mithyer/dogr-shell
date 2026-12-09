@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use dogr_shell::commands::{CommandName, Reply, TerminalEntry};
+use dogr_shell::commands::{CommandName, Reply, TerminalEntry, WaitOutcome, WaitReason};
 
 use crate::saved::{Saved, SavedKind};
 use dogr_shell::{
@@ -129,17 +129,24 @@ fn tab_lines(out: &mut String, t: &Tab) {
     }
 }
 
-/// The facts of one pane on one line, each with a leading space: its state, size, program, folder and title.
+/// The word for an activity, as the tables and the JSON write it.
 ///
-/// * `p` - the pane.
-fn pane_summary(p: &Pane) -> String {
-    let state = match p.activity.state {
+/// * `state` - the activity.
+fn state_word(state: ActivityState) -> &'static str {
+    match state {
         ActivityState::Idle => "idle",
         ActivityState::Working => "working",
         ActivityState::Blocked => "blocked",
         ActivityState::Done => "done",
         ActivityState::Unknown => "unknown",
-    };
+    }
+}
+
+/// The facts of one pane on one line, each with a leading space: its state, size, program, folder and title.
+///
+/// * `p` - the pane.
+fn pane_summary(p: &Pane) -> String {
+    let state = state_word(p.activity.state);
     let failed = if p.activity.failed { " (failed)" } else { "" };
     let size = p
         .size
@@ -229,6 +236,36 @@ pub fn entry_table(entry: &TerminalEntry) -> String {
     out
 }
 
+/// Renders the answer of `wait` as one line of `key=value` words that a person reads and a script can split.
+///
+/// * `outcome` - the answer.
+///
+/// Returns text that ends with a newline: the reason, then the activity, the exit code and the signal when they are
+/// known, then how long the wait lasted in seconds.
+// TEST:render[a_wait_answer_is_one_line]
+pub fn wait_line(outcome: &WaitOutcome) -> String {
+    let reason = match outcome.reason {
+        WaitReason::Exit => "exit",
+        WaitReason::State => "state",
+        WaitReason::Output => "output",
+        WaitReason::Timeout => "timeout",
+        // A reason a newer library adds is shown as what it is called there.
+        other => return format!("reason={other:?}\n"),
+    };
+    let mut line = format!("reason={reason}");
+    if let Some(state) = outcome.state {
+        let _ = write!(line, " state={}", state_word(state));
+    }
+    if let Some(code) = outcome.exit_code {
+        let _ = write!(line, " exit_code={code}");
+    }
+    if let Some(signal) = outcome.signal {
+        let _ = write!(line, " signal={signal}");
+    }
+    let _ = writeln!(line, " waited={:.1}s", outcome.waited_ms as f64 / 1000.0);
+    line
+}
+
 /// Renders what a command answered, for a person at a terminal.
 ///
 /// * `reply` - the answer.
@@ -249,6 +286,7 @@ pub fn reply_table(reply: &Reply) -> String {
             }
             text
         }
+        Reply::Wait(outcome) => wait_line(outcome),
         _ => "done\n".to_owned(),
     }
 }
@@ -388,6 +426,37 @@ mod tests {
         assert!(text.contains("label        dgr.made=1\n"));
     }
 
+    /// A wait answer is one line of words: the reason first, then what the backend knew, then the time.
+    // TEST:render[a_wait_answer_is_one_line]
+    #[test]
+    fn a_wait_answer_is_one_line() {
+        let line = |reason, state, exit_code, signal| {
+            wait_line(&WaitOutcome {
+                reason,
+                state,
+                exit_code,
+                signal,
+                waited_ms: 1_234,
+            })
+        };
+        assert_eq!(
+            line(WaitReason::Exit, None, Some(7), None),
+            "reason=exit exit_code=7 waited=1.2s\n"
+        );
+        assert_eq!(
+            line(WaitReason::Exit, Some(ActivityState::Idle), None, Some(9)),
+            "reason=exit state=idle signal=9 waited=1.2s\n"
+        );
+        assert_eq!(
+            line(WaitReason::State, Some(ActivityState::Blocked), None, None),
+            "reason=state state=blocked waited=1.2s\n"
+        );
+        assert_eq!(
+            line(WaitReason::Output, None, None, None),
+            "reason=output waited=1.2s\n"
+        );
+    }
+
     /// Each kind of answer has a plain form: the list, the facts, the new address, or `done`.
     // TEST:render[a_reply_is_shown_for_a_person]
     #[test]
@@ -411,6 +480,17 @@ mod tests {
         assert_eq!(read("a\nb"), "a\nb\n");
         assert_eq!(read("a\n"), "a\n");
         assert_eq!(read(""), "\n");
+        // A wait is one line (see `a_wait_answer_is_one_line`).
+        assert_eq!(
+            reply_table(&Reply::Wait(WaitOutcome {
+                reason: WaitReason::Timeout,
+                state: None,
+                exit_code: None,
+                signal: None,
+                waited_ms: 1_500
+            })),
+            "reason=timeout waited=1.5s\n"
+        );
         assert_eq!(
             commands_line(&[CommandName::Ls, CommandName::Kill]),
             "commands     ls kill\n"
