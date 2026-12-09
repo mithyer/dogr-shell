@@ -9,8 +9,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use dogr_shell::watch::WorldWatch;
-use dogr_shell::{AttachOptions, Attachment, BackendKind, Error, ErrorKind, PaneId, Size};
+use dogr_shell::watch::{WatchState, WorldWatch};
+use dogr_shell::{AttachOptions, Attachment, BackendKind, Error, ErrorKind, PaneId, Size, World};
 
 use crate::source::Source;
 
@@ -79,6 +79,23 @@ pub trait Live: Send + Sync {
 
     /// Closes the connection (and the forward under it, when there is one).
     fn close(&self);
+}
+
+/// Reads one snapshot of the world of a live backend: starts a watch, waits for its first world and returns it.
+///
+/// * `live` - the connection.
+///
+/// Returns the world (its `backend` field says what the backend is), the reason the watch ended, or a timeout error.
+// TEST:live_cli[a_scratch_core_is_shown_and_watched, a_scratch_rex_is_shown_and_watched]
+pub fn snapshot(live: &dyn Live) -> Result<World, Error> {
+    let watch = live.watch(1)?;
+    if let Some(world) = watch.wait_newer(None, STEP) {
+        return Ok(world);
+    }
+    match watch.state() {
+        WatchState::Ended(error) => Err(error),
+        WatchState::Live => Err(Error::new(ErrorKind::Timeout, "no world arrived in time")),
+    }
 }
 
 /// The settings of the system `ssh` the tool runs for an `ssh://` address.
