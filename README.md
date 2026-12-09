@@ -33,6 +33,74 @@ not built. A stable API and releases do not exist yet. Until the first tag the A
 
 Cargo features: `herdr` (the herdr-core adapter) and `rex` (the Rex adapter; it brings in `tungstenite` for the WebSocket framing), both on by default.
 
+## The `dgr` tool: commands and the backend calls behind them
+
+`dgr` goes through the library, so one command runs on either backend. The tables say what each command does and which
+calls of herdr-core and of Rex it makes. The facts are from the code (`src/herdr/`, `src/rex/`) and the design page
+(sections 10 and 11).
+
+### Commands
+
+| Command | What it does | Changes anything on the backend? |
+|---|---|---|
+| `dgr info` | Which backend, its version, and what it can do (the capabilities a client decides by). | No |
+| `dgr world` | One snapshot of the world: machines, workspaces, tabs, panes. A table on a terminal, JSON when piped. | No |
+| `dgr watch` | The world again at every change, one JSON object per line, until the backend goes away. | No |
+| `dgr bench run <scenario>` | Measures one scenario and prints JSON Lines (a short summary goes to standard error). | Yes: starts and ends one terminal. It does so on a scratch instance it makes itself, unless `--allow-attach` is given. |
+| `dgr bench compare a.jsonl b.jsonl` | Compares two record files; exit status 2 when they were measured differently (`--force` compares anyway). | No (reads files) |
+
+Options of every command: `--json` (also the default when the output is not a terminal) and `--redact` (replaces names,
+folders, titles, hosts and ids with placeholders, so the output can be shared).
+
+### Choosing the backend (the source)
+
+| Option | Source | Contacts a backend? |
+|---|---|---|
+| `--stub herdr` or `--stub rex` | A built-in synthetic world. The default when nothing is given. | No |
+| `--fixture <file>` | A world file written earlier by `world --json`. | No |
+| `--socket <path>` | A running herdr-core, through its own Unix socket (an absolute path; a session name is not looked up yet). | Yes |
+| `--rex <address>` | A running Rex server: `unix:///path`, an absolute path, or `ssh://[user@]host[:port]` (with `--ssh-config` and `--ssh-identity`). The system `ssh` forwards the server's socket; the tool never starts a Rex server. | Yes |
+| `--backend herdr` or `--backend rex` (only `bench run`) | A scratch instance that `dgr` starts and removes itself. The programs come from `--hc` and `--rex-program`, or from `DOGR_SHELL_HC` and `DOGR_SHELL_REX`. | Only its own |
+
+### What each backend is asked
+
+| Step | Used by | herdr-core | Rex |
+|---|---|---|---|
+| Connect and learn the capabilities | every live command | `hello` on the core's Unix socket (JSON-RPC 2.0, one message per line; the reply lists the methods) | WebSocket `GET /api/control`, then `server.version` and `server.status` |
+| Read the world | `world`, `watch`, `bench` | The event stream `events.subscribe` (its first message holds the terminals), `machine.list`, and `doc.get` for the layout document of each machine | `session.list`; for each session `session.view` and `session.list_blocks`; for each terminal block `com.superlogical.terminal.` `title`, `pwd`, `process`, `program_status`, `size` |
+| Keep it current | `watch` | The event stream says when a terminal or a document changed; a slow tick asks `machine.list` again | `session.attach_all` once; an event such as `session_view_changed` makes the watch read that session again; terminal facts are polled |
+| Start a terminal | `bench run` | `terminal.run` (a shell, with a label) | `session.create` (one window, the terminal flavor `com.superlogical.terminal.shell`) |
+| Attach to it | `bench run` | `terminal.attach`: a framed channel on the same socket (DATA, CREDIT, CLOSE and RESIZE frames, 256 KiB credit), with a history option | `data.connect` (a single-use ticket), then WebSocket `GET /api/data`: one libghostty snapshot of the screen and its history, then live output with APC messages |
+| Type | `bench run` | A DATA frame of bytes | `com.superlogical.terminal.write`, UTF-8 text only (no byte-safe route) |
+| Resize | `bench run` | A RESIZE frame (the newest viewer leads) | `session.own_block`, `com.superlogical.terminal.resize`, `session.disown_block` |
+| End the terminal | `bench run` | `terminal.kill` | `session.destroy` (the session that the benchmark made for it) |
+
+The library also has calls that `dgr` does not use: herdr-core's `machine.add`, `machine.rm`, `machine.connect`,
+`machine.exec`, `doc.set` and `terminal.put`; Rex's `block.close` and the layout calls `session.new_split`,
+`session.move_block`, `session.swap_blocks`, `session.resize_pane` and `session.new_window`. They are for Dogr Desktop.
+
+### The benchmark scenarios
+
+| Scenario | What it measures | herdr-core | Rex |
+|---|---|---|---|
+| `first_byte` | Time from attach to the first byte of any item | yes | yes |
+| `live_ready` | Time from attach until a request typed right after attach is answered (the whole initial state has arrived by then) | yes | yes |
+| `ready_offset` | The size of the drawable part of the restore snapshot | skipped (no snapshot) | yes |
+| `echo_latency` | The round trip of one typed request on a steady attachment (p50, p95, p99) | yes | yes |
+| `resize_settle` | Time for a size change to arrive: the effective size, and output that shows it | yes, as `size_output` (the time to output that shows the new size); `resize_item` is skipped because the controlling attachment gets no `Resize` item | yes, both `size_output` and `resize_item` |
+
+Every record says how many bytes were sent and received and how many inputs the backend refused, so a number never hides a
+loss. The first numbers are in `docs/design.md`, section 12.4.
+
+### What `dgr` does not do yet
+
+| Gap | Why, and what is planned |
+|---|---|
+| Six scenarios are not built: `input_integrity`, `flood`, `reconnect`, `world_latency`, `scale`, `transport` | They are Milestone 6. Until then nothing measures SSH latency, a flood of output, reconnection, many panes, memory or a slow consumer, and the first numbers are one run each on one computer over a local socket. |
+| No command that starts, attaches to, types into, resizes or ends a terminal by itself | Only `bench` does these, on a scratch instance. The commands that connect to a running backend only read (design D21). The library has the calls; a command for them would need its own safety rules. |
+| herdr-core is reached only by an absolute socket path, and only on this computer | Finding the socket from a session name needs the endpoint rules of the design (Q4). Rex has `ssh://`; for herdr-core the core reaches its other machines itself. |
+| No release | There is no tag and no install step: build it with `cargo build --release -p dogr-shell-cli` (D20). |
+
 ## Design
 
 The design draft, decisions, unified model, output format, packaging and benchmark plan are in [docs/design.md](docs/design.md).
