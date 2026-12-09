@@ -16,8 +16,8 @@ use dogr_shell::commands::{
 use dogr_shell::live::{StartOptions, Terminal};
 use dogr_shell::rex::RexLive;
 use dogr_shell::{
-    ActivityState, Axis, CallOptions, ConnectionId, ErrorKind, Limits, MachineId, PaneId, ReadFile,
-    ScopedMachineId,
+    ActivityState, Axis, CallOptions, ConnectionId, ErrorKind, Limits, LinkState, MachineId,
+    Origin, PaneId, ReadFile, ScopedMachineId,
 };
 use rexcommon::{Answer, FakeRex, open_with};
 use serde_json::{Value, json};
@@ -70,6 +70,14 @@ fn start() -> (FakeRex, Blocks, RexLive) {
             "session.list" => Answer::Ok(json!({"sessions": [
                 {"session_id": "session:1", "label": "work"}]})),
             "session.view" => Answer::Ok(view("block:l")),
+            // The host list: one other server, one that is this server itself (its `host_id` is the fake's
+            // `host-1`, so the list must skip it) and one whose endpoints are not set yet.
+            "hosts.list" => Answer::Ok(json!({"hosts": [
+                {"id": "host:a", "label": "studio",
+                 "endpoints": ["studio.example.test", "unix:///tmp/studio.sock"]},
+                {"id": "host:me", "label": "this one", "host_id": "host-1", "endpoints": ["127.0.0.1"]},
+                {"id": "host:c", "label": "unset", "endpoints": null}
+            ], "hash": "h1"})),
             "session.list_blocks" => {
                 let held = answers.lock().unwrap();
                 let mut entries: Vec<Value> = held.iter().map(|id| block(id)).collect();
@@ -567,21 +575,43 @@ fn label_keep_and_interrupt_are_unsupported() {
     assert!(sent(&fake, "block.event").is_empty());
 }
 
-/// Rex has no machine registry, no file reads and no documents (D34): the three commands say so, and nothing about
-/// them goes on the wire.
-// TEST:commands_rex[machines_files_and_documents_are_unsupported]
+/// The machine list of Rex is its host list (D35): the server itself first and connected, then every other entry as an
+/// address book entry with its addresses and no link state. One `hosts.list` call goes on the wire, and the server's
+/// own entry in the list is not shown twice.
+// TEST:commands_rex[the_host_list_is_the_machine_list]
 #[test]
-fn machines_files_and_documents_are_unsupported() {
+fn the_host_list_is_the_machine_list() {
     let (fake, _blocks, live) = start();
-    for command in [
-        CommandName::MachineLs,
-        CommandName::FileRead,
-        CommandName::DocGet,
-    ] {
+    assert!(live.supports(CommandName::MachineLs));
+    let Reply::MachineLs(entries) = live.execute(&Command::MachineLs, quick()).unwrap() else {
+        panic!("not a machine list")
+    };
+    assert_eq!(sent(&fake, "hosts.list").len(), 1);
+    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(names.len(), 3, "{names:?}");
+    assert_eq!(entries[0].id, "host-1");
+    assert_eq!(entries[0].origin, Origin::Host);
+    assert_eq!(entries[0].link, Some(LinkState::Connected));
+    assert_eq!(entries[1].name, "studio");
+    assert_eq!(entries[1].origin, Origin::AddressBook);
+    assert_eq!(entries[1].link, None);
+    assert_eq!(
+        entries[1].endpoints,
+        ["studio.example.test", "unix:///tmp/studio.sock"]
+    );
+    assert_eq!(entries[2].name, "unset");
+    assert!(entries[2].endpoints.is_empty());
+}
+
+/// Rex has no file reads and no documents (D34): the two commands say so, and nothing about them goes on the wire.
+// TEST:commands_rex[files_and_documents_are_unsupported]
+#[test]
+fn files_and_documents_are_unsupported() {
+    let (fake, _blocks, live) = start();
+    for command in [CommandName::FileRead, CommandName::DocGet] {
         assert!(!live.supports(command), "{command}");
     }
     let calls = [
-        Command::MachineLs,
         Command::FileRead {
             on: None,
             file: ReadFile {

@@ -268,7 +268,7 @@ enum Command {
         #[command(subcommand)]
         command: LayoutCommand,
     },
-    /// The machines a backend reaches. Only herdr-core has a list; Rex ends with exit status 3.
+    /// The machines a backend reaches. herdr-core lists its machines; Rex lists its own server and its host list (addresses only, no link state).
     Machine {
         /// What to do.
         #[command(subcommand)]

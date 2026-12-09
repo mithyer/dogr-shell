@@ -79,6 +79,11 @@ impl RexLive {
         self
     }
 
+    /// The name the server's machine has in the world and in the machine list.
+    pub(super) fn machine_name(&self) -> &str {
+        &self.machine_name
+    }
+
     /// The connection underneath, for the calls that only Rex has.
     pub fn connection(&self) -> &RexConnection {
         &self.connection

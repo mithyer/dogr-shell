@@ -111,6 +111,10 @@ pub enum Origin {
     Host,
     /// A machine the connection's host reaches (herdr-core: added with `machine.add`).
     Proxied,
+    /// An address the backend keeps in a list and does not connect itself (Rex: an entry of the server's host list,
+    /// which a client opens its own connection to). It is only ever in a machine list, never on a machine of a
+    /// [`World`], because it has no terminals the connection could show.
+    AddressBook,
 }
 
 /// How a proxied machine is reached.

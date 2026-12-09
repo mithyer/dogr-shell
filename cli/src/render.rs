@@ -74,6 +74,7 @@ fn origin_word(origin: Origin) -> &'static str {
     match origin {
         Origin::Host => "host",
         Origin::Proxied => "proxied",
+        Origin::AddressBook => "address book",
     }
 }
 
@@ -300,14 +301,14 @@ pub fn machines_table(machines: &[MachineEntry]) -> String {
     }
     let mut out = String::new();
     for m in machines {
-        let _ = write!(
-            out,
-            "{} (id {}, {}, {}",
-            m.name,
-            m.id,
-            origin_word(m.origin),
-            link_word(&m.link)
-        );
+        let _ = write!(out, "{} (id {}, {}", m.name, m.id, origin_word(m.origin));
+        // An address-book entry has no link: the backend does not connect it, so nothing is said about one.
+        if let Some(link) = &m.link {
+            let _ = write!(out, ", {}", link_word(link));
+        }
+        if !m.endpoints.is_empty() {
+            let _ = write!(out, ", at {}", m.endpoints.join(", "));
+        }
         if let Some(route) = &m.route {
             let _ = write!(out, ", {}", route_words(route));
         }
@@ -472,7 +473,8 @@ mod tests {
             host: None,
             origin: Origin::Host,
             route: None,
-            link: LinkState::Connected,
+            endpoints: Vec::new(),
+            link: Some(LinkState::Connected),
             link_detail: None,
             version: None,
             temporary: false,
@@ -486,15 +488,30 @@ mod tests {
                 target: "me@box.example.test".into(),
                 kind: RouteKind::Ssh,
             }),
-            link: LinkState::Unreachable,
+            endpoints: Vec::new(),
+            link: Some(LinkState::Unreachable),
             link_detail: Some("no route".into()),
             version: Some("1.2.3".into()),
             temporary: false,
         };
+        // A Rex host-list entry has addresses and no link, and the line says nothing about a link.
+        let listed = MachineEntry {
+            id: "host:a".into(),
+            name: "studio".into(),
+            host: None,
+            origin: Origin::AddressBook,
+            route: None,
+            endpoints: vec!["studio.example.test".into(), "unix:///tmp/x.sock".into()],
+            link: None,
+            link_detail: None,
+            version: None,
+            temporary: false,
+        };
         assert_eq!(
-            machines_table(&[host, boxed]),
+            machines_table(&[host, boxed, listed]),
             "laptop (id core-1, host, connected)\n\
-             box (id box-id, proxied, unreachable, via ssh me@box.example.test, no route, version 1.2.3)\n"
+             box (id box-id, proxied, unreachable, via ssh me@box.example.test, no route, version 1.2.3)\n\
+             studio (id host:a, address book, at studio.example.test, unix:///tmp/x.sock)\n"
         );
     }
 

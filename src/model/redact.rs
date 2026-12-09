@@ -52,7 +52,7 @@ impl Redactor {
     ///
     /// * `prefix` - the category, which also starts the placeholder (`path` gives `path-1`).
     /// * `text` - the original text.
-    fn text(&mut self, prefix: &'static str, text: &str) -> String {
+    pub(crate) fn text(&mut self, prefix: &'static str, text: &str) -> String {
         if text.is_empty() {
             return String::new();
         }

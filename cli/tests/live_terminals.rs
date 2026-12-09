@@ -189,8 +189,9 @@ fn walk(kind: &str, name: &str) {
     assert_eq!(commands.contains(&"interrupt"), labels, "{commands:?}");
     // Only Rex edits its layout through commands.
     assert_eq!(commands.contains(&"layout"), !labels, "{commands:?}");
-    // Only herdr-core has a machine list, file reads and documents.
-    for name in ["machine_ls", "file_read", "doc_get"] {
+    // Both have a machine list (herdr-core's machines, Rex's host list); only herdr-core has file reads and documents.
+    assert!(commands.contains(&"machine_ls"), "{commands:?}");
+    for name in ["file_read", "doc_get"] {
         assert_eq!(commands.contains(&name), labels, "{name}: {commands:?}");
     }
 
@@ -322,8 +323,9 @@ fn walk(kind: &str, name: &str) {
         rig.cmd(&["interrupt", &address]).failed(3, "unsupported");
     }
 
-    // `machine ls`, `file read` and `doc get` only read, so any person may send them, with no terminal of theirs. herdr-core
-    // answers; Rex has no counterpart and ends with status 3 and the kind `unsupported`.
+    // `machine ls`, `file read` and `doc get` only read, so any person may send them, with no terminal of theirs.
+    // herdr-core answers all three; Rex answers `machine ls` with its host list (the server first) and has no
+    // counterpart for the other two, which end with status 3 and the kind `unsupported`.
     let text_file = rig.config.join("walk.txt");
     std::fs::write(&text_file, "one\ntwo\nthree\n").unwrap();
     let path = text_file.to_str().unwrap();
@@ -367,11 +369,19 @@ fn walk(kind: &str, name: &str) {
         assert!(!text.contains(&own_name), "{text}");
         assert_eq!(rig.cmd(&["--redact", "doc", "get", "x"]).code, 2);
     } else {
-        for args in [
-            &["machine", "ls"][..],
-            &["file", "read", path],
-            &["doc", "get", "notes"],
-        ] {
+        let machines = rig.go(&stranger, None, &["machine", "ls"], true);
+        let list = machines.ok(kind, "machine_ls")["result"].clone();
+        assert_eq!(list[0]["origin"], "host", "{list}");
+        assert_eq!(list[0]["link"], "connected", "{list}");
+        let own_name = list[0]["name"].as_str().expect("a name").to_owned();
+        // `--redact` replaces the name and the id. The name is looked at in the entry only: Rex's default name
+        // (`rex`) is also the word of the backend kind in the envelope.
+        let redacted = rig.cmd(&["--redact", "machine", "ls"]);
+        let hidden = &redacted.ok(kind, "machine_ls")["result"][0];
+        assert_ne!(hidden["name"], own_name, "{hidden}");
+        assert_ne!(hidden["id"], list[0]["id"], "{hidden}");
+        assert_eq!(hidden["origin"], "host", "{hidden}");
+        for args in [&["file", "read", path][..], &["doc", "get", "notes"]] {
             rig.go(&stranger, None, args, true).failed(3, "unsupported");
         }
     }

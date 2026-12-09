@@ -8,6 +8,7 @@ mod attachment;
 mod control;
 mod errors;
 mod handshake;
+mod hosts;
 mod layout;
 mod live;
 mod mapping;

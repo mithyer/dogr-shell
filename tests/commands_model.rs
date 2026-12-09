@@ -180,7 +180,8 @@ fn machine_entry() -> MachineEntry {
             target: "me@box.example.test".into(),
             kind: RouteKind::Ssh,
         }),
-        link: LinkState::Unreachable,
+        endpoints: Vec::new(),
+        link: Some(LinkState::Unreachable),
         link_detail: Some("no route to box.example.test".into()),
         version: Some("1.2.3".into()),
         temporary: false,
@@ -748,7 +749,7 @@ fn a_machine_entry_has_no_terminals_and_is_redacted() {
         name: "my laptop".into(),
         origin: Origin::Host,
         route: None,
-        link: LinkState::Connected,
+        link: Some(LinkState::Connected),
         link_detail: None,
         ..entry.clone()
     };
@@ -767,13 +768,59 @@ fn a_machine_entry_has_no_terminals_and_is_redacted() {
     }
     // What is not personal stays: the kind of route, the link, the version and the origin.
     assert_eq!(redacted[1].origin, Origin::Proxied);
-    assert_eq!(redacted[1].link, LinkState::Unreachable);
+    assert_eq!(redacted[1].link, Some(LinkState::Unreachable));
     assert_eq!(redacted[1].version.as_deref(), Some("1.2.3"));
     assert_eq!(redacted[1].route.as_ref().unwrap().kind, RouteKind::Ssh);
     assert_ne!(redacted[0].id, redacted[1].id);
     // The same list always gives the same output, and the input is untouched.
     assert_eq!(redacted, MachineEntry::redact_all(&list));
     assert_eq!(list[1], entry);
+}
+
+/// A Rex host-list entry has addresses and no link state: its JSON says so without a made-up state, it reads back as
+/// the same entry, and the redacted copy hides every address while it keeps the origin.
+// TEST:commands_model[an_address_book_entry_has_endpoints_and_no_link]
+#[test]
+fn an_address_book_entry_has_endpoints_and_no_link() {
+    let entry = MachineEntry {
+        id: "host:1234".into(),
+        name: "studio".into(),
+        host: None,
+        origin: Origin::AddressBook,
+        route: None,
+        endpoints: vec![
+            "studio.example.test".into(),
+            "unix:///tmp/studio.sock".into(),
+        ],
+        link: None,
+        link_detail: None,
+        version: None,
+        temporary: false,
+    };
+    let value = serde_json::to_value(&entry).unwrap();
+    assert_eq!(
+        value,
+        json!({"id": "host:1234", "name": "studio", "origin": "address_book",
+               "endpoints": ["studio.example.test", "unix:///tmp/studio.sock"], "temporary": false})
+    );
+    assert!(
+        value.get("link").is_none(),
+        "a link that is not known is not written"
+    );
+    assert_eq!(
+        serde_json::from_value::<MachineEntry>(value).unwrap(),
+        entry
+    );
+
+    let redacted = MachineEntry::redact_all(std::slice::from_ref(&entry));
+    let text = serde_json::to_string(&redacted).unwrap();
+    for secret in ["host:1234", "studio", "example.test", "/tmp/"] {
+        assert!(!text.contains(secret), "{secret} is still there: {text}");
+    }
+    assert_eq!(redacted[0].origin, Origin::AddressBook);
+    assert_eq!(redacted[0].link, None);
+    assert_eq!(redacted[0].endpoints.len(), 2);
+    assert_ne!(redacted[0].endpoints[0], redacted[0].endpoints[1]);
 }
 
 /// The file and document requests are written as plain objects and a script can leave out what it does not need.

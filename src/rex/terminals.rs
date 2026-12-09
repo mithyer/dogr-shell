@@ -10,14 +10,15 @@ use serde_json::{Value, json};
 
 use crate::cancel::CallOptions;
 use crate::commands::{
-    CommandName, Key, KeyCode, LayoutAction, LayoutPlacement, LayoutResult, LayoutSide, ReadKind,
-    ReadOutput, ReadScope, TerminalEntry, Terminals, WaitOutcome, WaitReason, WaitSpec,
-    first_world, foreign,
+    CommandName, Key, KeyCode, LayoutAction, LayoutPlacement, LayoutResult, LayoutSide,
+    MachineEntry, ReadKind, ReadOutput, ReadScope, TerminalEntry, Terminals, WaitOutcome,
+    WaitReason, WaitSpec, first_world, foreign,
 };
 use crate::error::{ActionRequired, Error, ErrorKind};
 use crate::live::Terminal;
 use crate::model::BackendInfo;
 
+use super::hosts;
 use super::layout::{Placement, Side};
 use super::live::RexLive;
 use super::mapping::activity;
@@ -128,11 +129,21 @@ impl Terminals for RexLive {
             CommandName::Label
                 | CommandName::Keep
                 | CommandName::Interrupt
-                // Rex has no registry of machines, and its files and documents are not behind its server (D34).
-                | CommandName::MachineLs
+                // Rex has no call that reads the lines of a file, and no documents (D34). Its host list is its
+                // machine list (D35), so `machine_ls` is supported.
                 | CommandName::FileRead
                 | CommandName::DocGet
         )
+    }
+
+    // TEST:commands_rex[the_host_list_is_the_machine_list]
+    fn machines(&self, call: CallOptions) -> Result<Vec<MachineEntry>, Error> {
+        let reply = self.connection().call("hosts.list", json!({}), call)?;
+        let facts = self.connection().facts();
+        // This server first, as herdr-core lists its own host first; then the addresses it keeps (D35).
+        let mut list = vec![hosts::own(facts, self.machine_name())];
+        list.extend(hosts::address_book(&reply, &facts.host_id)?);
+        Ok(list)
     }
 
     // TEST:commands_rex[a_terminal_address_is_read_from_text]

@@ -25,7 +25,7 @@ use dogr_shell::live::{Live, StartOptions, Terminal};
 use dogr_shell::rex::RexLive;
 use dogr_shell::{
     AckMode, ActionRequired, AttachOptions, Attachment, Axis, CallOptions, ConnectionId, ErrorKind,
-    Size, StreamItem,
+    LinkState, Origin, Size, StreamItem,
 };
 use rexcommon::isolated::IsolatedRex;
 
@@ -148,8 +148,9 @@ fn listed(live: &RexLive, terminal: &Terminal) -> Option<dogr_shell::commands::T
         .find(|e| &e.address == terminal)
 }
 
-/// Every command a Rex server supports works on a real terminal and does what it says; the six it has no
-/// counterpart for say so (label, keep and interrupt; the machine list, a file read and a document read).
+/// Every command a Rex server supports works on a real terminal and does what it says; the five it has no
+/// counterpart for say so (label, keep and interrupt; a file read and a document read). The machine list is the
+/// server's host list (D35): the server itself, then what `hosts.put` stored.
 // TEST:commands_rex_live[every_command_works_on_a_real_server]
 #[test]
 #[ignore = "needs a Rex server program: set DOGR_SHELL_REX"]
@@ -161,23 +162,52 @@ fn every_command_works_on_a_real_server() {
             CommandName::Label,
             CommandName::Keep,
             CommandName::Interrupt,
-            CommandName::MachineLs,
             CommandName::FileRead,
             CommandName::DocGet,
         ] {
             assert!(!live.supports(command), "{command}");
         }
-        // The three of phase 3 are refused by the library on a real server too, and are not a transport failure.
-        for command in [
-            Command::MachineLs,
-            Command::DocGet {
-                on: None,
-                name: "notes".into(),
-            },
-        ] {
-            let error = live.execute(&command, call()).unwrap_err();
-            assert_eq!(error.kind, ErrorKind::Unsupported, "{command:?}");
-        }
+        assert!(live.supports(CommandName::MachineLs));
+        // A document read, which Rex lacks, is refused by the library on a real server too, and is not a transport
+        // failure.
+        let doc = Command::DocGet {
+            on: None,
+            name: "notes".into(),
+        };
+        let error = live.execute(&doc, call()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{doc:?}");
+        // The machine list: the server first and connected; a host stored with `hosts.put` is an address book entry
+        // with its address and no link state, and it is gone after `hosts.remove`.
+        let machines = |live: &RexLive| match live.execute(&Command::MachineLs, call()).unwrap() {
+            Reply::MachineLs(entries) => entries,
+            other => panic!("not a machine list: {other:?}"),
+        };
+        let alone = machines(&live);
+        assert_eq!(alone.len(), 1, "{alone:?}");
+        assert_eq!(alone[0].origin, Origin::Host);
+        assert_eq!(alone[0].link, Some(LinkState::Connected));
+        live.connection()
+            .call(
+                "hosts.put",
+                serde_json::json!({"host": {"label": "dgr-made-up", "endpoints": ["made-up.example.test"]}}),
+                call(),
+            )
+            .expect("hosts.put");
+        let listed_hosts = machines(&live);
+        assert_eq!(listed_hosts.len(), 2, "{listed_hosts:?}");
+        assert_eq!(listed_hosts[1].name, "dgr-made-up");
+        assert_eq!(listed_hosts[1].origin, Origin::AddressBook);
+        assert_eq!(listed_hosts[1].link, None);
+        assert_eq!(listed_hosts[1].endpoints, ["made-up.example.test"]);
+        live.connection()
+            .call(
+                "hosts.remove",
+                serde_json::json!({"id": listed_hosts[1].id}),
+                call(),
+            )
+            .expect("hosts.remove");
+        assert_eq!(machines(&live).len(), 1);
+
         let terminal = shell(&live);
         let entry = listed(&live, &terminal).expect("ls shows the new terminal");
         assert_eq!(entry.text, terminal.to_string());
