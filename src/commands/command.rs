@@ -16,6 +16,7 @@ use crate::live::{StartOptions, Terminal};
 use crate::model::{BackendKind, Pane, Redactor};
 
 use super::key::Key;
+use super::layout::{LayoutAction, LayoutResult};
 use super::read::{ReadOutput, ReadScope};
 use super::wait::{WaitOutcome, WaitSpec};
 
@@ -52,11 +53,13 @@ pub enum CommandName {
     Read,
     /// Hold until a terminal's program ends, reaches an activity or prints a text.
     Wait,
+    /// Change how the terminals of a window are arranged (Rex only).
+    Layout,
 }
 
 impl CommandName {
     /// Every command, in the order the documentation lists them.
-    pub const ALL: [CommandName; 12] = [
+    pub const ALL: [CommandName; 13] = [
         CommandName::Ls,
         CommandName::Get,
         CommandName::Run,
@@ -69,6 +72,7 @@ impl CommandName {
         CommandName::Interrupt,
         CommandName::Read,
         CommandName::Wait,
+        CommandName::Layout,
     ];
 
     /// The name as written in JSON and on the command line.
@@ -86,6 +90,7 @@ impl CommandName {
             CommandName::Interrupt => "interrupt",
             CommandName::Read => "read",
             CommandName::Wait => "wait",
+            CommandName::Layout => "layout",
         }
     }
 
@@ -188,6 +193,11 @@ pub enum Command {
         #[serde(default)]
         spec: WaitSpec,
     },
+    /// Change how the terminals of a window are arranged.
+    Layout {
+        /// The change.
+        action: LayoutAction,
+    },
 }
 
 /// The default of [`Command::Send::submit`].
@@ -211,6 +221,7 @@ impl Command {
             Command::Interrupt { .. } => CommandName::Interrupt,
             Command::Read { .. } => CommandName::Read,
             Command::Wait { .. } => CommandName::Wait,
+            Command::Layout { .. } => CommandName::Layout,
         }
     }
 }
@@ -304,6 +315,8 @@ pub enum Reply {
     Read(ReadOutput),
     /// How a wait ended.
     Wait(WaitOutcome),
+    /// What a change of the arrangement did.
+    Layout(LayoutResult),
 }
 
 impl Reply {
@@ -322,6 +335,7 @@ impl Reply {
             Reply::Interrupt => CommandName::Interrupt,
             Reply::Read(_) => CommandName::Read,
             Reply::Wait(_) => CommandName::Wait,
+            Reply::Layout(_) => CommandName::Layout,
         }
     }
 }

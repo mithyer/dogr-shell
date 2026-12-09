@@ -10,12 +10,14 @@ mod rexcommon;
 use std::time::Duration;
 
 use dogr_shell::commands::{
-    Command, CommandName, Key, KeyCode, ReadKind, ReadScope, Reply, Terminals, WaitReason, WaitSpec,
+    Command, CommandName, Key, KeyCode, LayoutAction, LayoutPlacement, LayoutResult, LayoutSide,
+    ReadKind, ReadScope, Reply, Terminals, WaitReason, WaitSpec,
 };
 use dogr_shell::live::{StartOptions, Terminal};
 use dogr_shell::rex::RexLive;
 use dogr_shell::{
-    ActivityState, CallOptions, ConnectionId, ErrorKind, Limits, MachineId, PaneId, ScopedMachineId,
+    ActivityState, Axis, CallOptions, ConnectionId, ErrorKind, Limits, MachineId, PaneId,
+    ScopedMachineId,
 };
 use rexcommon::{Answer, FakeRex, open_with};
 use serde_json::{Value, json};
@@ -81,6 +83,11 @@ fn start() -> (FakeRex, Blocks, RexLive) {
             "session.create" => Answer::Ok(json!({
                 "session_id": "session:9", "initial_windows": [{"block_ids": ["block:9"]}]
             })),
+            // The layout calls: a split starts `block:new`, a new window is `window:2` with `block:win`.
+            "session.new_split" => Answer::Ok(json!({"block_ids": ["block:new"]})),
+            "session.new_window" => {
+                Answer::Ok(json!({"window_id": "window:2", "block_ids": ["block:win"]}))
+            }
             // The text of a terminal. The block named `block:long` answers in three parts and `block:stuck` stops
             // after the first, so a test can tell the reading loop from a single answer.
             "com.superlogical.terminal.format" => Answer::Ok(match payload["block_id"].as_str() {
@@ -588,4 +595,183 @@ fn small_refusals_and_the_paste_alone() {
         assert_eq!(result.unwrap_err().kind, ErrorKind::Unsupported);
     }
     assert_eq!(sent(&fake, "block.event").len(), 1, "nothing else was sent");
+}
+
+/// The terminal `block` of `session:1`.
+///
+/// * `live` - the connection that reads the address.
+/// * `block` - the block id.
+fn block_terminal(live: &RexLive, block: &str) -> Terminal {
+    live.terminal(&format!("rex:session:1/{block}")).unwrap()
+}
+
+/// Every change of the arrangement sends the one call Rex has for it, with the ids of its terminals, and answers
+/// what it made.
+// TEST:commands_rex[layout_changes_are_made_and_checked]
+#[test]
+fn layout_changes_are_made_and_checked() {
+    let (fake, _blocks, live) = start();
+    let t = terminal(&live);
+    let other = block_terminal(&live, "block:o");
+    assert!(live.supports(CommandName::Layout));
+
+    // A split below the anchor: the answer is the new terminal, in the anchor's session.
+    let split = Command::Layout {
+        action: LayoutAction::Split {
+            anchor: t.clone(),
+            placement: LayoutPlacement {
+                axis: Axis::Vertical,
+                side: LayoutSide::After,
+                ratio: Some(0.25),
+            },
+        },
+    };
+    match live.execute(&split, quick()).unwrap() {
+        Reply::Layout(LayoutResult::Split { terminal }) => {
+            assert_eq!(terminal.to_string(), "rex:session:1/block:new");
+        }
+        other => panic!("{other:?}"),
+    }
+    let calls = sent(&fake, "session.new_split");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["session_id"], "session:1");
+    assert_eq!(calls[0]["anchor_id"], "block:l");
+    assert_eq!(calls[0]["side"], "after");
+
+    // A move names the terminal and the anchor; nothing is started.
+    let moved = Command::Layout {
+        action: LayoutAction::Move {
+            terminal: other.clone(),
+            anchor: t.clone(),
+            placement: LayoutPlacement {
+                axis: Axis::Horizontal,
+                side: LayoutSide::Before,
+                ratio: None,
+            },
+        },
+    };
+    let reply = live.execute(&moved, quick()).unwrap();
+    assert_eq!(reply, Reply::Layout(LayoutResult::Move));
+    assert!(reply_started(&reply).is_none());
+    let calls = sent(&fake, "session.move_block");
+    assert_eq!(calls[0]["block_id"], "block:o");
+    assert_eq!(calls[0]["anchor_block_id"], "block:l");
+    assert_eq!(calls[0]["side"], "before");
+
+    // A swap and a border.
+    let swap = LayoutAction::Swap {
+        first: t.clone(),
+        second: other.clone(),
+    };
+    assert_eq!(live.layout(&swap, quick()).unwrap(), LayoutResult::Swap);
+    let calls = sent(&fake, "session.swap_blocks");
+    assert_eq!(calls[0]["block_id"], "block:l");
+    assert_eq!(calls[0]["other_block_id"], "block:o");
+
+    let resize = LayoutAction::Resize {
+        before: t.clone(),
+        after: other,
+        axis: Axis::Horizontal,
+        ratio: 0.5,
+    };
+    assert_eq!(live.layout(&resize, quick()).unwrap(), LayoutResult::Resize);
+    let calls = sent(&fake, "session.resize_pane");
+    assert_eq!(calls[0]["before_block_id"], "block:l");
+    assert_eq!(calls[0]["after_block_id"], "block:o");
+
+    // A new window answers its id and its terminal, which the caller may record as made.
+    let window = live
+        .layout(&LayoutAction::NewWindow { terminal: t }, quick())
+        .unwrap();
+    match &window {
+        LayoutResult::NewWindow { window, terminal } => {
+            assert_eq!(window, "window:2");
+            assert_eq!(terminal.to_string(), "rex:session:1/block:win");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(window.started().is_some());
+    // It is added without becoming the window another client looks at.
+    assert_eq!(sent(&fake, "session.new_window")[0]["focus"], false);
+}
+
+/// The terminal a reply started, when it started one.
+///
+/// * `reply` - the reply of a command.
+fn reply_started(reply: &Reply) -> Option<&Terminal> {
+    match reply {
+        Reply::Layout(result) => result.started(),
+        _ => None,
+    }
+}
+
+/// What cannot be arranged is refused before anything is sent: terminals of two sessions, one terminal twice, a
+/// ratio outside 0 to 1, and a terminal of the other backend.
+// TEST:commands_rex[layout_refuses_what_cannot_be_arranged_before_any_call]
+#[test]
+fn layout_refuses_what_cannot_be_arranged_before_any_call() {
+    let (fake, _blocks, live) = start();
+    let t = terminal(&live);
+    let elsewhere = live.terminal("rex:session:2/block:z").unwrap();
+    let place = LayoutPlacement {
+        axis: Axis::Horizontal,
+        side: LayoutSide::After,
+        ratio: None,
+    };
+
+    let refused = [
+        // Two sessions.
+        LayoutAction::Swap {
+            first: t.clone(),
+            second: elsewhere,
+        },
+        // One terminal twice.
+        LayoutAction::Move {
+            terminal: t.clone(),
+            anchor: t.clone(),
+            placement: place,
+        },
+        LayoutAction::Swap {
+            first: t.clone(),
+            second: t.clone(),
+        },
+        // A ratio outside the range, in a split and in a border.
+        LayoutAction::Split {
+            anchor: t.clone(),
+            placement: LayoutPlacement {
+                ratio: Some(1.5),
+                ..place
+            },
+        },
+        LayoutAction::Resize {
+            before: t.clone(),
+            after: block_terminal(&live, "block:o"),
+            axis: Axis::Vertical,
+            ratio: 0.0,
+        },
+    ];
+    for action in &refused {
+        let error = live.layout(action, quick()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Protocol, "{action:?}");
+    }
+
+    // A terminal of herdr-core is not Rex's.
+    let herdr = Terminal::Herdr(PaneId::new(
+        ScopedMachineId::new(ConnectionId::new("c1"), MachineId::new("core-1")),
+        "t1",
+    ));
+    let error = live
+        .layout(&LayoutAction::NewWindow { terminal: herdr }, quick())
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+
+    for method in [
+        "session.new_split",
+        "session.move_block",
+        "session.swap_blocks",
+        "session.resize_pane",
+        "session.new_window",
+    ] {
+        assert!(sent(&fake, method).is_empty(), "{method}");
+    }
 }

@@ -10,13 +10,15 @@ use serde_json::{Value, json};
 
 use crate::cancel::CallOptions;
 use crate::commands::{
-    CommandName, Key, KeyCode, ReadKind, ReadOutput, ReadScope, TerminalEntry, Terminals,
-    WaitOutcome, WaitReason, WaitSpec, first_world, foreign,
+    CommandName, Key, KeyCode, LayoutAction, LayoutPlacement, LayoutResult, LayoutSide, ReadKind,
+    ReadOutput, ReadScope, TerminalEntry, Terminals, WaitOutcome, WaitReason, WaitSpec,
+    first_world, foreign,
 };
 use crate::error::{ActionRequired, Error, ErrorKind};
 use crate::live::Terminal;
 use crate::model::BackendInfo;
 
+use super::layout::{Placement, Side};
 use super::live::RexLive;
 use super::mapping::activity;
 
@@ -55,6 +57,21 @@ fn missing(command: &str, hint: &str) -> Error {
         ErrorKind::Unsupported,
         format!("Rex has no `{command}` for terminals{hint}"),
     )
+}
+
+/// Turns the placement of a command into the one of the layout calls.
+///
+/// * `placement` - what the command carries.
+fn placement(placement: &LayoutPlacement) -> Placement {
+    let side = match placement.side {
+        LayoutSide::Before => Side::Before,
+        LayoutSide::After => Side::After,
+    };
+    Placement {
+        axis: placement.axis,
+        side,
+        ratio: placement.ratio,
+    }
 }
 
 impl RexLive {
@@ -315,6 +332,73 @@ impl Terminals for RexLive {
             complete: true,
             note: None,
         })
+    }
+
+    // TEST:commands_rex[layout_changes_are_made_and_checked, layout_refuses_what_cannot_be_arranged_before_any_call]
+    fn layout(&self, action: &LayoutAction, call: CallOptions) -> Result<LayoutResult, Error> {
+        // Every layout call names one session, so terminals of two sessions cannot be arranged together. This is
+        // checked before anything is sent.
+        let mut session: Option<&str> = None;
+        for terminal in action.terminals() {
+            let (this, _) = self.parts(terminal)?;
+            match session {
+                Some(first) if first != this => {
+                    return Err(invalid("the terminals are in different sessions"));
+                }
+                _ => session = Some(this),
+            }
+        }
+        let session = session.ok_or_else(|| invalid("a layout change names no terminal"))?;
+        let started = |block: String| Terminal::Rex {
+            session: session.to_owned(),
+            block,
+        };
+        match action {
+            LayoutAction::Split {
+                anchor,
+                placement: place,
+            } => {
+                let (_, anchor) = self.parts(anchor)?;
+                let block = self.split_block(session, anchor, placement(place), call)?;
+                Ok(LayoutResult::Split {
+                    terminal: started(block),
+                })
+            }
+            LayoutAction::Move {
+                terminal,
+                anchor,
+                placement: place,
+            } => {
+                let (_, block) = self.parts(terminal)?;
+                let (_, anchor) = self.parts(anchor)?;
+                self.move_block(session, block, anchor, placement(place), call)?;
+                Ok(LayoutResult::Move)
+            }
+            LayoutAction::Swap { first, second } => {
+                let (_, first) = self.parts(first)?;
+                let (_, second) = self.parts(second)?;
+                self.swap_blocks(session, first, second, call)?;
+                Ok(LayoutResult::Swap)
+            }
+            LayoutAction::Resize {
+                before,
+                after,
+                axis,
+                ratio,
+            } => {
+                let (_, before) = self.parts(before)?;
+                let (_, after) = self.parts(after)?;
+                self.resize_split(session, *axis, before, after, *ratio, call)?;
+                Ok(LayoutResult::Resize)
+            }
+            LayoutAction::NewWindow { .. } => {
+                let window = self.new_window(session, call)?;
+                Ok(LayoutResult::NewWindow {
+                    window: window.window,
+                    terminal: started(window.block),
+                })
+            }
+        }
     }
 
     // TEST:commands_rex[wait_ends_when_the_terminal_is_gone, wait_looks_at_an_activity_that_already_holds, wait_sees_a_text_printed_after_it_started, wait_gives_up_at_its_limit]

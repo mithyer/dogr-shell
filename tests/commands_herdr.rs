@@ -15,7 +15,8 @@ use std::time::Duration;
 
 use common::{FakeCore, connect, std_hello};
 use dogr_shell::commands::{
-    Command, CommandName, Key, ReadKind, ReadScope, Reply, Terminals, WaitReason, WaitSpec,
+    Command, CommandName, Key, LayoutAction, ReadKind, ReadScope, Reply, Terminals, WaitReason,
+    WaitSpec,
 };
 use dogr_shell::herdr::HerdrLive;
 use dogr_shell::herdr::frame::{self, kind};
@@ -526,6 +527,43 @@ fn an_unsupported_command_sends_nothing() {
     assert_eq!(error.kind, ErrorKind::Unsupported);
     assert!(rig.of("terminal.interrupt").is_empty());
     assert!(rig.of("terminal.keep").is_empty());
+}
+
+/// herdr-core keeps its layout in a document the client writes, so no terminal command changes it: `layout` is
+/// unsupported whatever the core lists, and not one call goes on the wire.
+// TEST:commands_herdr[layout_is_unsupported_and_sends_nothing]
+#[test]
+fn layout_is_unsupported_and_sends_nothing() {
+    let (rig, live) = start(hello(&[]));
+    let t = t1(&live);
+    assert!(!live.supports(CommandName::Layout));
+    let action = LayoutAction::NewWindow { terminal: t };
+    let error = live
+        .execute(
+            &Command::Layout {
+                action: action.clone(),
+            },
+            quick(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    // The direct method answers the same.
+    let error = live.layout(&action, quick()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    // Starting the connection asked what a core has; nothing else was asked, and no layout call was made.
+    let asked: Vec<String> = rig
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(m, _)| m.clone())
+        .collect();
+    assert!(
+        asked.iter().all(|m| !m.starts_with("workspace.")
+            && !m.starts_with("tab.")
+            && !m.starts_with("pane.")),
+        "{asked:?}"
+    );
 }
 
 /// A text address becomes the core's own address; another backend's address is refused.

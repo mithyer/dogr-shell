@@ -18,12 +18,14 @@ mod rexcommon;
 use std::time::{Duration, Instant};
 
 use dogr_shell::commands::{
-    Command, CommandName, Key, ReadKind, ReadScope, Reply, Terminals, WaitReason, WaitSpec,
+    Command, CommandName, Key, LayoutAction, LayoutPlacement, LayoutResult, LayoutSide, ReadKind,
+    ReadScope, Reply, Terminals, WaitReason, WaitSpec,
 };
 use dogr_shell::live::{Live, StartOptions, Terminal};
 use dogr_shell::rex::RexLive;
 use dogr_shell::{
-    AckMode, AttachOptions, Attachment, CallOptions, ConnectionId, ErrorKind, Size, StreamItem,
+    AckMode, ActionRequired, AttachOptions, Attachment, Axis, CallOptions, ConnectionId, ErrorKind,
+    Size, StreamItem,
 };
 use rexcommon::isolated::IsolatedRex;
 
@@ -230,6 +232,114 @@ fn every_command_works_on_a_real_server() {
             .execute(&Command::Kill { terminal }, call())
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::NotFound, "{error}");
+        live.close();
+    }
+    assert_eq!(rex.shutdown(), Vec::<u32>::new(), "processes left behind");
+}
+
+/// Every change of the arrangement works on a real server: a split starts a terminal in the anchor's session, a swap,
+/// a border and a move are accepted, the server's own refusal of a border that is not there comes back unchanged, and
+/// a new window holds one more terminal.
+// TEST:commands_rex_live[layout_changes_work_on_a_real_server]
+#[test]
+#[ignore = "needs a Rex server program: set DOGR_SHELL_REX"]
+fn layout_changes_work_on_a_real_server() {
+    let mut rex = IsolatedRex::start();
+    {
+        let live = RexLive::new(rex.connect("dogr-cmd"), ConnectionId::new("rex-live"));
+        let layout = |action: LayoutAction| live.layout(&action, call());
+        let place = |axis, side, ratio| LayoutPlacement { axis, side, ratio };
+        let a = shell(&live);
+
+        // A split beside `a`, and a split of that one below it: the terminals share one session.
+        let LayoutResult::Split { terminal: b } = layout(LayoutAction::Split {
+            anchor: a.clone(),
+            placement: place(Axis::Horizontal, LayoutSide::After, Some(0.3)),
+        })
+        .expect("split a") else {
+            panic!("a split answers a terminal");
+        };
+        let LayoutResult::Split { terminal: c } = layout(LayoutAction::Split {
+            anchor: b.clone(),
+            placement: place(Axis::Vertical, LayoutSide::After, None),
+        })
+        .expect("split b") else {
+            panic!("a split answers a terminal");
+        };
+        let session = |t: &Terminal| match t {
+            Terminal::Rex { session, .. } => session.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(session(&a), session(&b));
+        assert_eq!(session(&a), session(&c));
+        for t in [&a, &b, &c] {
+            assert!(listed(&live, t).is_some(), "{t} is listed");
+        }
+
+        // The shape is now H(a, V(b, c)). A swap, a border between the halves, and a move.
+        assert_eq!(
+            layout(LayoutAction::Swap {
+                first: a.clone(),
+                second: c.clone()
+            })
+            .expect("swap"),
+            LayoutResult::Swap
+        );
+        assert_eq!(
+            layout(LayoutAction::Resize {
+                before: c.clone(),
+                after: b.clone(),
+                axis: Axis::Horizontal,
+                ratio: 0.6
+            })
+            .expect("resize"),
+            LayoutResult::Resize
+        );
+        // The server's own refusal: no vertical border lies between these two.
+        let refused = layout(LayoutAction::Resize {
+            before: c.clone(),
+            after: b.clone(),
+            axis: Axis::Vertical,
+            ratio: 0.5,
+        })
+        .unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::Protocol, "{refused}");
+        assert_eq!(refused.action, Some(ActionRequired::InvalidInput));
+        assert_eq!(
+            layout(LayoutAction::Move {
+                terminal: a.clone(),
+                anchor: c.clone(),
+                placement: place(Axis::Vertical, LayoutSide::Before, None),
+            })
+            .expect("move"),
+            LayoutResult::Move
+        );
+
+        // A new window is one more terminal in the same session.
+        let LayoutResult::NewWindow {
+            window,
+            terminal: d,
+        } = layout(LayoutAction::NewWindow {
+            terminal: a.clone(),
+        })
+        .expect("new window")
+        else {
+            panic!("a new window answers its terminal");
+        };
+        assert!(!window.is_empty());
+        assert_eq!(session(&d), session(&a));
+        assert!(listed(&live, &d).is_some());
+
+        // Clean up: end all four, wait until none is listed, then remove the empty session.
+        for t in [&a, &b, &c, &d] {
+            live.kill(t, call()).expect("kill");
+        }
+        let end = Instant::now() + STEP;
+        while [&a, &b, &c, &d].iter().any(|t| listed(&live, t).is_some()) {
+            assert!(Instant::now() < end, "a terminal is still listed");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        live.rm(&a, call()).expect("rm the empty session");
         live.close();
     }
     assert_eq!(rex.shutdown(), Vec::<u32>::new(), "processes left behind");

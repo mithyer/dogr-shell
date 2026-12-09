@@ -10,6 +10,7 @@
 
 mod command;
 mod key;
+mod layout;
 mod read;
 mod wait;
 
@@ -23,6 +24,7 @@ pub use command::{
     BackendRef, Command, CommandName, ENVELOPE_SCHEMA, Envelope, Reply, TerminalEntry,
 };
 pub use key::{Key, KeyCode};
+pub use layout::{LayoutAction, LayoutPlacement, LayoutResult, LayoutSide};
 pub use read::{ReadKind, ReadOutput, ReadScope};
 pub use wait::{DEFAULT_WAIT_MS, WaitOutcome, WaitReason, WaitSpec};
 
@@ -268,6 +270,35 @@ pub trait Terminals: Live {
         call: CallOptions,
     ) -> Result<WaitOutcome, Error>;
 
+    /// Changes how the terminals of a window are arranged (design D33).
+    ///
+    /// A backend whose layout is not the server's to edit does not have this call; the provided method answers
+    /// `Unsupported` for it, and [`Terminals::supports`] says so beforehand.
+    ///
+    /// # Parameters
+    /// - `action`: the change. Every terminal it names must be in the same session.
+    /// - `call`: deadline and cancellation; the call changes the server's layout, so it is never replayed.
+    ///
+    /// # Returns
+    /// What the change did; a split and a new window return the terminal they started.
+    ///
+    /// # Errors
+    /// `Unsupported` for a backend without the call or a terminal of the other backend, `Protocol` with
+    /// `ActionRequired::InvalidInput` for input the caller must change (a share outside 0 to 1, the same terminal
+    /// twice, terminals of two sessions), `NotFound`, `Conflict` when the window holds as many terminals as the
+    /// server allows, `Transport`, `Timeout`, `OutcomeUnknown` (the change may have happened).
+    // TEST:commands_rex[layout_changes_are_made_and_checked]
+    fn layout(&self, action: &LayoutAction, call: CallOptions) -> Result<LayoutResult, Error> {
+        let _ = (action, call);
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "the {} backend does not edit layouts through commands",
+                self.kind().as_str()
+            ),
+        ))
+    }
+
     /// Runs a command given as data: the one place where a [`Command`] becomes a method call.
     ///
     /// # Parameters
@@ -329,6 +360,7 @@ pub trait Terminals: Live {
             }
             Command::Read { terminal, scope } => Reply::Read(self.read(terminal, *scope, call)?),
             Command::Wait { terminal, spec } => Reply::Wait(self.wait(terminal, spec, call)?),
+            Command::Layout { action } => Reply::Layout(self.layout(action, call)?),
         })
     }
 }

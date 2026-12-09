@@ -92,6 +92,8 @@ impl Terminals for HerdrLive {
             CommandName::Interrupt => "terminal.interrupt",
             CommandName::Read => "terminal.read",
             CommandName::Wait => "terminal.wait",
+            // The layout of herdr-core is a document the client writes, not something the core edits for it (D29).
+            CommandName::Layout => return false,
         };
         self.connection().has_method(method)
     }

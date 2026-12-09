@@ -6,13 +6,14 @@
 use std::collections::BTreeMap;
 
 use dogr_shell::commands::{
-    BackendRef, Command, CommandName, DEFAULT_WAIT_MS, ENVELOPE_SCHEMA, Envelope, Key, ReadKind,
-    ReadOutput, ReadScope, Reply, TerminalEntry, WaitOutcome, WaitReason, WaitSpec,
+    BackendRef, Command, CommandName, DEFAULT_WAIT_MS, ENVELOPE_SCHEMA, Envelope, Key,
+    LayoutAction, LayoutPlacement, LayoutResult, LayoutSide, ReadKind, ReadOutput, ReadScope,
+    Reply, TerminalEntry, WaitOutcome, WaitReason, WaitSpec,
 };
 use dogr_shell::live::{StartOptions, Terminal};
 use dogr_shell::{
-    Activity, ActivityState, BackendKind, ConnectionId, Error, ErrorKind, MachineId, Pane, PaneId,
-    ScopedMachineId, SizeOwner,
+    Activity, ActivityState, Axis, BackendKind, ConnectionId, Error, ErrorKind, MachineId, Pane,
+    PaneId, ScopedMachineId, SizeOwner,
 };
 use serde_json::{Value, json};
 
@@ -94,6 +95,16 @@ fn every_command() -> Vec<Command> {
                 timeout_ms: 5_000,
             },
         },
+        Command::Layout {
+            action: LayoutAction::Split {
+                anchor: terminal(),
+                placement: LayoutPlacement {
+                    axis: Axis::Horizontal,
+                    side: LayoutSide::After,
+                    ratio: Some(0.25),
+                },
+            },
+        },
     ]
 }
 
@@ -124,6 +135,9 @@ fn reply_to(command: &Command) -> Reply {
             exit_code: None,
             signal: None,
             waited_ms: 1_200,
+        }),
+        Command::Layout { .. } => Reply::Layout(LayoutResult::Split {
+            terminal: terminal(),
         }),
         _ => unreachable!("a new command needs an example here"),
     }
@@ -255,7 +269,8 @@ fn every_command_has_a_name_and_one_variant_each() {
             "keys",
             "interrupt",
             "read",
-            "wait"
+            "wait",
+            "layout"
         ]
     );
     for command in &commands {
@@ -278,7 +293,8 @@ fn every_command_has_a_name_and_one_variant_each() {
             "keep",
             "send",
             "keys",
-            "interrupt"
+            "interrupt",
+            "layout"
         ]
     );
 }
@@ -470,6 +486,180 @@ fn a_wait_outcome_round_trips_through_json() {
     ] {
         assert_eq!(serde_json::to_value(reason).unwrap(), json!(word));
     }
+}
+
+/// A layout change is written with a `kind`, and what is not given (an even split) is left out.
+// TEST:commands_model[a_layout_action_round_trips_through_json]
+#[test]
+fn a_layout_action_round_trips_through_json() {
+    let place = LayoutPlacement {
+        axis: Axis::Vertical,
+        side: LayoutSide::Before,
+        ratio: None,
+    };
+    let rex = |block: &str| Terminal::Rex {
+        session: "session:s1".into(),
+        block: block.into(),
+    };
+    let actions = [
+        LayoutAction::Split {
+            anchor: rex("block:a"),
+            placement: place,
+        },
+        LayoutAction::Move {
+            terminal: rex("block:a"),
+            anchor: rex("block:b"),
+            placement: LayoutPlacement {
+                ratio: Some(0.25),
+                ..place
+            },
+        },
+        LayoutAction::Swap {
+            first: rex("block:a"),
+            second: rex("block:b"),
+        },
+        LayoutAction::Resize {
+            before: rex("block:a"),
+            after: rex("block:b"),
+            axis: Axis::Horizontal,
+            ratio: 0.75,
+        },
+        LayoutAction::NewWindow {
+            terminal: rex("block:a"),
+        },
+    ];
+    let kinds: Vec<String> = actions
+        .iter()
+        .map(|a| {
+            let value = serde_json::to_value(a).unwrap();
+            assert_eq!(
+                serde_json::from_value::<LayoutAction>(value.clone()).unwrap(),
+                *a
+            );
+            value["kind"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(kinds, ["split", "move", "swap", "resize", "new_window"]);
+    let split = serde_json::to_value(&actions[0]).unwrap();
+    assert_eq!(
+        split["placement"],
+        json!({"axis": "vertical", "side": "before"}),
+        "an even split has no ratio"
+    );
+    let moved = serde_json::to_value(&actions[1]).unwrap();
+    assert_eq!(moved["placement"]["ratio"], 0.25);
+    // The whole request, as a script writes it.
+    let request: Command = serde_json::from_value(json!({
+        "command": "layout",
+        "action": {"kind": "swap",
+            "first": {"rex": {"session": "session:s1", "block": "block:a"}},
+            "second": {"rex": {"session": "session:s1", "block": "block:b"}}}
+    }))
+    .unwrap();
+    assert_eq!(request.name(), CommandName::Layout);
+    assert!(
+        serde_json::from_value::<LayoutAction>(json!({"kind": "rotate"})).is_err(),
+        "an unknown kind is refused"
+    );
+}
+
+/// The safety check of the command line asks every terminal a change names, so the list has all of them in order.
+// TEST:commands_model[a_layout_action_names_its_terminals]
+#[test]
+fn a_layout_action_names_its_terminals() {
+    let rex = |block: &str| Terminal::Rex {
+        session: "session:s1".into(),
+        block: block.into(),
+    };
+    let place = LayoutPlacement {
+        axis: Axis::Horizontal,
+        side: LayoutSide::After,
+        ratio: None,
+    };
+    let (a, b) = (rex("block:a"), rex("block:b"));
+    let named = |action: LayoutAction| -> Vec<String> {
+        action.terminals().iter().map(|t| t.to_string()).collect()
+    };
+    assert_eq!(
+        named(LayoutAction::Split {
+            anchor: a.clone(),
+            placement: place
+        }),
+        ["rex:session:s1/block:a"]
+    );
+    assert_eq!(
+        named(LayoutAction::Move {
+            terminal: a.clone(),
+            anchor: b.clone(),
+            placement: place
+        }),
+        ["rex:session:s1/block:a", "rex:session:s1/block:b"]
+    );
+    assert_eq!(
+        named(LayoutAction::Swap {
+            first: b.clone(),
+            second: a.clone()
+        }),
+        ["rex:session:s1/block:b", "rex:session:s1/block:a"]
+    );
+    assert_eq!(
+        named(LayoutAction::Resize {
+            before: a.clone(),
+            after: b,
+            axis: Axis::Vertical,
+            ratio: 0.5
+        }),
+        ["rex:session:s1/block:a", "rex:session:s1/block:b"]
+    );
+    assert_eq!(
+        named(LayoutAction::NewWindow { terminal: a }),
+        ["rex:session:s1/block:a"]
+    );
+}
+
+/// An answer to a layout change says which terminal it started, and only a split and a new window start one.
+// TEST:commands_model[a_layout_result_round_trips_through_json]
+#[test]
+fn a_layout_result_round_trips_through_json() {
+    let new = Terminal::Rex {
+        session: "session:s1".into(),
+        block: "block:n".into(),
+    };
+    let results = [
+        LayoutResult::Split {
+            terminal: new.clone(),
+        },
+        LayoutResult::Move,
+        LayoutResult::Swap,
+        LayoutResult::Resize,
+        LayoutResult::NewWindow {
+            window: "window:w".into(),
+            terminal: new.clone(),
+        },
+    ];
+    for result in &results {
+        let value = serde_json::to_value(result).unwrap();
+        assert_eq!(
+            serde_json::from_value::<LayoutResult>(value).unwrap(),
+            *result
+        );
+    }
+    assert_eq!(
+        serde_json::to_value(&results[1]).unwrap(),
+        json!({"kind": "move"})
+    );
+    let started: Vec<bool> = results.iter().map(|r| r.started().is_some()).collect();
+    assert_eq!(started, [true, false, false, false, true]);
+    assert_eq!(results[4].started(), Some(&new));
+    // As an envelope, the kind sits inside `result`.
+    let envelope = Envelope::new(
+        backend(),
+        CommandName::Layout,
+        Ok(Reply::Layout(results[0].clone())),
+    );
+    let value = serde_json::to_value(&envelope).unwrap();
+    assert_eq!(value["command"], "layout");
+    assert_eq!(value["result"]["kind"], "split");
 }
 
 /// A terminal has a JSON form that a script can pass back and a short text form for a command line.
