@@ -1,0 +1,354 @@
+//! Runs the terminal commands of the real `dgr` binary against scratch backends it did not start itself (design D30
+//! and section 13).
+//!
+//! The tests are ignored by default because they need the programs of real backends. Run them with:
+//!
+//! ```text
+//! DOGR_SHELL_HC=/path/to/hc DOGR_SHELL_REX="/path/to/Rex Server.rex/Contents/MacOS/rex" \
+//!     cargo test -p dogr-shell-cli --test live_terminals -- --ignored --test-threads=1
+//! ```
+//!
+//! Each test starts its own instance through `dogr_shell_cli::instance::Scratch` and a configuration folder of its own,
+//! and checks at the end that nothing is left behind. Nothing here touches a running herdr-core or Rex.
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use dogr_shell_cli::instance::{HC_VARIABLE, REX_VARIABLE, Scratch, resolve_program};
+use dogr_shell_cli::source::{RexAddress, Source};
+
+/// A program that stays when it is told to stop (it ignores the stop key and waits).
+const STAYS: &str = "trap '' INT; while :; do sleep 1; done";
+
+/// The arguments that start one terminal on a backend: a program on herdr-core, the machine's own shell on Rex.
+fn start_args(kind: &str) -> Vec<&'static str> {
+    if kind == "herdr" {
+        vec!["run", "--", "sh", "-c", STAYS]
+    } else {
+        vec!["run"]
+    }
+}
+
+/// A scratch backend and the way to talk to it through the tool.
+struct Rig {
+    /// The instance.
+    scratch: Scratch,
+    /// The configuration folder of the person who types the commands.
+    config: PathBuf,
+}
+
+/// What one command answered.
+struct Answer {
+    /// The exit status.
+    code: i32,
+    /// The envelope printed on standard output, when there was one.
+    envelope: Option<serde_json::Value>,
+    /// Standard error.
+    stderr: String,
+}
+
+impl Rig {
+    /// Starts a scratch backend and an empty configuration folder.
+    ///
+    /// * `kind` - `herdr` or `rex`.
+    /// * `name` - a name for the configuration folder.
+    fn start(kind: &str, name: &str) -> Rig {
+        let scratch = if kind == "herdr" {
+            let hc = resolve_program(None, HC_VARIABLE, "hc").unwrap();
+            Scratch::start_herdr(&hc).expect("start the scratch core")
+        } else {
+            let rex = resolve_program(None, REX_VARIABLE, "rex").unwrap();
+            Scratch::start_rex(&rex).expect("start the scratch Rex")
+        };
+        let config = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("live-terminals-{name}"));
+        let _ = std::fs::remove_dir_all(&config);
+        std::fs::create_dir_all(&config).unwrap();
+        Rig { scratch, config }
+    }
+
+    /// The path of the instance's socket.
+    fn path(&self) -> String {
+        match self.scratch.source() {
+            Source::Socket(path) | Source::Rex(RexAddress::Unix(path)) => {
+                path.to_string_lossy().into_owned()
+            }
+            other => panic!("not a socket source: {other:?}"),
+        }
+    }
+
+    /// The flag that names the instance.
+    fn flag(&self) -> &'static str {
+        match self.scratch.source() {
+            Source::Socket(_) => "--socket",
+            _ => "--rex",
+        }
+    }
+
+    /// Runs the tool with arguments and the instance named by flag.
+    ///
+    /// * `config` - the configuration folder.
+    /// * `backend` - the environment variable DGR_BACKEND, if any.
+    /// * `args` - the arguments.
+    /// * `flagged` - whether to add the flag that names the instance.
+    fn go(&self, config: &Path, backend: Option<&str>, args: &[&str], flagged: bool) -> Answer {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dgr"));
+        // The flag goes first: after `--` everything is the program that `run` starts.
+        if flagged {
+            command.arg(self.flag()).arg(self.path());
+        }
+        command
+            .args(args)
+            .env("DGR_CONFIG_DIR", config)
+            // The tool must not depend on the caller's environment.
+            .env_remove("HC_SESSION")
+            .env_remove("HC_SOCKET")
+            .env_remove("DGR_BACKEND");
+        if let Some(name) = backend {
+            command.env("DGR_BACKEND", name);
+        }
+        answer(command.output().expect("the tool starts"))
+    }
+
+    /// Runs a command on the instance, named by flag, with the person's own configuration folder.
+    fn cmd(&self, args: &[&str]) -> Answer {
+        self.go(&self.config, None, args, true)
+    }
+}
+
+/// Reads what a run printed.
+fn answer(output: Output) -> Answer {
+    let text = String::from_utf8(output.stdout).unwrap();
+    let envelope = text
+        .lines()
+        .next()
+        .and_then(|line| serde_json::from_str(line).ok());
+    Answer {
+        code: output.status.code().unwrap_or(-1),
+        envelope,
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+impl Answer {
+    /// The envelope of a command that worked, checked for its shape.
+    ///
+    /// * `kind` - the backend the envelope must name.
+    /// * `command` - the command it must name.
+    fn ok(&self, kind: &str, command: &str) -> &serde_json::Value {
+        assert_eq!(self.code, 0, "{command}: {}", self.stderr);
+        let envelope = self.envelope.as_ref().expect("an envelope");
+        assert_eq!(envelope["schema"], "dogr-shell.cmd/1", "{envelope}");
+        assert_eq!(envelope["backend"]["kind"], kind, "{envelope}");
+        assert_eq!(envelope["command"], command, "{envelope}");
+        assert_eq!(envelope["ok"], true, "{envelope}");
+        envelope
+    }
+
+    /// The envelope of a command that failed: the status and the error kind it must carry.
+    fn failed(&self, code: i32, kind: &str) -> &serde_json::Value {
+        assert_eq!(self.code, code, "stderr: {}", self.stderr);
+        let envelope = self.envelope.as_ref().expect("an envelope");
+        assert_eq!(envelope["ok"], false, "{envelope}");
+        assert_eq!(envelope["error"]["kind"], kind, "{envelope}");
+        envelope
+    }
+}
+
+/// The address of the first terminal that was not there before, from the list of `ls`.
+fn addresses(answer: &Answer, kind: &str) -> Vec<String> {
+    answer.ok(kind, "ls")["result"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|entry| entry["text"].as_str().expect("the address text").to_owned())
+        .collect()
+}
+
+/// Walks every terminal command through the binary on one backend.
+///
+/// * `kind` - `herdr` or `rex`.
+/// * `name` - a name for the configuration folder.
+// TEST:live_terminals[every_command_runs_through_the_tool_on_both_backends]
+fn walk(kind: &str, name: &str) {
+    let mut rig = Rig::start(kind, name);
+    let labels = kind == "herdr";
+
+    // `info` lists the commands the connection supports; Rex has no labels, no keep and no interrupt.
+    let info = rig.cmd(&["info"]);
+    assert_eq!(info.code, 0, "{}", info.stderr);
+    let info = info.envelope.expect("info JSON");
+    let commands: Vec<&str> = info["commands"]
+        .as_array()
+        .expect("commands")
+        .iter()
+        .map(|c| c.as_str().unwrap())
+        .collect();
+    assert!(commands.contains(&"ls") && commands.contains(&"run") && commands.contains(&"kill"));
+    assert_eq!(commands.contains(&"label"), labels, "{commands:?}");
+    assert_eq!(commands.contains(&"interrupt"), labels, "{commands:?}");
+
+    // Start a terminal: the answer carries its address in the text form every other command accepts.
+    let before = addresses(&rig.cmd(&["ls"]), kind);
+    // Rex starts only its own shell: a program is a command the backend cannot do (status 3). The program below
+    // ignores the stop key, so `keys ctrl+c` does not end the terminal under the test.
+    if labels {
+        rig.cmd(&["run", "--label", "case=walk", "--", "sh", "-c", STAYS])
+            .ok(kind, "run");
+    } else {
+        rig.cmd(&["run", "--", "sh", "-c", STAYS])
+            .failed(3, "unsupported");
+        rig.cmd(&["run"]).ok(kind, "run");
+    }
+    let after = addresses(&rig.cmd(&["ls"]), kind);
+    let made: Vec<&String> = after.iter().filter(|a| !before.contains(a)).collect();
+    assert_eq!(made.len(), 1, "one new terminal: {before:?} -> {after:?}");
+    let address = made[0].clone();
+
+    // `get` shows it; on herdr-core the label that marks it as ours is there.
+    let got = rig.cmd(&["get", &address]);
+    let entry = &got.ok(kind, "get")["result"];
+    assert_eq!(entry["text"], address.as_str());
+    if labels {
+        assert_eq!(entry["pane"]["labels"]["dgr.made"], "1", "{entry}");
+        assert_eq!(entry["pane"]["labels"]["case"], "walk", "{entry}");
+    }
+
+    // A person who never made this terminal (a configuration folder of its own) is refused, and `--force` allows it.
+    let stranger = rig.config.join("stranger");
+    std::fs::create_dir_all(&stranger).unwrap();
+    let refused = rig.go(&stranger, None, &["send", &address, "echo no"], true);
+    assert_eq!(refused.code, 2, "{}", refused.stderr);
+    assert!(refused.stderr.contains("--force"), "{}", refused.stderr);
+    assert!(refused.envelope.is_some(), "the refusal has an envelope");
+    rig.go(
+        &stranger,
+        None,
+        &["send", &address, "echo forced", "--force"],
+        true,
+    )
+    .ok(kind, "send");
+
+    // The ordinary commands.
+    rig.cmd(&["send", &address, "echo hello"]).ok(kind, "send");
+    rig.cmd(&["keys", &address, "ctrl+c"]).ok(kind, "keys");
+    if labels {
+        rig.cmd(&["label", &address, "extra=1", "case="])
+            .ok(kind, "label");
+        let relabelled = rig.cmd(&["get", &address]);
+        let entry = &relabelled.ok(kind, "get")["result"];
+        assert_eq!(entry["pane"]["labels"]["extra"], "1", "{entry}");
+        assert!(entry["pane"]["labels"].get("case").is_none(), "{entry}");
+        rig.cmd(&["keep", &address]).ok(kind, "keep");
+        rig.cmd(&["keep", &address, "--off"]).ok(kind, "keep");
+        rig.cmd(&["interrupt", &address]).ok(kind, "interrupt");
+    } else {
+        // A command the backend cannot do: status 3, and the envelope says `unsupported`.
+        rig.cmd(&["label", &address, "a=b"])
+            .failed(3, "unsupported");
+        rig.cmd(&["keep", &address]).failed(3, "unsupported");
+        rig.cmd(&["interrupt", &address]).failed(3, "unsupported");
+    }
+
+    // `--redact` hides the address, the folder and the labels in a list.
+    let redacted = rig.cmd(&["ls", "--redact"]);
+    let text = redacted.envelope.as_ref().unwrap().to_string();
+    assert!(!text.contains(&address), "{text}");
+    assert!(!text.contains(&rig.path()), "{text}");
+
+    // The way out: kill, then remove what is left. The terminal is gone from the list at the end.
+    rig.cmd(&["kill", &address]).ok(kind, "kill");
+    rig.cmd(&["rm", &address]).ok(kind, "rm");
+    let last = addresses(&rig.cmd(&["ls"]), kind);
+    assert!(!last.contains(&address), "{address} is still listed");
+    // The terminal is forgotten: a second `rm` of it is refused as not ours, with no side effect.
+    let again = rig.cmd(&["rm", &address]);
+    assert_eq!(again.code, 2, "{}", again.stderr);
+
+    assert_eq!(
+        rig.scratch.shutdown(),
+        Vec::<u32>::new(),
+        "processes left behind"
+    );
+}
+
+/// A saved connection is read-only until `--write`; the variable and the current connection choose the backend.
+///
+/// * `kind` - `herdr` or `rex`.
+/// * `name` - a name for the configuration folder.
+// TEST:live_terminals[a_saved_connection_is_read_only_until_it_is_allowed_to_write]
+fn saved(kind: &str, name: &str) {
+    let mut rig = Rig::start(kind, name);
+    let config = rig.config.clone();
+    // Save it (read-only) and make it current: no flag is needed from now on.
+    let flag = rig.flag();
+    let path = rig.path();
+    let saved = rig.go(&config, None, &["use", "lab", flag, &path], false);
+    assert_eq!(saved.code, 0, "{}", saved.stderr);
+    assert_eq!(saved.envelope.unwrap()["current"], "lab");
+    rig.go(&config, None, &["ls"], false).ok(kind, "ls");
+    let envelope = rig.go(&config, None, &["info"], false);
+    assert_eq!(envelope.envelope.unwrap()["kind"], kind);
+
+    // Reading works; every change is refused with the way to allow it, also for `run`.
+    let start = start_args(kind);
+    let refused = rig.go(&config, None, &start, false);
+    let error = refused.failed(2, "unsupported");
+    assert_eq!(error["error"]["action"], "invalid_input", "{error}");
+    assert!(
+        refused.stderr.contains("dgr use lab --write"),
+        "{}",
+        refused.stderr
+    );
+    assert!(addresses(&rig.go(&config, None, &["ls"], false), kind).is_empty());
+
+    // Allowed to write: a terminal can be started and ended, and the variable names the connection as well.
+    rig.go(&config, None, &["use", "lab", "--write"], false);
+    let run = rig.go(&config, Some("lab"), &start, false);
+    assert_eq!(run.ok(kind, "run")["backend"]["connection"], "lab");
+    let listed = addresses(&rig.go(&config, Some("lab"), &["ls"], false), kind);
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    rig.go(&config, None, &["kill", &listed[0]], false)
+        .ok(kind, "kill");
+    rig.go(&config, None, &["rm", &listed[0]], false)
+        .ok(kind, "rm");
+    assert!(addresses(&rig.go(&config, None, &["ls"], false), kind).is_empty());
+
+    assert_eq!(
+        rig.scratch.shutdown(),
+        Vec::<u32>::new(),
+        "processes left behind"
+    );
+}
+
+/// Every terminal command goes through the tool on a scratch herdr-core.
+// TEST:live_terminals[every_command_runs_through_the_tool_on_both_backends]
+#[test]
+#[ignore = "needs an hc program: set DOGR_SHELL_HC"]
+fn every_command_runs_through_the_tool_on_herdr() {
+    walk("herdr", "walk-herdr");
+}
+
+/// Every terminal command goes through the tool on a scratch Rex.
+// TEST:live_terminals[every_command_runs_through_the_tool_on_both_backends]
+#[test]
+#[ignore = "needs a Rex server program: set DOGR_SHELL_REX"]
+fn every_command_runs_through_the_tool_on_rex() {
+    walk("rex", "walk-rex");
+}
+
+/// A saved connection is read-only until it is allowed to write, on a scratch herdr-core.
+// TEST:live_terminals[a_saved_connection_is_read_only_until_it_is_allowed_to_write]
+#[test]
+#[ignore = "needs an hc program: set DOGR_SHELL_HC"]
+fn a_saved_connection_is_read_only_until_it_is_allowed_to_write_on_herdr() {
+    saved("herdr", "saved-herdr");
+}
+
+/// A saved connection is read-only until it is allowed to write, on a scratch Rex.
+// TEST:live_terminals[a_saved_connection_is_read_only_until_it_is_allowed_to_write]
+#[test]
+#[ignore = "needs a Rex server program: set DOGR_SHELL_REX"]
+fn a_saved_connection_is_read_only_until_it_is_allowed_to_write_on_rex() {
+    saved("rex", "saved-rex");
+}
