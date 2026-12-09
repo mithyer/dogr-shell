@@ -18,8 +18,9 @@ border, new window). Dogr Desktop uses both backends through them. The first pha
 is built too: `dgr ls`, `get`, `run`, `kill`, `rm`, `label`, `keep`, `send`, `keys` and `interrupt` work on either
 backend through one library trait (`terminals::Terminals`), `dgr use` saves connections, and `dgr scratch` starts a
 backend that is not yours to try them on. So is the second phase: `dgr read` prints what a terminal shows, and `dgr wait`
-holds until a program ends, reaches an activity, prints a text or runs out of time. The
-remaining benchmark scenarios (Milestone 6) are not built. A stable API and releases do not exist yet. Until the first tag
+holds until a program ends, reaches an activity, prints a text or runs out of time. The first part of the third phase is
+built as well: `dgr layout` splits, moves, swaps and resizes the terminals of a Rex window (herdr-core keeps its layout in a
+document, so there it is not supported). The remaining benchmark scenarios (Milestone 6) are not built. A stable API and releases do not exist yet. Until the first tag
 the API may change at any time.
 
 ## Scope
@@ -59,6 +60,10 @@ calls of herdr-core and of Rex it makes. The facts are from the code (`src/herdr
 | `dgr send <address> <text>` / `dgr keys <address> <key>...` / `dgr interrupt <address>` | Pastes text and presses Enter after it (`--no-enter` leaves it out, on Rex only: herdr-core pastes and presses Enter in one call) / presses keys such as `ctrl+c` or `up enter` / presses `ctrl+c`. | Yes, only terminals this tool made |
 | `dgr read <address> [--lines N \| --all]` | Prints the text of a terminal. herdr-core gives the screen, and with `--lines N` also N lines of history above it; Rex gives the whole scrollback and the screen (`--all`, also the default). The other backend's option ends with exit status 3. `--redact` is refused: a screen cannot be made safe to share. | No (only reads) |
 | `dgr wait <address> [--idle] [--done] [--blocked] [--output TEXT] [--timeout SECONDS]` | Holds until the program ends (always), reaches an activity, prints the text after the wait began, or the limit passes (default 180 seconds). The JSON has `reason` (`exit`, `state`, `output`, `timeout`), `exit_code` and `signal` on herdr-core (Rex does not say how a program ended) and `waited_ms`; a limit is exit status 4. The activities end a wait only for a program that reports one (a coding agent), not for a plain shell. | No (only reads) |
+| `dgr layout split <address> [--place right\|left\|below\|above] [--ratio SHARE]` | Starts a shell beside a terminal and prints the new terminal's address. `--ratio` is the share the left or upper part gets, above 0 and below 1 (an even split without it). Rex only; on herdr-core it ends with exit status 3. | Yes: one new terminal and a new arrangement. Only beside a terminal this tool made. |
+| `dgr layout move <address> <beside> [--place ...] [--ratio SHARE]` / `dgr layout swap <a> <b>` | Moves a terminal into a new split beside another / swaps the places of two terminals. All the terminals of one command must be in one Rex session. | Yes, only terminals this tool made (every one named) |
+| `dgr layout resize <before> <after> --along horizontal\|vertical --ratio SHARE` | Moves the border between two terminals; name the left (or upper) one first and say how the two sit. | Yes, only terminals this tool made (both) |
+| `dgr layout new-window <address>` | Adds a window with one shell to the session of a terminal, without taking the view of anyone who looks at the session, and prints the window and the new terminal. | Yes: one new terminal. Only in a session of a terminal this tool made. |
 | `dgr use <name>` | Saves a connection under a name (with `--socket` or `--rex`), makes it current, lists (`--list`) or forgets (`--forget`) them. `--write` allows the commands that change terminals. | No backend contact; writes `connections.json` in the tool's own folder |
 | `dgr scratch start herdr\|rex` / `list` / `stop [id]` | Starts a backend of its own in `/tmp/dgr-s...` that keeps running after the command ends, lists those, and stops one with its folder. `--use NAME` saves a connection to it and makes it current. | Only its own instances |
 | `dgr bench run <scenario>` | Measures one scenario and prints JSON Lines (a short summary goes to standard error). | Yes: starts and ends one terminal. It does so on a scratch instance it makes itself, unless `--allow-attach` is given. |
@@ -124,11 +129,11 @@ The terminal commands (`dgr ls` and the ones after it) ask the backends for this
 | `send` | `terminal.send` (the core holds the text back until the terminal has been quiet for about three seconds, so the answer can take that long) | `block.event`: a paste, then Enter |
 | `keys` | `terminal.keys` | `block.event`: key presses |
 | `read` | `terminal.read` (the screen, or `lines` of history above it) | `com.superlogical.terminal.format` as trimmed text, with `blob_read` for the parts of a long answer; always the whole scrollback |
+| `layout` | Not supported (exit status 3, nothing is sent: the layout is a document the client edits) | `session.new_split`, `session.move_block`, `session.swap_blocks`, `session.resize_pane`, `session.new_window`; all terminals of one command must be in one session |
 | `wait` | A look at the terminal as `get` does it (an activity that already holds ends the wait at once), then `terminal.wait` for the time left | `com.superlogical.terminal.program_status` asked every 250 ms; the terminal going away is the ending; `--output` counts a text in the whole scrollback, with reads 0.25 to 2 s apart |
 
 The library also has calls that `dgr` does not use: herdr-core's `machine.add`, `machine.rm`, `machine.connect`,
-`machine.exec`, `doc.set` and `terminal.put`; Rex's `block.close` and the layout calls `session.new_split`,
-`session.move_block`, `session.swap_blocks`, `session.resize_pane` and `session.new_window`. They are for Dogr Desktop.
+`machine.exec`, `doc.set` and `terminal.put`. They are for Dogr Desktop.
 
 ### The benchmark scenarios
 
@@ -149,7 +154,8 @@ loss. The first numbers are in `docs/design.md`, section 12.4.
 |---|---|
 | Six scenarios are not built: `input_integrity`, `flood`, `reconnect`, `world_latency`, `scale`, `transport` | They are Milestone 6. Until then nothing measures SSH latency, a flood of output, reconnection, many panes, memory or a slow consumer, and the first numbers are one run each on one computer over a local socket. |
 | `wait` on Rex has no exit code, and `--idle`, `--done` and `--blocked` do nothing for a plain shell | Rex does not say how a program ended, and a shell reports no activity on either backend (checked on scratch instances: the wait runs to its limit). `wait --output` on Rex reads the whole scrollback every 0.25 to 2 s, so its cost grows with the scrollback, and a text that appears in the moment an older one leaves a full buffer is missed. See D32. |
-| `attach`, `resize`, and the commands for tabs, panes and windows are not commands | Phase 3 of D30. The library has the calls (Rex layout calls, herdr-core documents); a command for them needs its own safety rules. |
+| `attach`, `resize` (of a terminal's size), a command that shows the arrangement, and the commands for machines, `exec`, files and documents are not commands | The rest of phase 3 of D30. The library has the calls (herdr-core machines, `exec`, files and documents); a command for them needs its own safety rules. There is no `layout show`: the arrangement is in the tabs of `dgr world` and `dgr watch`. |
+| `layout` works only inside one Rex session, and every `dgr run` on Rex makes a session of its own | Two terminals made by two `run` commands cannot be swapped or moved next to each other; `layout split` puts a new terminal beside the first, and then they can. herdr-core has no `layout` at all (D33). |
 | On Rex: `run` starts only the machine's shell, and `label`, `keep` and `interrupt` do nothing | Rex has no labels, no keep-alive setting and no stop-key call, and its terminal creator has one flavor with no verified command option. A program, `--cwd`, `--label` and `--keep` on `run`, and the three commands, end with exit status 3 and say why (`keys <address> ctrl+c` does what `interrupt` does). `--size` is not sent: a Rex terminal takes the size of the first window that attaches. |
 | herdr-core is reached only by an absolute socket path, and only on this computer | Finding the socket from a session name needs the endpoint rules of the design (Q4). Rex has `ssh://`; for herdr-core the core reaches its other machines itself. |
 | No release | There is no tag and no install step: build it with `cargo build --release -p dogr-shell-cli` (D20). |
