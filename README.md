@@ -21,8 +21,9 @@ backend that is not yours to try them on. So is the second phase: `dgr read` pri
 holds until a program ends, reaches an activity, prints a text or runs out of time. The first part of the third phase is
 built as well: `dgr layout` splits, moves, swaps and resizes the terminals of a Rex window (herdr-core keeps its layout in a
 document, so there it is not supported). So are the read-only commands of the rest: `dgr machine ls`, `dgr file read` and
-`dgr doc get` read the machine list, lines of a text file and a named document of a herdr-core (Rex has no counterpart, so
-there they end with exit status 3); the commands that change machines, files and documents are not built. The remaining benchmark scenarios (Milestone 6) are not built. A stable API and releases do not exist yet. Until the first tag
+`dgr doc get` read the machine list, lines of a text file and a named document. `machine ls` works on both backends (on Rex
+the list is the server's host list: addresses, not connected machines); `file read` and `doc get` are herdr-core only (Rex has
+no counterpart, so there they end with exit status 3); the commands that change machines, files and documents are not built. The remaining benchmark scenarios (Milestone 6) are not built. A stable API and releases do not exist yet. Until the first tag
 the API may change at any time.
 
 ## Scope
@@ -66,7 +67,7 @@ calls of herdr-core and of Rex it makes. The facts are from the code (`src/herdr
 | `dgr layout move <address> <beside> [--place ...] [--ratio SHARE]` / `dgr layout swap <a> <b>` | Moves a terminal into a new split beside another / swaps the places of two terminals. All the terminals of one command must be in one Rex session. | Yes, only terminals this tool made (every one named) |
 | `dgr layout resize <before> <after> --along horizontal\|vertical --ratio SHARE` | Moves the border between two terminals; name the left (or upper) one first and say how the two sit. | Yes, only terminals this tool made (both) |
 | `dgr layout new-window <address>` | Adds a window with one shell to the session of a terminal, without taking the view of anyone who looks at the session, and prints the window and the new terminal. | Yes: one new terminal. Only in a session of a terminal this tool made. |
-| `dgr machine ls` | Lists the machines the backend reaches: its own host first, then the ones added to it, each with the name and id that `--on` takes. `--redact` hides the names, hosts and routes. | No |
+| `dgr machine ls` | Lists the machines the backend reaches: its own host first, then the ones added to it, each with the name and id that `--on` takes. On herdr-core every entry has a link state. On Rex the rest are the server's host list: `address book` entries with their `endpoints` and no link state, because Rex only keeps the addresses and a client connects to each itself. `--redact` hides the names, hosts, routes and endpoints. | No |
 | `dgr file read <path> [--on MACHINE] [--cwd DIR] [--offset LINE] [--limit N]` | Prints lines of a text file as they are, line ends kept; the JSON also has the first and last line given and the number of lines in the file. A file that is not UTF-8 text ends with exit status 2. `--redact` is refused. | No |
 | `dgr doc get <name> [--on MACHINE]` | Prints a named document of the backend with its version; a document that was never written has version 0 and no value. `--redact` is refused. | No |
 | `dgr use <name>` | Saves a connection under a name (with `--socket` or `--rex`), makes it current, lists (`--list`) or forgets (`--forget`) them. `--write` allows the commands that change terminals. | No backend contact; writes `connections.json` in the tool's own folder |
@@ -135,7 +136,8 @@ The terminal commands (`dgr ls` and the ones after it) ask the backends for this
 | `keys` | `terminal.keys` | `block.event`: key presses |
 | `read` | `terminal.read` (the screen, or `lines` of history above it) | `com.superlogical.terminal.format` as trimmed text, with `blob_read` for the parts of a long answer; always the whole scrollback |
 | `layout` | Not supported (exit status 3, nothing is sent: the layout is a document the client edits) | `session.new_split`, `session.move_block`, `session.swap_blocks`, `session.resize_pane`, `session.new_window`; all terminals of one command must be in one session |
-| `machine ls`, `file read`, `doc get` | `machine.list`, `file.read`, `doc.get` (the machine by name or id in `on`) | Not supported (exit status 3, nothing is sent) |
+| `machine ls` | `machine.list` | `hosts.list`: the server itself (its `host_id`, connected) and then the host list (origin `address_book`, endpoints, no link); an entry that is this server is shown once |
+| `file read`, `doc get` | `file.read`, `doc.get` (the machine by name or id in `on`) | Not supported (exit status 3, nothing is sent) |
 | `wait` | A look at the terminal as `get` does it (an activity that already holds ends the wait at once), then `terminal.wait` for the time left | `com.superlogical.terminal.program_status` asked every 250 ms; the terminal going away is the ending; `--output` counts a text in the whole scrollback, with reads 0.25 to 2 s apart |
 
 The library also has calls that `dgr` does not use: herdr-core's `machine.add`, `machine.rm`, `machine.connect`,
