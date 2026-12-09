@@ -1,0 +1,381 @@
+//! Live checks of the terminal commands against a real herdr-core.
+//!
+//! The fake-core tests (`commands_herdr.rs`) prove what the library sends; these prove that a real core accepts it
+//! and does what the command says. They start a core of their own and are ignored by default:
+//!
+//! ```text
+//! DOGR_SHELL_HC=$(command -v hc) cargo test --test commands_herdr_live -- --ignored --test-threads=1 --nocapture
+//! ```
+//!
+//! Isolation (design section 13): see `tests/common/isolated.rs`. A scratch session, scratch `XDG_*`, `HOME` and
+//! `ZDOTDIR`, and a check at the end that no process of the scratch session is left. No test touches a running user
+//! session.
+#![cfg(all(unix, feature = "herdr"))]
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::isolated::IsolatedCore;
+use dogr_shell::commands::{Command, Key, Reply, Terminals};
+use dogr_shell::herdr::HerdrLive;
+use dogr_shell::live::{Live, Route, StartOptions, Terminal};
+use dogr_shell::{AckMode, AttachOptions, Attachment, CallOptions, ErrorKind, Size, StreamItem};
+
+/// How long a step may take before a test gives up.
+const STEP: Duration = Duration::from_secs(25);
+/// The size every attach asks for.
+const GRID: Size = Size {
+    cols: 100,
+    rows: 30,
+};
+
+/// The scratch shell: zsh without the user's setup, or `sh` where there is no zsh.
+fn shell_argv() -> Vec<String> {
+    if std::path::Path::new("/bin/zsh").exists() {
+        vec!["/bin/zsh".into(), "-f".into()]
+    } else {
+        vec!["/bin/sh".into(), "-i".into()]
+    }
+}
+
+/// Calls that give up after one step.
+fn call() -> CallOptions {
+    CallOptions::with_timeout(STEP)
+}
+
+/// What a test reads off an attachment: the output so far.
+struct Reader {
+    /// The attachment being read.
+    attachment: Attachment,
+    /// All output bytes received so far.
+    output: Vec<u8>,
+}
+
+impl Reader {
+    /// Attaches to a terminal like the desktop does.
+    ///
+    /// * `live` - the connection.
+    /// * `terminal` - the terminal to watch.
+    fn attach(live: &HerdrLive, terminal: &Terminal) -> Reader {
+        let options = AttachOptions {
+            ack: AckMode::Explicit,
+            ..AttachOptions::default()
+        };
+        let attachment = live
+            .attach(terminal, GRID, &options, call())
+            .expect("attach to the terminal");
+        Reader {
+            attachment,
+            output: Vec::new(),
+        }
+    }
+
+    /// Reads items until the output holds `needle`, acknowledging every output item.
+    ///
+    /// * `needle` - the text to wait for.
+    fn until_has(&mut self, needle: &str) {
+        let end = Instant::now() + STEP;
+        while !self.has(needle) {
+            assert!(
+                Instant::now() < end,
+                "timed out waiting for {needle:?}; output so far: {:?}",
+                self.text()
+            );
+            match self.attachment.recv_timeout(Duration::from_millis(200)) {
+                Ok(StreamItem::Output(bytes)) => {
+                    self.attachment.handle().acknowledge(bytes.len());
+                    self.output.extend_from_slice(&bytes);
+                }
+                Ok(StreamItem::Ended(reason)) => {
+                    panic!("the stream ended while waiting for {needle:?}: {reason:?}")
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
+    }
+
+    /// The output so far as text.
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.output).into_owned()
+    }
+
+    /// Whether the output holds this text.
+    ///
+    /// * `needle` - the text to look for.
+    fn has(&self, needle: &str) -> bool {
+        self.text().contains(needle)
+    }
+}
+
+/// Opens the scratch core as a [`HerdrLive`].
+///
+/// * `core` - the scratch core.
+fn open(core: &IsolatedCore) -> HerdrLive {
+    HerdrLive::new(
+        core.connect(),
+        core.connection_id(),
+        Route::UNIX_SOCKET,
+        STEP,
+    )
+    .expect("open the live connection")
+}
+
+/// Starts a scratch shell with a label.
+///
+/// * `live` - the connection.
+/// * `keep` - whether the terminal stays listed after it ends.
+fn shell(live: &HerdrLive, keep: bool) -> Terminal {
+    let mut options = StartOptions::new();
+    options.argv = shell_argv();
+    options.size = Some(GRID);
+    options.labels = vec![("dogr.cmd".into(), "1".into())];
+    options.keep = keep;
+    match live
+        .execute(&Command::Run { options }, call())
+        .expect("run")
+    {
+        Reply::Run(terminal) => terminal,
+        other => panic!("run answered {other:?}"),
+    }
+}
+
+/// The entry of a terminal in `ls`, when it is listed.
+///
+/// * `live` - the connection.
+/// * `terminal` - the terminal to look for.
+fn listed(live: &HerdrLive, terminal: &Terminal) -> Option<dogr_shell::commands::TerminalEntry> {
+    live.list(call())
+        .expect("ls")
+        .into_iter()
+        .find(|e| &e.address == terminal)
+}
+
+/// Every command a real core supports works on a real terminal and does what it says.
+// TEST:commands_herdr_live[every_command_works_on_a_real_core]
+#[test]
+#[ignore = "needs herdr-core: set DOGR_SHELL_HC"]
+fn every_command_works_on_a_real_core() {
+    let core = IsolatedCore::start();
+    {
+        let live = open(&core);
+        for command in dogr_shell::commands::CommandName::ALL {
+            assert!(live.supports(command), "the real core lacks `{command}`");
+        }
+        let terminal = shell(&live, true);
+        let entry = listed(&live, &terminal).expect("ls shows the new terminal");
+        assert_eq!(
+            entry.pane.labels.get("dogr.cmd").map(String::as_str),
+            Some("1")
+        );
+        let Reply::Get(got) = live
+            .execute(
+                &Command::Get {
+                    terminal: terminal.clone(),
+                },
+                call(),
+            )
+            .unwrap()
+        else {
+            panic!("not an entry")
+        };
+        assert_eq!(got.address, terminal);
+
+        // Labels: set one, change it, remove it by an empty value.
+        let label = |pairs: &[(&str, &str)]| {
+            let labels = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            live.execute(
+                &Command::Label {
+                    terminal: terminal.clone(),
+                    labels,
+                },
+                call(),
+            )
+            .expect("label");
+        };
+        label(&[("dogr.extra", "two")]);
+        let labels = listed(&live, &terminal).unwrap().pane.labels;
+        assert_eq!(labels.get("dogr.extra").map(String::as_str), Some("two"));
+        label(&[("dogr.extra", "")]);
+        let labels = listed(&live, &terminal).unwrap().pane.labels;
+        assert!(!labels.contains_key("dogr.extra"), "{labels:?}");
+        live.execute(
+            &Command::Keep {
+                terminal: terminal.clone(),
+                keep: false,
+            },
+            call(),
+        )
+        .expect("keep off");
+        live.execute(
+            &Command::Keep {
+                terminal: terminal.clone(),
+                keep: true,
+            },
+            call(),
+        )
+        .expect("keep on");
+
+        // Typed text is run: the sum is computed by the shell, so seeing it means the line ran.
+        let mut reader = Reader::attach(&live, &terminal);
+        live.execute(
+            &Command::Send {
+                terminal: terminal.clone(),
+                text: "echo dogr-$((20+22))-sent".into(),
+                submit: true,
+            },
+            call(),
+        )
+        .expect("send");
+        reader.until_has("dogr-42-sent");
+
+        // An interrupt stops a running command: the next line would wait 60 seconds behind `sleep`.
+        live.execute(
+            &Command::Send {
+                terminal: terminal.clone(),
+                text: "sleep 60".into(),
+                submit: true,
+            },
+            call(),
+        )
+        .expect("send sleep");
+        std::thread::sleep(Duration::from_millis(500));
+        live.execute(
+            &Command::Interrupt {
+                terminal: terminal.clone(),
+            },
+            call(),
+        )
+        .expect("interrupt");
+        live.execute(
+            &Command::Send {
+                terminal: terminal.clone(),
+                text: "echo dogr-$((1+1))-after".into(),
+                submit: true,
+            },
+            call(),
+        )
+        .expect("send after");
+        reader.until_has("dogr-2-after");
+
+        // `kill` ends the program; the terminal was kept, so `rm` is what removes it.
+        live.execute(
+            &Command::Kill {
+                terminal: terminal.clone(),
+            },
+            call(),
+        )
+        .expect("kill");
+        drop(reader);
+        live.execute(
+            &Command::Rm {
+                terminal: terminal.clone(),
+            },
+            call(),
+        )
+        .expect("rm");
+        let end = Instant::now() + STEP;
+        while listed(&live, &terminal).is_some() {
+            assert!(
+                Instant::now() < end,
+                "the terminal is still listed after rm"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        // A terminal that is gone is an error, not a success.
+        let error = live
+            .execute(&Command::Kill { terminal }, call())
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound, "{error}");
+        live.close();
+    }
+    assert_eq!(core.shutdown(), Vec::<u32>::new(), "processes left behind");
+}
+
+/// What each named key does inside a real terminal: `stty raw -echo; cat -v` prints the bytes it receives in
+/// readable form (`^[` is Escape), so the output shows what the core really sent.
+// TEST:commands_herdr_live[named_keys_reach_the_program_as_the_bytes_a_terminal_sends]
+#[test]
+#[ignore = "needs herdr-core: set DOGR_SHELL_HC"]
+fn named_keys_reach_the_program_as_the_bytes_a_terminal_sends() {
+    let core = IsolatedCore::start();
+    {
+        let live = open(&core);
+        let terminal = shell(&live, false);
+        let mut reader = Reader::attach(&live, &terminal);
+        live.send(
+            &terminal,
+            "stty raw -echo; echo ready-$((3*3)); cat -v",
+            true,
+            call(),
+        )
+        .expect("send cat");
+        reader.until_has("ready-9");
+        // Every key is followed by a plain `q` so that the pieces can be told apart.
+        let table = key_table();
+        let mut keys: Vec<Key> = Vec::new();
+        let mut want = String::new();
+        for (name, expected) in &table {
+            keys.push(name.parse().unwrap());
+            keys.push("q".parse().unwrap());
+            want.push_str(expected);
+            want.push('q');
+        }
+        live.keys(&terminal, &keys, call()).expect("keys");
+        let arrived = wait_for(&mut reader, &want);
+        println!("output: {:?}", reader.text());
+        assert!(arrived, "expected {want:?} in {:?}", reader.text());
+        live.close();
+    }
+    assert_eq!(core.shutdown(), Vec::<u32>::new(), "processes left behind");
+}
+
+/// The keys the table checks and what `cat -v` prints for each.
+fn key_table() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("up", "^[[A"),
+        ("down", "^[[B"),
+        ("right", "^[[C"),
+        ("left", "^[[D"),
+        ("home", "^[[H"),
+        ("end", "^[[F"),
+        ("pageup", "^[[5~"),
+        ("pagedown", "^[[6~"),
+        ("delete", "^[[3~"),
+        ("insert", "^[[2~"),
+        // `cat -v` leaves a tab as it is.
+        ("tab", "\t"),
+        ("esc", "^["),
+        ("backspace", "^?"),
+        ("ctrl+a", "^A"),
+        ("ctrl+z", "^Z"),
+        ("alt+x", "^[x"),
+        ("f1", "^[OP"),
+        ("f5", "^[[15~"),
+        ("x", "x"),
+        ("7", "7"),
+    ]
+}
+
+/// Reads until the output holds `needle`, without failing the test: whether it appeared is returned.
+///
+/// * `reader` - the reader.
+/// * `needle` - the text to wait for.
+fn wait_for(reader: &mut Reader, needle: &str) -> bool {
+    let end = Instant::now() + Duration::from_secs(5);
+    while !reader.has(needle) {
+        if Instant::now() > end {
+            return false;
+        }
+        if let Ok(StreamItem::Output(bytes)) =
+            reader.attachment.recv_timeout(Duration::from_millis(100))
+        {
+            reader.attachment.handle().acknowledge(bytes.len());
+            reader.output.extend_from_slice(&bytes);
+        }
+    }
+    true
+}

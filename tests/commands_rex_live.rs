@@ -1,0 +1,320 @@
+//! Live checks of the terminal commands against a real Rex server.
+//!
+//! The fake-server tests (`commands_rex.rs`) prove what the library sends; these prove that a real server accepts it
+//! and does what the command says. They start a server of their own and are ignored by default:
+//!
+//! ```text
+//! DOGR_SHELL_REX="/path/to/Rex Server.rex/Contents/MacOS/rex" \
+//!     cargo test --test commands_rex_live -- --ignored --test-threads=1 --nocapture
+//! ```
+//!
+//! Isolation (design section 13): see `tests/rexcommon/isolated.rs`. A scratch folder holds the socket, the state,
+//! `HOME`, `ZDOTDIR` and every `XDG_*` folder, and a check at the end that no process of the scratch server is
+//! left. No test touches a running Rex.
+#![cfg(all(unix, feature = "rex"))]
+
+mod rexcommon;
+
+use std::time::{Duration, Instant};
+
+use dogr_shell::commands::{Command, CommandName, Key, Reply, Terminals};
+use dogr_shell::live::{Live, StartOptions, Terminal};
+use dogr_shell::rex::RexLive;
+use dogr_shell::{
+    AckMode, AttachOptions, Attachment, CallOptions, ConnectionId, ErrorKind, Size, StreamItem,
+};
+use rexcommon::isolated::IsolatedRex;
+
+/// How long a step may take before a test gives up.
+const STEP: Duration = Duration::from_secs(25);
+/// The size every attach asks for.
+const GRID: Size = Size {
+    cols: 100,
+    rows: 30,
+};
+
+/// Calls that give up after one step.
+fn call() -> CallOptions {
+    CallOptions::with_timeout(STEP)
+}
+
+/// What a test reads off an attachment: the output so far.
+struct Reader {
+    /// The attachment being read.
+    attachment: Attachment,
+    /// All output bytes received so far.
+    output: Vec<u8>,
+}
+
+impl Reader {
+    /// Attaches to a terminal like the desktop does.
+    ///
+    /// * `live` - the connection.
+    /// * `terminal` - the terminal to watch.
+    fn attach(live: &RexLive, terminal: &Terminal) -> Reader {
+        let options = AttachOptions {
+            ack: AckMode::Explicit,
+            ..AttachOptions::default()
+        };
+        let attachment = live
+            .attach(terminal, GRID, &options, call())
+            .expect("attach to the terminal");
+        Reader {
+            attachment,
+            output: Vec::new(),
+        }
+    }
+
+    /// Reads items until the output holds `needle` or the wait ends.
+    ///
+    /// * `needle` - the text to wait for.
+    /// * `wait` - how long to wait.
+    ///
+    /// Returns whether the text arrived.
+    fn wait_for(&mut self, needle: &str, wait: Duration) -> bool {
+        let end = Instant::now() + wait;
+        while !self.has(needle) {
+            if Instant::now() > end {
+                return false;
+            }
+            match self.attachment.recv_timeout(Duration::from_millis(100)) {
+                Ok(StreamItem::Output(bytes)) => {
+                    self.attachment.handle().acknowledge(bytes.len());
+                    self.output.extend_from_slice(&bytes);
+                }
+                Ok(StreamItem::Ended(reason)) => {
+                    panic!("the stream ended while waiting for {needle:?}: {reason:?}")
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
+        true
+    }
+
+    /// Reads until the output holds `needle`; fails the test when it does not.
+    ///
+    /// * `needle` - the text to wait for.
+    fn until_has(&mut self, needle: &str) {
+        assert!(
+            self.wait_for(needle, STEP),
+            "timed out waiting for {needle:?}; output so far: {:?}",
+            self.text()
+        );
+    }
+
+    /// The output so far as text.
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.output).into_owned()
+    }
+
+    /// Whether the output holds this text.
+    ///
+    /// * `needle` - the text to look for.
+    fn has(&self, needle: &str) -> bool {
+        self.text().contains(needle)
+    }
+}
+
+/// Starts a scratch shell through the live connection.
+///
+/// * `live` - the connection.
+fn shell(live: &RexLive) -> Terminal {
+    match live
+        .execute(
+            &Command::Run {
+                options: StartOptions::new(),
+            },
+            call(),
+        )
+        .expect("run")
+    {
+        Reply::Run(terminal) => terminal,
+        other => panic!("run answered {other:?}"),
+    }
+}
+
+/// The entry of a terminal in `ls`, when it is listed.
+///
+/// * `live` - the connection.
+/// * `terminal` - the terminal to look for.
+fn listed(live: &RexLive, terminal: &Terminal) -> Option<dogr_shell::commands::TerminalEntry> {
+    live.list(call())
+        .expect("ls")
+        .into_iter()
+        .find(|e| &e.address == terminal)
+}
+
+/// Every command a Rex server supports works on a real terminal and does what it says; the three it has no
+/// counterpart for say so.
+// TEST:commands_rex_live[every_command_works_on_a_real_server]
+#[test]
+#[ignore = "needs a Rex server program: set DOGR_SHELL_REX"]
+fn every_command_works_on_a_real_server() {
+    let mut rex = IsolatedRex::start();
+    {
+        let live = RexLive::new(rex.connect("dogr-cmd"), ConnectionId::new("rex-live"));
+        for command in [
+            CommandName::Label,
+            CommandName::Keep,
+            CommandName::Interrupt,
+        ] {
+            assert!(!live.supports(command), "{command}");
+        }
+        let terminal = shell(&live);
+        let entry = listed(&live, &terminal).expect("ls shows the new terminal");
+        assert_eq!(entry.text, terminal.to_string());
+        // The text form of an address reads back as the same terminal.
+        assert_eq!(live.terminal(&entry.text).unwrap(), terminal);
+        let Reply::Get(got) = live
+            .execute(
+                &Command::Get {
+                    terminal: terminal.clone(),
+                },
+                call(),
+            )
+            .unwrap()
+        else {
+            panic!("not an entry")
+        };
+        assert_eq!(got.address, terminal);
+
+        // Typed text is run: the sum is computed by the shell, so seeing it means the line ran.
+        let mut reader = Reader::attach(&live, &terminal);
+        live.execute(
+            &Command::Send {
+                terminal: terminal.clone(),
+                text: "echo dogr-$((20+22))-sent".into(),
+                submit: true,
+            },
+            call(),
+        )
+        .expect("send");
+        reader.until_has("dogr-42-sent");
+
+        // The control key that `interrupt` would send, sent by hand: the next line would wait 60 seconds
+        // behind `sleep`.
+        live.send(&terminal, "sleep 60", true, call())
+            .expect("send sleep");
+        std::thread::sleep(Duration::from_millis(500));
+        live.keys(&terminal, &["ctrl+c".parse::<Key>().unwrap()], call())
+            .expect("ctrl+c");
+        live.send(&terminal, "echo dogr-$((1+1))-after", true, call())
+            .expect("send after");
+        reader.until_has("dogr-2-after");
+
+        // `kill` closes the terminal; a session that holds nothing is then removed by `rm`.
+        live.execute(
+            &Command::Kill {
+                terminal: terminal.clone(),
+            },
+            call(),
+        )
+        .expect("kill");
+        drop(reader);
+        let end = Instant::now() + STEP;
+        while listed(&live, &terminal).is_some() {
+            assert!(Instant::now() < end, "the terminal is still listed");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        live.execute(
+            &Command::Rm {
+                terminal: terminal.clone(),
+            },
+            call(),
+        )
+        .expect("rm the empty session");
+        // A terminal that is gone is an error, not a success.
+        let error = live
+            .execute(&Command::Kill { terminal }, call())
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound, "{error}");
+        live.close();
+    }
+    assert_eq!(rex.shutdown(), Vec::<u32>::new(), "processes left behind");
+}
+
+/// `rm` refuses to end a session while its terminal still runs.
+// TEST:commands_rex_live[rm_does_not_end_a_running_terminal]
+#[test]
+#[ignore = "needs a Rex server program: set DOGR_SHELL_REX"]
+fn rm_does_not_end_a_running_terminal() {
+    let mut rex = IsolatedRex::start();
+    {
+        let live = RexLive::new(rex.connect("dogr-cmd"), ConnectionId::new("rex-live"));
+        let terminal = shell(&live);
+        let error = live.rm(&terminal, call()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Conflict, "{error}");
+        assert!(
+            listed(&live, &terminal).is_some(),
+            "the terminal survived `rm`"
+        );
+        live.kill(&terminal, call()).expect("kill");
+        live.close();
+    }
+    assert_eq!(rex.shutdown(), Vec::<u32>::new(), "processes left behind");
+}
+
+/// What each named key does inside a real terminal: `stty raw -echo; cat -v` prints the bytes it receives in
+/// readable form (`^[` is Escape), so the output shows what Rex really sent. The same table is checked on
+/// herdr-core in `commands_herdr_live.rs`, so a difference between the two backends shows up as one failing test.
+// TEST:commands_rex_live[named_keys_reach_the_program_as_the_bytes_a_terminal_sends]
+#[test]
+#[ignore = "needs a Rex server program: set DOGR_SHELL_REX"]
+fn named_keys_reach_the_program_as_the_bytes_a_terminal_sends() {
+    let mut rex = IsolatedRex::start();
+    {
+        let live = RexLive::new(rex.connect("dogr-cmd"), ConnectionId::new("rex-live"));
+        let terminal = shell(&live);
+        let mut reader = Reader::attach(&live, &terminal);
+        live.send(
+            &terminal,
+            "stty raw -echo; echo ready-$((3*3)); cat -v",
+            true,
+            call(),
+        )
+        .expect("send cat");
+        reader.until_has("ready-9");
+        // Every key is followed by a plain `q` so that the pieces can be told apart.
+        let mut keys: Vec<Key> = Vec::new();
+        let mut want = String::new();
+        for (name, expected) in key_table() {
+            keys.push(name.parse().unwrap());
+            keys.push("q".parse().unwrap());
+            want.push_str(expected);
+            want.push('q');
+        }
+        live.keys(&terminal, &keys, call()).expect("keys");
+        let arrived = reader.wait_for(&want, Duration::from_secs(8));
+        println!("output: {:?}", reader.text());
+        assert!(arrived, "expected {want:?} in {:?}", reader.text());
+        live.close();
+    }
+    assert_eq!(rex.shutdown(), Vec::<u32>::new(), "processes left behind");
+}
+
+/// The keys the table checks and what `cat -v` prints for each.
+fn key_table() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("up", "^[[A"),
+        ("down", "^[[B"),
+        ("right", "^[[C"),
+        ("left", "^[[D"),
+        ("home", "^[[H"),
+        ("end", "^[[F"),
+        ("pageup", "^[[5~"),
+        ("pagedown", "^[[6~"),
+        ("delete", "^[[3~"),
+        ("insert", "^[[2~"),
+        // `cat -v` leaves a tab as it is.
+        ("tab", "\t"),
+        ("esc", "^["),
+        ("backspace", "^?"),
+        ("ctrl+a", "^A"),
+        ("ctrl+z", "^Z"),
+        ("alt+x", "^[x"),
+        ("f1", "^[OP"),
+        ("f5", "^[[15~"),
+        ("x", "x"),
+        ("7", "7"),
+    ]
+}
