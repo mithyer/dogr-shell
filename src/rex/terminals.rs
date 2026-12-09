@@ -1,0 +1,224 @@
+//! Rex's answers to the terminal commands (design D30): input as `block.event` (a paste and key presses), a closed
+//! block for `kill`, and the list of terminal blocks read from the world.
+//!
+//! Rex has no labels on terminals, no keep-alive setting and no smart interrupt call, so `label`, `keep` and
+//! `interrupt` are `Unsupported` here (`keys` with `ctrl+c` does the last one).
+
+use serde_json::{Value, json};
+
+use crate::cancel::CallOptions;
+use crate::commands::{CommandName, Key, KeyCode, TerminalEntry, Terminals, first_world, foreign};
+use crate::error::{ActionRequired, Error, ErrorKind};
+use crate::live::Terminal;
+
+use super::live::RexLive;
+
+/// The text prefix of a Rex address.
+const PREFIX: &str = "rex:";
+
+/// An error for a request that is not usable; nothing was sent.
+///
+/// * `text` - what is wrong, without secrets.
+fn invalid(text: &str) -> Error {
+    Error::new(ErrorKind::Protocol, text).with_action(ActionRequired::InvalidInput)
+}
+
+/// An error for a command Rex has no call for.
+///
+/// * `command` - the command's name.
+/// * `hint` - what to do instead, when there is something.
+fn missing(command: &str, hint: &str) -> Error {
+    Error::new(
+        ErrorKind::Unsupported,
+        format!("Rex has no `{command}` for terminals{hint}"),
+    )
+}
+
+impl RexLive {
+    /// Takes the session and the block out of a terminal.
+    ///
+    /// * `terminal` - the terminal.
+    ///
+    /// # Errors
+    /// `Unsupported` for a terminal of the other backend.
+    fn parts<'a>(&self, terminal: &'a Terminal) -> Result<(&'a str, &'a str), Error> {
+        match terminal {
+            Terminal::Rex { session, block } => Ok((session, block)),
+            _ => Err(foreign("Rex")),
+        }
+    }
+
+    /// Sends one `block.event`.
+    ///
+    /// * `terminal` - the terminal.
+    /// * `kind` - the event's type (`key` or `paste`).
+    /// * `payload` - the event's own fields.
+    /// * `call` - deadline and cancellation; the call is a changing one.
+    fn event(
+        &self,
+        terminal: &Terminal,
+        kind: &str,
+        payload: Value,
+        call: &CallOptions,
+    ) -> Result<(), Error> {
+        let (session, block) = self.parts(terminal)?;
+        self.connection()
+            .session_call(
+                session,
+                "block.event",
+                json!({
+                    "session_id": session,
+                    "block_id": block,
+                    "event": { "type": kind, "payload": payload },
+                }),
+                call.clone().mutating(),
+            )
+            .map(|_| ())
+    }
+}
+
+impl Terminals for RexLive {
+    fn supports(&self, command: CommandName) -> bool {
+        !matches!(
+            command,
+            CommandName::Label | CommandName::Keep | CommandName::Interrupt
+        )
+    }
+
+    // TEST:commands_rex[a_terminal_address_is_read_from_text]
+    fn terminal(&self, text: &str) -> Result<Terminal, Error> {
+        let rest = text.strip_prefix(PREFIX).unwrap_or(text);
+        // A herdr-core address (`herdr:t7`, `t7`) has no slash after its prefix, a Rex one is `<session>/<block>`.
+        match rest.split_once('/') {
+            Some((session, block))
+                if !session.is_empty()
+                    && !block.is_empty()
+                    && !block.contains('/')
+                    && !text.starts_with("herdr:")
+                    && !rest.contains(char::is_whitespace) =>
+            {
+                Ok(Terminal::Rex {
+                    session: session.to_owned(),
+                    block: block.to_owned(),
+                })
+            }
+            _ => Err(invalid(&format!(
+                "not a Rex terminal address (rex:<session>/<block>): {text:?}"
+            ))),
+        }
+    }
+
+    // TEST:commands_rex[every_command_is_answered_by_a_scratch_rex]
+    fn list(&self, call: CallOptions) -> Result<Vec<TerminalEntry>, Error> {
+        // One look at the world; the concrete watch knows which session each block is in, also for a block that no
+        // window shows.
+        let watch = self.start_watch(1)?;
+        let world = first_world(&watch, &call)?;
+        Ok(world
+            .panes()
+            .filter_map(|pane| {
+                let block = pane.id.0.native.clone();
+                let session = watch.session_of(&block)?;
+                Some(TerminalEntry::new(
+                    Terminal::Rex { session, block },
+                    pane.clone(),
+                ))
+            })
+            .collect())
+    }
+
+    // TEST:commands_rex[every_command_is_answered_by_a_scratch_rex]
+    fn kill(&self, terminal: &Terminal, call: CallOptions) -> Result<(), Error> {
+        let (session, block) = self.parts(terminal)?;
+        // Only the block: a session a person made keeps its other blocks. The session stays, empty (see `rm`).
+        self.close_block(session, block, call)
+    }
+
+    // TEST:commands_rex[every_command_is_answered_by_a_scratch_rex, rm_refuses_a_session_that_still_holds_terminals]
+    fn rm(&self, terminal: &Terminal, call: CallOptions) -> Result<(), Error> {
+        let (session, block) = self.parts(terminal)?;
+        // What is left of a Rex terminal after `kill` is its empty session. Destroying a session that still holds
+        // a terminal would end programs nobody asked to end, so look first.
+        let reply = self.connection().session_call(
+            session,
+            "session.list_blocks",
+            json!({ "session_id": session }),
+            call.clone(),
+        )?;
+        let blocks = reply["blocks"].as_array().ok_or_else(|| {
+            Error::new(
+                ErrorKind::Protocol,
+                "session.list_blocks answered without a block list",
+            )
+        })?;
+        if blocks.iter().any(|b| b["block_id"].as_str() == Some(block)) {
+            return Err(Error::new(
+                ErrorKind::Conflict,
+                "the terminal still runs; `kill` it first",
+            ));
+        }
+        if !blocks.is_empty() {
+            return Err(Error::new(
+                ErrorKind::Conflict,
+                "the session still holds other terminals, so it is not removed",
+            ));
+        }
+        self.connection()
+            .call(
+                "session.destroy",
+                json!({ "session_id": session }),
+                call.mutating(),
+            )
+            .map(|_| ())
+    }
+
+    fn label(
+        &self,
+        _terminal: &Terminal,
+        _labels: &[(String, String)],
+        _call: CallOptions,
+    ) -> Result<(), Error> {
+        Err(missing("label", ""))
+    }
+
+    fn keep(&self, _terminal: &Terminal, _keep: bool, _call: CallOptions) -> Result<(), Error> {
+        Err(missing("keep", ""))
+    }
+
+    // TEST:commands_rex[every_command_is_answered_by_a_scratch_rex]
+    fn send(
+        &self,
+        terminal: &Terminal,
+        text: &str,
+        submit: bool,
+        call: CallOptions,
+    ) -> Result<(), Error> {
+        // A paste, as a person's paste is: a program that has asked for bracketed paste gets the markers.
+        self.event(terminal, "paste", json!({ "text": text }), &call)?;
+        if submit {
+            self.event(
+                terminal,
+                "key",
+                Key::plain(KeyCode::Enter).rex_event(),
+                &call,
+            )?;
+        }
+        Ok(())
+    }
+
+    // TEST:commands_rex[every_command_is_answered_by_a_scratch_rex, a_keys_command_without_keys_is_refused]
+    fn keys(&self, terminal: &Terminal, keys: &[Key], call: CallOptions) -> Result<(), Error> {
+        if keys.is_empty() {
+            return Err(invalid("at least one key is needed"));
+        }
+        // One event per key, in order; a failure in the middle is reported as it is (the earlier keys went in).
+        for key in keys {
+            self.event(terminal, "key", key.rex_event(), &call)?;
+        }
+        Ok(())
+    }
+
+    fn interrupt(&self, _terminal: &Terminal, _call: CallOptions) -> Result<(), Error> {
+        Err(missing("interrupt", "; send the key `ctrl+c` with `keys`"))
+    }
+}

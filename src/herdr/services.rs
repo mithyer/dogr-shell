@@ -40,7 +40,7 @@ const PUT_LIMIT: usize = 8 << 20;
 /// An error for a caller's request that is not usable; nothing was sent.
 ///
 /// * `text` - what is wrong, without secrets.
-fn invalid(text: &str) -> Error {
+pub(super) fn invalid(text: &str) -> Error {
     Error::new(ErrorKind::Protocol, text).with_action(ActionRequired::InvalidInput)
 }
 
@@ -49,7 +49,7 @@ fn invalid(text: &str) -> Error {
 /// * `connection` - the connection.
 /// * `method` - the method the call needs.
 // TEST:herdr_services[a_core_without_the_method_is_unsupported]
-fn require(connection: &Connection, method: &str) -> Result<(), Error> {
+pub(super) fn require(connection: &Connection, method: &str) -> Result<(), Error> {
     if connection.has_method(method) {
         Ok(())
     } else {
@@ -83,7 +83,7 @@ fn route(connection: &Connection, params: &mut Value, machine: &ScopedMachineId)
 ///
 /// * `options` - the caller's options.
 /// * `default` - the wait to use when `options.timeout` is empty.
-fn with_default(mut options: CallOptions, default: Duration) -> CallOptions {
+pub(super) fn with_default(mut options: CallOptions, default: Duration) -> CallOptions {
     options.timeout.get_or_insert(default);
     options
 }
@@ -91,7 +91,7 @@ fn with_default(mut options: CallOptions, default: Duration) -> CallOptions {
 /// Writes labels as the object the core takes; a later pair with the same key wins.
 ///
 /// * `labels` - the pairs.
-fn label_object(labels: &[(String, String)]) -> Value {
+pub(super) fn label_object(labels: &[(String, String)]) -> Value {
     let mut map = Map::new();
     for (key, value) in labels {
         map.insert(key.clone(), value.as_str().into());

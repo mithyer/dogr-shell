@@ -13,6 +13,7 @@ mod live;
 mod mapping;
 mod snapshot;
 mod terminal;
+mod terminals;
 #[cfg(unix)]
 mod tunnel;
 pub mod watch;

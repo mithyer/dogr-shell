@@ -14,6 +14,7 @@ pub mod frame;
 mod live;
 pub(crate) mod mapping;
 mod services;
+mod terminals;
 pub mod watch;
 
 pub use channel::{AckMode, Channel, ChannelConfig, ChannelEnd, ChannelHandle, ChannelItem};

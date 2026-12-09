@@ -84,6 +84,20 @@ impl RexLive {
         &self.connection
     }
 
+    /// Starts a watch as its concrete type, which also knows the session of every terminal block (the `Live` form
+    /// hides that).
+    ///
+    /// # Parameters
+    /// - `epoch`: the epoch the worlds of this watch carry.
+    ///
+    /// # Errors
+    /// The errors of starting the watch.
+    pub(super) fn start_watch(&self, epoch: u64) -> Result<Watch, Error> {
+        let mut config = WatchConfig::new(self.id.clone(), epoch);
+        config.machine_name = self.machine_name.clone();
+        Watch::start(&self.connection, config)
+    }
+
     /// Closes one terminal block and leaves its session, and the session's other blocks, alone.
     ///
     /// [`Live::stop`] ends the whole session, which is right for a terminal that [`Live::start`] made (that session
@@ -132,9 +146,7 @@ impl Live for RexLive {
     }
 
     fn watch(&self, epoch: u64) -> Result<Box<dyn WorldWatch>, Error> {
-        let mut config = WatchConfig::new(self.id.clone(), epoch);
-        config.machine_name = self.machine_name.clone();
-        Ok(Box::new(Watch::start(&self.connection, config)?))
+        Ok(Box::new(self.start_watch(epoch)?))
     }
 
     fn start(&self, options: &StartOptions, call: CallOptions) -> Result<Terminal, Error> {

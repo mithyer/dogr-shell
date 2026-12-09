@@ -95,6 +95,11 @@ impl HerdrLive {
     pub fn host(&self) -> &ScopedMachineId {
         &self.host
     }
+
+    /// The id the connection's worlds carry.
+    pub(super) fn connection_id(&self) -> &ConnectionId {
+        &self.id
+    }
 }
 
 impl Live for HerdrLive {
