@@ -22,6 +22,7 @@ pub use control::{
     API_REVISION, CloseReason, ConnectionState, Dialer, EventScope, EventStream, OpenOptions,
     Reply, RexConnection, RexEvent, ServerFacts,
 };
+pub use snapshot::{SnapshotShape, snapshot_shape};
 #[cfg(unix)]
 pub use tunnel::{OverSsh, RemoteSocket, SshTunnel, TunnelOptions, open_over_ssh};
 pub use watch::{SourceKind, SourceStatus, Watch, WatchConfig, WatchState, WatchStatus};

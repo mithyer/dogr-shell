@@ -114,6 +114,42 @@ pub(crate) struct Snapshot {
     pub(crate) records: u32,
 }
 
+/// What a complete snapshot looks like from the outside: how big it is and where the part that is enough to draw the
+/// terminal ends. The benchmark reports it (`ready_offset`); a client may use it to decide how much to decode first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotShape {
+    /// The format version from the envelope.
+    pub version: u16,
+    /// The bytes of the whole snapshot, envelope and the closing `FINISH` record included.
+    pub total_bytes: usize,
+    /// Where the `READY` record ends, or `None` when the snapshot has no `READY` record.
+    pub ready_end: Option<usize>,
+    /// How many records the snapshot holds, `FINISH` included.
+    pub records: u32,
+}
+
+/// Walks the records of a complete snapshot and reports its shape. Every record's checksum is checked on the way.
+///
+/// # Parameters
+/// - `bytes`: a snapshot as a `Restore` item holds it.
+///
+/// # Returns
+/// The shape, or `None` when the bytes are not exactly one whole snapshot (damaged, cut short, or followed by other
+/// bytes).
+// TEST:rex::snapshot::tests[the_shape_of_a_snapshot_is_reported]
+pub fn snapshot_shape(bytes: &[u8]) -> Option<SnapshotShape> {
+    let mut reader = SnapshotReader::new(usize::MAX / 2, usize::MAX / 2);
+    match reader.feed(bytes) {
+        Ok(Step::Done { snapshot, consumed }) if consumed == bytes.len() => Some(SnapshotShape {
+            version: snapshot.version,
+            total_bytes: snapshot.bytes.len(),
+            ready_end: snapshot.ready_end,
+            records: snapshot.records,
+        }),
+        _ => None,
+    }
+}
+
 /// What one `feed` call came to.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Step {
@@ -366,6 +402,24 @@ mod tests {
                 (4, vec![3; 300]),
             ],
         )
+    }
+
+    #[test]
+    fn the_shape_of_a_snapshot_is_reported() {
+        let snap = sample();
+        let shape = snapshot_shape(&snap).expect("a whole snapshot has a shape");
+        assert_eq!(shape.version, 1);
+        assert_eq!(shape.total_bytes, snap.len());
+        assert_eq!(shape.ready_end, Some(10 + 50 + 110 + 15 + 10));
+        assert_eq!(shape.records, 6);
+        // Cut short, followed by live bytes, or damaged: no shape.
+        assert_eq!(snapshot_shape(&snap[..snap.len() - 1]), None);
+        let mut longer = snap.clone();
+        longer.push(b'x');
+        assert_eq!(snapshot_shape(&longer), None);
+        let mut bad = snap;
+        bad[30] ^= 0xff;
+        assert_eq!(snapshot_shape(&bad), None);
     }
 
     #[test]
