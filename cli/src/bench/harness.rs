@@ -14,7 +14,7 @@ use dogr_shell::{
     AckMode, AttachMode, AttachOptions, Attachment, Error, ErrorKind, Input, Size, StreamItem,
 };
 
-use super::record::{Loss, entropy_hex};
+use super::record::{Loss, Sample, entropy_hex};
 use crate::live::{Live, Terminal};
 use crate::probe;
 
@@ -33,6 +33,13 @@ pub const SETTLE_LIMIT: Duration = Duration::from_secs(5);
 
 /// The credit the benchmark gives at attach, so a burst of output waits in the client and not in the backend.
 const EXTRA_CREDIT: usize = 32 << 20;
+
+/// How long to wait between two attempts to attach when the backend says this client still has a connection to the
+/// terminal (Rex releases the old data connection a moment after it was closed).
+const CONFLICT_PAUSE: Duration = Duration::from_millis(1);
+
+/// How long attaching may keep meeting that answer before the run gives up with the backend's own error.
+const CONFLICT_LIMIT: Duration = Duration::from_secs(2);
 
 /// Whether the loop of [`pump`] goes on after an item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -310,6 +317,44 @@ impl<'a> Case<'a> {
         self.attach(AttachMode::Control, self.history)
     }
 
+    /// Attaches for one timed sample, in control mode, and starts its clock.
+    ///
+    /// A backend may answer `Conflict` when the previous sample's attachment was closed a moment ago and the server
+    /// has not released it yet (Rex does this: one data connection per client and terminal). That is a fact of the
+    /// backend, not a failure of the sample, so the attempt is repeated every millisecond for up to two seconds. The
+    /// clock starts just before the attempt that worked, so the wait is not part of the measured time; it is counted
+    /// in the returned [`Conflicts`] and written into the sample, so a reader sees it and can compare backends.
+    ///
+    /// Returns the attachment with its start moment, or the backend's own error when it is not a `Conflict` or when
+    /// the conflict lasted past the limit.
+    // TEST:live_bench[first_byte_and_echo_run_on_both_backends]
+    pub fn attach_timed(&self) -> Result<Attached, Error> {
+        let began = Instant::now();
+        let mut conflicts = 0u32;
+        loop {
+            let start = Instant::now();
+            match self.attach_control() {
+                Ok(attachment) => {
+                    return Ok(Attached {
+                        attachment,
+                        start,
+                        conflicts: Conflicts {
+                            count: conflicts,
+                            waited: start - began,
+                        },
+                    });
+                }
+                Err(error)
+                    if error.kind == ErrorKind::Conflict && began.elapsed() < CONFLICT_LIMIT =>
+                {
+                    conflicts += 1;
+                    std::thread::sleep(CONFLICT_PAUSE);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// Makes the next request.
     ///
     /// Returns the bytes to type and the marker that the reply will contain. Sequence numbers only rise.
@@ -321,6 +366,43 @@ impl<'a> Case<'a> {
             probe::reply_marker(&self.nonce, sequence),
         )
     }
+}
+
+/// What attaching cost in refused attempts before it worked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Conflicts {
+    /// How many attempts the backend answered with `Conflict`.
+    pub count: u32,
+    /// How long those attempts and their pauses took in all.
+    pub waited: Duration,
+}
+
+impl Conflicts {
+    /// Writes the conflicts into a sample, when there were any, so the record says the attach was not immediate.
+    ///
+    /// * `sample` - the sample of the attachment.
+    // TEST:bench_harness[conflicts_are_written_only_when_there_were_some]
+    pub fn note(&self, sample: &mut Sample) {
+        if self.count > 0 {
+            sample
+                .extra
+                .insert("attach_conflicts".into(), self.count.into());
+            sample.extra.insert(
+                "attach_conflict_wait_us".into(),
+                (self.waited.as_micros() as u64).into(),
+            );
+        }
+    }
+}
+
+/// An attachment made for one timed sample.
+pub struct Attached {
+    /// The attachment.
+    pub attachment: Attachment,
+    /// The moment just before the attempt that worked: the start of the sample's clock.
+    pub start: Instant,
+    /// The refused attempts before it.
+    pub conflicts: Conflicts,
 }
 
 /// An error for a command line that cannot be followed.
@@ -367,6 +449,23 @@ pub fn send_request(attachment: &Attachment, bytes: Vec<u8>, loss: &mut Loss) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Conflicts are written into a sample only when there were some, and the summary adds them up.
+    // TEST:bench_harness[conflicts_are_written_only_when_there_were_some]
+    #[test]
+    fn conflicts_are_written_only_when_there_were_some() {
+        let mut quiet = Sample::measured(100, false);
+        Conflicts::default().note(&mut quiet);
+        assert!(quiet.extra.is_empty());
+        let mut refused = Sample::measured(100, false);
+        Conflicts {
+            count: 3,
+            waited: Duration::from_micros(4500),
+        }
+        .note(&mut refused);
+        assert_eq!(refused.extra["attach_conflicts"], 3);
+        assert_eq!(refused.extra["attach_conflict_wait_us"], 4500);
+    }
 
     /// A marker is found only when a line end follows it, also when the pieces cut it.
     // TEST:bench_harness[a_marker_must_end_the_line, a_marker_cut_in_two_is_found]

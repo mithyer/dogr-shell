@@ -115,6 +115,8 @@ fn assert_clean(run: &Run, metric: &str, unit: &str) {
     assert_eq!(summary["loss"]["inputs_rejected"], 0, "{metric}: {summary}");
     assert_eq!(summary["loss"]["input_failed"], 0, "{metric}: {summary}");
     assert_eq!(summary["loss"]["ended_early"], 0, "{metric}: {summary}");
+    // The count of refused attaches is always written, also when it is zero (design section 12.3, rule 8).
+    assert!(summary["attach_conflicts"].is_u64(), "{metric}: {summary}");
     // One warm-up and three counted samples are written, the warm-up marked.
     let samples = run.of("sample", metric);
     assert_eq!(samples.len(), 4, "{metric}");

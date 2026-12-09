@@ -360,6 +360,16 @@ impl<'a> Recorder<'a> {
             ),
         );
         map.insert("loss".into(), loss.to_json());
+        // Attach attempts the backend refused before one worked (see `Case::attach_timed`); not part of any time.
+        map.insert(
+            "attach_conflicts".into(),
+            json!(
+                counted
+                    .iter()
+                    .filter_map(|s| s.extra.get("attach_conflicts").and_then(Value::as_u64))
+                    .sum::<u64>()
+            ),
+        );
         match series.summary() {
             Some(s) => {
                 map.insert("count".into(), json!(s.count));
@@ -546,6 +556,7 @@ mod tests {
         assert_eq!(summary["type"], "summary");
         assert_eq!(summary["schema"], SCHEMA);
         assert_eq!(summary["count"], 3);
+        assert_eq!(summary["attach_conflicts"], 0);
         assert_eq!(summary["warmup"], 1);
         assert_eq!(summary["censored"], 1);
         assert_eq!(summary["refused"], 1);

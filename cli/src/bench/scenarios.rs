@@ -24,7 +24,7 @@ use dogr_shell::{
 use serde_json::json;
 
 use super::harness::{
-    Case, End, Flow, SAMPLE_TIMEOUT, SETTLE, Scanner, pump, send_request, settle, usage,
+    Attached, Case, End, Flow, SAMPLE_TIMEOUT, SETTLE, Scanner, pump, send_request, settle, usage,
 };
 use super::record::{Header, Loss, Outcome, Recorder, Sample, Series, new_run_id};
 use crate::live::{self, Live};
@@ -257,8 +257,18 @@ fn first_byte(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> Res
     let mut result = Series::new("first_byte", "first_byte", "us", case.history);
     for index in 0..total(plan) {
         let warmup = index < plan.warmup;
-        let start = Instant::now();
-        let mut attachment = case.attach_control()?;
+        let Attached {
+            mut attachment,
+            start,
+            conflicts,
+        } = match case.attach_timed() {
+            Ok(attached) => attached,
+            Err(error) => {
+                // What was measured before the failure is still written.
+                series.push(result);
+                return Err(error);
+            }
+        };
         let mut first: Option<(Duration, &'static str, usize, Option<u16>)> = None;
         let pumped = pump(
             &mut attachment,
@@ -284,6 +294,7 @@ fn first_byte(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> Res
             None => unfinished(&pumped.end, SAMPLE_TIMEOUT, warmup, Loss::default()),
         };
         sample.loss.input_failed += pumped.input_failed;
+        conflicts.note(&mut sample);
         result.samples.push(sample);
         let open = settle(&mut attachment);
         attachment.handle().detach();
@@ -324,8 +335,18 @@ fn live_ready(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> Res
     for index in 0..total(plan) {
         let warmup = index < plan.warmup;
         let (bytes, marker) = case.next_request();
-        let start = Instant::now();
-        let mut attachment = case.attach_control()?;
+        let Attached {
+            mut attachment,
+            start,
+            conflicts,
+        } = match case.attach_timed() {
+            Ok(attached) => attached,
+            Err(error) => {
+                // What was measured before the failure is still written.
+                series.push(result);
+                return Err(error);
+            }
+        };
         let mut loss = Loss::default();
         if !send_request(&attachment, bytes, &mut loss) {
             result.samples.push(Sample::failed(
@@ -333,7 +354,9 @@ fn live_ready(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> Res
                 Outcome::Refused("input_rejected".into()),
                 warmup,
             ));
-            result.samples.last_mut().unwrap().loss = loss;
+            let refused = result.samples.last_mut().unwrap();
+            refused.loss = loss;
+            conflicts.note(refused);
             attachment.handle().detach();
             continue;
         }
@@ -373,6 +396,7 @@ fn live_ready(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> Res
                 result.snapshot_version = version;
             }
         }
+        conflicts.note(&mut sample);
         result.samples.push(sample);
         let open = settle(&mut attachment);
         attachment.handle().detach();
@@ -394,8 +418,18 @@ fn ready_offset(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> R
     let mut result = Series::new("ready_offset", "ready_offset", "bytes", case.history);
     for index in 0..total(plan) {
         let warmup = index < plan.warmup;
-        let start = Instant::now();
-        let mut attachment = case.attach_control()?;
+        let Attached {
+            mut attachment,
+            start,
+            conflicts,
+        } = match case.attach_timed() {
+            Ok(attached) => attached,
+            Err(error) => {
+                // What was measured before the failure is still written.
+                series.push(result);
+                return Err(error);
+            }
+        };
         let mut snapshot: Option<Vec<u8>> = None;
         let mut version = None;
         let pumped = pump(&mut attachment, start + SAMPLE_TIMEOUT, |item, _| {
@@ -408,7 +442,7 @@ fn ready_offset(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> R
             }
             Flow::Continue
         });
-        let sample = match snapshot {
+        let mut sample = match snapshot {
             Some(bytes) => {
                 let walk = Instant::now();
                 let shape = snapshot_shape(&bytes);
@@ -442,6 +476,7 @@ fn ready_offset(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> R
         if version.is_some() {
             result.snapshot_version = version;
         }
+        conflicts.note(&mut sample);
         result.samples.push(sample);
         let open = settle(&mut attachment);
         attachment.handle().detach();
@@ -461,7 +496,8 @@ fn ready_offset(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> R
 // TEST:live_bench[first_byte_and_echo_run_on_both_backends]
 fn echo_latency(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> Result<(), Error> {
     let mut result = Series::new("echo_latency", "echo", "us", case.history);
-    let mut attachment = case.attach_control()?;
+    // The one attachment is not timed, but the setup attachment of the case may still be closing (see `attach_timed`).
+    let mut attachment = case.attach_timed()?.attachment;
     // The first paint is over before the first request, so it cannot delay a reply.
     settle(&mut attachment);
     for index in 0..total(plan) {
@@ -521,7 +557,8 @@ fn echo_latency(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> R
 fn resize_settle(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> Result<(), Error> {
     let mut item_series = Series::new("resize_settle", "resize_item", "us", case.history);
     let mut output_series = Series::new("resize_settle", "size_output", "us", case.history);
-    let mut attachment = case.attach_control()?;
+    // The one attachment is not timed, but the setup attachment of the case may still be closing (see `attach_timed`).
+    let mut attachment = case.attach_timed()?.attachment;
     // A `Resize` item reaches only an attachment that has the capability (herdr-core sends it to an observer that
     // asked for it, never to the controlling attachment the benchmark uses): without it that half is not measured.
     let item_expected = attachment
