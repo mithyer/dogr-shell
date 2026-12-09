@@ -181,11 +181,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "dogr-shell-bench"
+name = "dogr-shell-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
  "dogr-shell",
+ "libc",
  "serde",
  "serde_json",
 ]

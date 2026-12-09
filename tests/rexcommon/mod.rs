@@ -6,6 +6,8 @@
 #![allow(dead_code)]
 
 pub mod isolated;
+pub mod live;
+pub mod sshd;
 
 use std::io;
 use std::os::unix::net::UnixStream;

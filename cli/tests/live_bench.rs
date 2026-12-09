@@ -1,0 +1,250 @@
+//! Runs `dgr bench run` on scratch backends that the tool starts and removes itself (design sections 12 and 13).
+//!
+//! The tests are ignored by default because they need the programs of real backends. Run them with:
+//!
+//! ```text
+//! DOGR_SHELL_HC=/path/to/hc DOGR_SHELL_REX="/path/to/Rex Server.rex/Contents/MacOS/rex" \
+//!     cargo test -p dogr-shell-cli --test live_bench -- --ignored --test-threads=1
+//! ```
+//!
+//! Every run uses `--backend`, so the tool starts a scratch instance (a folder under `/tmp/dgr-`, a clean
+//! environment) and stops only its own processes; the tool itself fails when a process of the instance is left
+//! behind, and these tests also check that no `/tmp/dgr-` folder is left. Nothing here touches a running herdr-core
+//! or Rex. The tests use few samples: they check the shape and the honesty of the records, not the speed.
+#![cfg(unix)]
+
+use std::collections::BTreeSet;
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+/// The folders under `/tmp` that start with `dgr-`: what a scratch instance leaves when it is not removed.
+fn scratch_folders() -> BTreeSet<String> {
+    std::fs::read_dir("/tmp")
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("dgr-"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What one `dgr bench run` wrote.
+struct Run {
+    /// The records, one per line of standard output.
+    records: Vec<Value>,
+}
+
+impl Run {
+    /// The records of one kind and metric.
+    ///
+    /// * `kind` - `sample`, `summary` or `skipped`.
+    /// * `metric` - the metric's name.
+    fn of(&self, kind: &str, metric: &str) -> Vec<&Value> {
+        self.records
+            .iter()
+            .filter(|r| r["type"] == kind && r["metric"] == metric)
+            .collect()
+    }
+
+    /// The one summary of a metric, or a panic that says what was written instead.
+    ///
+    /// * `metric` - the metric's name.
+    fn summary(&self, metric: &str) -> &Value {
+        let found = self.of("summary", metric);
+        assert_eq!(
+            found.len(),
+            1,
+            "one summary of {metric}: {:?}",
+            self.records
+        );
+        found[0]
+    }
+}
+
+/// Runs the tool for a scenario on a scratch backend and reads its records.
+///
+/// * `backend` - `herdr` or `rex`.
+/// * `scenario` - the scenario's name.
+/// * `extra` - more arguments.
+///
+/// Panics with the tool's own message when it fails, and when a scratch folder was left behind.
+fn bench(backend: &str, scenario: &str, extra: &[&str]) -> Run {
+    let before = scratch_folders();
+    let output: Output = Command::new(env!("CARGO_BIN_EXE_dgr"))
+        .args(["bench", "run", scenario, "--backend", backend])
+        .args(["--samples", "3", "--warmup", "1"])
+        .args(extra)
+        .env_remove("HC_SESSION")
+        .env_remove("HC_SOCKET")
+        .output()
+        .expect("the tool starts");
+    assert!(
+        output.status.success(),
+        "{backend} {scenario}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let after = scratch_folders();
+    assert_eq!(
+        after.difference(&before).count(),
+        0,
+        "a scratch folder was left behind: {:?}",
+        after.difference(&before).collect::<Vec<_>>()
+    );
+    let records = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a JSON line"))
+        .collect();
+    Run { records }
+}
+
+/// The checks every counted series must pass: all samples counted, none censored or failed, nothing lost.
+///
+/// * `run` - the run.
+/// * `metric` - the metric's name.
+/// * `unit` - the unit the summary must carry.
+fn assert_clean(run: &Run, metric: &str, unit: &str) {
+    let summary = run.summary(metric);
+    assert_eq!(summary["unit"], unit, "{metric}");
+    assert_eq!(summary["count"], 3, "{metric}: {summary}");
+    assert_eq!(summary["censored"], 0, "{metric}: {summary}");
+    assert_eq!(summary["failed"], 0, "{metric}: {summary}");
+    assert_eq!(summary["loss"]["inputs_rejected"], 0, "{metric}: {summary}");
+    assert_eq!(summary["loss"]["input_failed"], 0, "{metric}: {summary}");
+    assert_eq!(summary["loss"]["ended_early"], 0, "{metric}: {summary}");
+    // The count of refused attaches is always written, also when it is zero (design section 12.3, rule 8).
+    assert!(summary["attach_conflicts"].is_u64(), "{metric}: {summary}");
+    // One warm-up and three counted samples are written, the warm-up marked.
+    let samples = run.of("sample", metric);
+    assert_eq!(samples.len(), 4, "{metric}");
+    assert_eq!(samples.iter().filter(|s| s["warmup"] == true).count(), 1);
+    assert!(samples.iter().all(|s| s["outcome"] == "ok"), "{metric}");
+    // Every record says how it was measured, so two files can be compared later.
+    assert_eq!(summary["config"]["probe"], "dgr-probe/1");
+    assert_eq!(summary["config"]["grid"], "100x30");
+    assert!(summary["p50"].as_u64().is_some(), "{metric}");
+}
+
+/// First byte and echo latency run on both backends and say how they were measured. The echo path also proves the
+/// probe ran inside the terminal and the request and its marker came back.
+// TEST:live_bench[first_byte_and_echo_run_on_both_backends]
+#[test]
+#[ignore = "needs hc and a Rex server: set DOGR_SHELL_HC and DOGR_SHELL_REX"]
+fn first_byte_and_echo_run_on_both_backends() {
+    for backend in ["herdr", "rex"] {
+        let first = bench(backend, "first-byte", &["--history", "0"]);
+        assert_clean(&first, "first_byte", "us");
+        assert_eq!(first.summary("first_byte")["backend"]["kind"], backend);
+        let echo = bench(backend, "echo-latency", &[]);
+        assert_clean(&echo, "echo", "us");
+    }
+}
+
+/// Live-ready runs on both backends, with and without history.
+// TEST:live_bench[live_ready_runs_on_both_backends]
+#[test]
+#[ignore = "needs hc and a Rex server: set DOGR_SHELL_HC and DOGR_SHELL_REX"]
+fn live_ready_runs_on_both_backends() {
+    for backend in ["herdr", "rex"] {
+        let run = bench(backend, "live-ready", &["--history", "0,1000"]);
+        // One series per history size.
+        let summaries = run.of("summary", "live_ready");
+        assert_eq!(summaries.len(), 2, "{backend}");
+        let histories: BTreeSet<u64> = summaries
+            .iter()
+            .map(|s| s["config"]["history_lines"].as_u64().unwrap())
+            .collect();
+        assert_eq!(histories, BTreeSet::from([0, 1000]), "{backend}");
+        assert!(
+            summaries
+                .iter()
+                .all(|s| s["count"] == 3 && s["censored"] == 0)
+        );
+    }
+}
+
+/// The restore snapshot's ready offset exists on Rex and is written as skipped, with the reason, on herdr-core
+/// (which sends no snapshot).
+// TEST:live_bench[ready_offset_runs_on_rex]
+#[test]
+#[ignore = "needs hc and a Rex server: set DOGR_SHELL_HC and DOGR_SHELL_REX"]
+fn ready_offset_runs_on_rex() {
+    let rex = bench("rex", "ready-offset", &["--history", "0"]);
+    let summary = rex.summary("ready_offset");
+    assert_eq!(summary["unit"], "bytes");
+    assert!(summary["p50"].as_u64().unwrap() > 0, "{summary}");
+    assert!(rex.of("skipped", "ready_offset").is_empty());
+    let herdr = bench("herdr", "ready-offset", &["--history", "0"]);
+    let skipped = herdr.of("skipped", "ready_offset");
+    assert_eq!(skipped.len(), 1, "{:?}", herdr.records);
+    assert!(
+        skipped[0]["reason"].as_str().unwrap().contains("snapshot"),
+        "{}",
+        skipped[0]
+    );
+}
+
+/// Resizing runs on both backends: the output that shows the new size is always measured; the resize item only where
+/// the attachment can receive one, and herdr-core's controlling attachment cannot, so there the series is skipped
+/// with the reason instead of waiting for an item that never comes.
+// TEST:live_bench[resize_settle_runs_on_both_backends]
+#[test]
+#[ignore = "needs hc and a Rex server: set DOGR_SHELL_HC and DOGR_SHELL_REX"]
+fn resize_settle_runs_on_both_backends() {
+    for backend in ["herdr", "rex"] {
+        let run = bench(backend, "resize-settle", &[]);
+        assert_clean(&run, "size_output", "us");
+        if backend == "rex" {
+            assert_clean(&run, "resize_item", "us");
+        } else {
+            let skipped = run.of("skipped", "resize_item");
+            assert_eq!(skipped.len(), 1, "{:?}", run.records);
+            assert!(
+                skipped[0]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("ResizeNotifications"),
+                "{}",
+                skipped[0]
+            );
+        }
+    }
+}
+
+/// A run on a backend that is already running is refused without `--allow-attach`, before anything is attached to,
+/// and the refusal is the person's mistake (exit status 2). Uses a scratch instance only to have a real socket.
+// TEST:live_bench[a_running_backend_needs_allow_attach]
+#[test]
+#[ignore = "needs hc: set DOGR_SHELL_HC"]
+fn a_running_backend_needs_allow_attach() {
+    use dogr_shell_cli::instance::{HC_VARIABLE, Scratch, resolve_program};
+    use dogr_shell_cli::source::Source;
+
+    let hc = resolve_program(None, HC_VARIABLE, "hc").unwrap();
+    let mut scratch = Scratch::start_herdr(&hc).expect("start the scratch core");
+    let Source::Socket(path) = scratch.source().clone() else {
+        panic!("a herdr scratch has a socket");
+    };
+    let path = path.to_string_lossy().into_owned();
+    let refused = Command::new(env!("CARGO_BIN_EXE_dgr"))
+        .args(["bench", "run", "echo-latency", "--socket", &path])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(2));
+    // With the agreement it runs, on the instance that is not the owner's.
+    let agreed = Command::new(env!("CARGO_BIN_EXE_dgr"))
+        .args(["bench", "run", "echo-latency", "--socket", &path])
+        .args(["--allow-attach", "--samples", "3", "--warmup", "1"])
+        .output()
+        .unwrap();
+    let leftover = scratch.shutdown();
+    assert!(
+        agreed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&agreed.stderr)
+    );
+    assert!(leftover.is_empty(), "left behind: {leftover:?}");
+}

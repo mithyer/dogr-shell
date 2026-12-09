@@ -1,15 +1,16 @@
 # Dogr Shell design
 
-Status: design draft, revision 5, 2026-12-08. Revision 2 answered an independent review (2 blockers, 16 major, 3 minor
+Status: design draft, revision 6, 2026-12-09. Revision 2 answered an independent review (2 blockers, 16 major, 3 minor
 findings). Revision 3 merged three source audits of the desktop's current code (world model, services and
 lifecycle, terminal stream and input) and listed seven proposals; revision 4 records that the owner accepted all of
 them as D12 to D18; revision 5 records the packaging decisions D19 to D21 (one command-line tool named `dgr`,
-distribution by git tag, safe defaults for the tool); the Rex snapshot limits the owner chose on 2026-12-08 are D25. The audit findings that are not decisions are open questions (section 15) or milestone gates
+distribution by git tag, safe defaults for the tool); revision 6 records the finished milestones M3 and M4 and the benchmark rules D26; the Rex snapshot limits the owner chose on 2026-12-08 are D27. The audit findings that are not decisions are open questions (section 15) or milestone gates
 (section 14).
 Milestone 1 is implemented (2026-12-07): the model types with serde, the typed error, the `Backend` trait with a
 fixture backend, the pure change detection of D13, redaction, and the `info` and `world` commands. Milestone 2 (the
-herdr-core adapter and the services, section 14) is implemented too; the Rex adapter, `watch` and the benchmark
-scenarios are still plans. Facts are marked **verified** (read in
+herdr-core adapter and the services, section 14) is implemented too, and so are milestones 3 and 4 (the Rex adapter,
+Rex over SSH, `watch`, and the benchmark with five scenarios on both backends, first numbers in section 12.4); the
+remaining scenarios (M6) and the desktop integration (M5) are plans. Facts are marked **verified** (read in
 documentation or source, with the source named) or **unverified** (an assumption that a fixture or a live check must
 settle before code depends on it).
 
@@ -29,7 +30,7 @@ The client stays responsible for drawing a terminal.
 
 ## 2. Decisions
 
-All decisions of 2026-12-07 (owner). D11 was added after the first review; D12 to D18 come from the second audit round (revision 3) and were accepted by the owner as recommended. D19 to D21 (revision 5, 2026-12-08) are the packaging decisions; for each the owner chose the option marked as recommended. "Recommended" means the owner accepted the recommendation. D22 to D24 (2026-12-08) were made while the Rex adapter was built (M3); they follow D8, D10 and section 6.4, are listed here so they can be reviewed, and have not been confirmed one by one. D25 (2026-12-08) records the Rex snapshot limits the owner chose (option A); its two 16 MiB figures are proposals the owner has not confirmed.
+All decisions of 2026-12-07 (owner). D11 was added after the first review; D12 to D18 come from the second audit round (revision 3) and were accepted by the owner as recommended. D19 to D21 (revision 5, 2026-12-08) are the packaging decisions; for each the owner chose the option marked as recommended. "Recommended" means the owner accepted the recommendation. D22 to D24 (2026-12-08) were made while the Rex adapter was built (M3); they follow D8, D10 and section 6.4, are listed here so they can be reviewed, and have not been confirmed one by one. D27 (2026-12-08) records the Rex snapshot limits the owner chose (option A); its two 16 MiB figures are proposals the owner has not confirmed.
 
 | # | Decision | Reason | Cost |
 |---|---|---|---|
@@ -57,7 +58,9 @@ All decisions of 2026-12-07 (owner). D11 was added after the first review; D12 t
 | D22 | **Rex WebSocket framing is done by `tungstenite`, behind the cargo feature `rex`.** The crate only reads and checks the frames of the peer and encodes ours (no TLS, no compression, no handshake helper beyond the HTTP upgrade); the library moves the bytes itself on two threads per link with a bounded writer queue (`src/rex/ws.rs`), so a slow peer never blocks a sender. | Masking, fragmentation, ping and the close handshake are easy to get subtly wrong; a framer that is not ours costs one small dependency and keeps D10 (threads, no async runtime) and the limits of section 7.3. | A new dependency for outside users who turn `rex` on (it is on by default). Alternative not chosen: write the framing ourselves (no dependency, but a second protocol implementation to audit). |
 | D23 | **Rex structure is event driven, Rex content is polled.** The watch calls `session.attach_all` once and reads a session again when an event says it changed (`session_created`, `session_destroyed` and `session_moved` read the list again; `session_view_changed` reads the session only when its revision is higher than the one held; `block_created`, `block_closed` and `block_owner_changed` read the session's blocks; `event_dropped` reads everything it names). Title, folder, foreground process, program status and size have no event in Rex 1.0.1, so the worker asks the block methods again on a slow tick (default 3 s, `WatchConfig::tick`), a block with no answer yet at once; a read that fails keeps the old value and marks its source stale. | It is the only way to get those values without parsing every terminal stream, which belongs to the attachment and not to the world (Q10). | A change of title or folder shows up to one tick late, and an idle server costs a few small calls per terminal every tick. Alternative not chosen: read the same facts from the terminal stream of every pane (fast, but needs an attachment per pane). |
 | D24 | **Taking and giving up the size is an explicit, queued call.** `AttachmentHandle::claim_size(SizeClaim::Take or Request)` and `release_size()` return `OwnershipOutcome::Accepted` or `Unsupported` (an observer, and every herdr-core attachment: its last-active-viewer rule has nothing to claim). The call is ordered with the input and the resizes of the attachment, so a resize that follows a claim is the owner's resize. Who owns the size afterwards is read from `Pane.size_owner` in the world, never from the reply. | Every call of the trait is non-blocking (section 7.1), and Rex answers a claim only after the server has queued it (`request` waits for the current owner). A reply that said "granted" would be a promise the library cannot keep. | A caller that needs to know has to watch the world. A refused claim has no ticket and is silent, like a refused resize. Alternative not chosen: a blocking call that waits for the owner (simple to read, but it breaks the rule that no call blocks). |
-| D25 | **Rex snapshot limits (owner's choice A, 2026-12-08):** a whole snapshot is at most 64 MiB (`Limits::snapshot_bytes`), and one record's payload is at most the image storage limit plus 64 KiB, that is 16 MiB + 64 KiB. The library does not decode a snapshot, so the image storage limit and the continuation limit of the decoder are set by the program that decodes it (the desktop, once it takes in a Rex snapshot): 16 MiB each, so that a record cannot be larger than 16 MiB + 64 KiB. As built, the library has the fields `snapshot_bytes` (64 MiB), `snapshot_record_bytes` (32 MiB, twice this decision) and `snapshot_wait` (30 s) in `Limits`; `snapshot_record_bytes` is to be set to 16 MiB + 64 KiB. | A real Rex 1.0.1 snapshot was at most about 16 MB (its own bounded scrollback) and its largest record about 1 MiB with an image (`rex-live-research.md` section 3), so 64 MiB leaves four times the room, and the record limit follows the image limit instead of a number picked on its own. | A hostile or buggy server can make one attachment hold up to 64 MiB while it assembles, and decoding text history used about four times its input in the one measurement (extrapolated, not measured, at that size: up to about 250 MiB); one aggregate budget across attachments (D12) must cover it. A Rex that keeps more than 64 MiB of history is refused with `LimitExceeded`, not truncated. The two 16 MiB figures are proposals of this document, not yet confirmed by the owner, and the 32 MiB record limit of the code is still to be lowered to match. |
+| D25 | **Rex over SSH runs the system `ssh` program and forwards the server's Unix socket; the library never starts a Rex server.** `SshTunnel` reads the socket path with `rex server status --json` (or takes it from the caller), then holds one `ssh -L <local>:<remote> host cat` and the connection dials the local socket (`rex::open_over_ssh`). Discovery runs with `REX_AUTOSTART=0`, so asking never starts a server. A failed `ssh` becomes a typed `Error` (`AuthFailed`, `HostKey`, `Unreachable`, `BackendMissing`) whose message never repeats what `ssh` printed. | It is what Rex's own command line and rexy do, and it keeps everything the user already set up working (keys, agent, `~/.ssh/config`, jump hosts, host-key checks) without an SSH library in the crate. | It needs an `ssh` program on the client, costs one extra process per machine, and the classification reads OpenSSH's messages (a test covers the known ones). The tunnel has no reconnect of its own: a lost link closes the connection and the caller opens a new tunnel. Alternative not chosen: an embedded SSH library (no extra process, but a large new dependency, and the user's `ssh` configuration would not apply). |
+| D26 | **The benchmark's rules (M4).** (1) `bench run` always runs on a scratch instance the tool starts and removes itself (`--backend herdr` or `rex`; programs from `--hc`, `--rex-program` or `DOGR_SHELL_HC`, `DOGR_SHELL_REX`); a backend that is already running needs `--socket` or `--rex` **and** `--allow-attach`, and the two ways cannot be mixed. A scratch instance that leaves a process behind is an error. (2) Every record carries its whole configuration, and `compare` refuses runs whose grid, credit policy, probe, transport or unit differ (exit status 2) unless `--force`. (3) A series that cannot exist on a backend is a `skipped` record with the reason, never a zero and never a timeout. (4) A timeout is a censored sample and stays in the file; loss counters are in every sample and summary. (5) Output is flushed per line, so a run that is cut off keeps what it measured, and an error in a later series does not discard the earlier ones. (6) A refused attach (Rex `Conflict`) is retried outside the timed region and counted (section 12.3, rule 8). (7) The tool never starts a backend it did not create, and the benchmark runs the same library calls the desktop makes, through one `Live` trait (`cli/src/live.rs`). | The numbers are only worth comparing when two files were measured the same way, and a benchmark must be safe to run next to a person's real session. A scratch instance is the only way to know nothing else is attached; the retry rule comes from a real failure, and hiding it in a retry without a count would hide a backend difference. |
+| D27 | **Rex snapshot limits (owner's choice A, 2026-12-08):** a whole snapshot is at most 64 MiB (`Limits::snapshot_bytes`), and one record's payload is at most the image storage limit plus 64 KiB, that is 16 MiB + 64 KiB. The library does not decode a snapshot, so the image storage limit and the continuation limit of the decoder are set by the program that decodes it (the desktop, once it takes in a Rex snapshot): 16 MiB each, so that a record cannot be larger than 16 MiB + 64 KiB. As built, the library has the fields `snapshot_bytes` (64 MiB), `snapshot_record_bytes` (32 MiB, twice this decision) and `snapshot_wait` (30 s) in `Limits`; `snapshot_record_bytes` is to be set to 16 MiB + 64 KiB. | A real Rex 1.0.1 snapshot was at most about 16 MB (its own bounded scrollback) and its largest record about 1 MiB with an image (`rex-live-research.md` section 3), so 64 MiB leaves four times the room, and the record limit follows the image limit instead of a number picked on its own. | A hostile or buggy server can make one attachment hold up to 64 MiB while it assembles, and decoding text history used about four times its input in the one measurement (extrapolated, not measured, at that size: up to about 250 MiB); one aggregate budget across attachments (D12) must cover it. A Rex that keeps more than 64 MiB of history is refused with `LimitExceeded`, not truncated. The two 16 MiB figures are proposals of this document, not yet confirmed by the owner, and the 32 MiB record limit of the code is still to be lowered to match. |
 
 ## 3. Packaging
 
@@ -98,7 +101,7 @@ dogr-shell/
   tests/rex_live.rs     # `#[ignore]` checks against a real Rex on an isolated socket (section 13) [M3]
   tests/fixtures/       # synthetic wire transcripts (from M2b on)
   cli/                  # package `dogr-shell-cli` (binary `dgr`, D19): the commands of section 11 and the benchmark probe
-                        # (`dgr probe`). Until M2f it is still `bench/` with the binary `dogr-shell-bench` and the commands `info`, `world`.
+                        # (`dgr probe`), the scratch instances of the benchmark and the benchmark itself (`cli/src/bench/`).
   docs/design.md
 ```
 
@@ -664,13 +667,13 @@ kept for logs, never shown as the only explanation.
 ### 7.3 Resource limits
 
 Every limit is an explicit field of a `Limits` value with a default chosen when fixtures exist, and each is checked
-before memory is allocated, with checked arithmetic. The Rex snapshot limits were decided on 2026-12-08 (D25) and are fields
+before memory is allocated, with checked arithmetic. The Rex snapshot limits were decided on 2026-12-08 (D27) and are fields
 of `Limits` since the Rex adapter:
 
 | Limit | Applies to |
 |---|---|
-| Record payload size | A snapshot record (`payload_len` is a `u32`, so a hostile value of 0xFFFF_FFFF must be refused, not allocated). Rex: the image storage limit plus 64 KiB, 16 MiB + 64 KiB (D25); the code has 32 MiB for now (`snapshot_record_bytes`). |
-| Total snapshot size and assembly deadline | A whole `Restore`; a truncated or never-finishing snapshot ends the attachment with `LimitExceeded`. Rex: 64 MiB (D25, `snapshot_bytes`); the deadline is 30 s (`snapshot_wait`). |
+| Record payload size | A snapshot record (`payload_len` is a `u32`, so a hostile value of 0xFFFF_FFFF must be refused, not allocated). Rex: the image storage limit plus 64 KiB, 16 MiB + 64 KiB (D27); the code has 32 MiB for now (`snapshot_record_bytes`). |
+| Total snapshot size and assembly deadline | A whole `Restore`; a truncated or never-finishing snapshot ends the attachment with `LimitExceeded`. Rex: 64 MiB (D27, `snapshot_bytes`); the deadline is 30 s (`snapshot_wait`). |
 | APC message size and deadline | One Rex message and an unterminated `ESC _` introducer. |
 | Frame payload size | herdr frames (the protocol's own maximum is 16 MiB), checked when a frame is read, before anything is allocated, and when one is written. |
 | Queued bytes | Per attachment item queue and input queue. |
@@ -729,6 +732,23 @@ the socket is the same as through `hc connect` (documented: plain mode "any lang
   reported only as an error message, never forwarded verbatim into a log.
 - **Secrets never appear in logs, `Debug` output or serialized JSON:** Rex tickets and reconnect tokens, pairing
   material and passwords are held in a type whose `Debug` prints a placeholder and which has no `Serialize`.
+
+**As built (M4, 2026-12-08): Rex over SSH (D25).**
+
+| Part | What it does |
+|---|---|
+| `ssh::SshTarget` | Parsed from `[user@]host[:port]` or `[v6]:port`, or made from parts. A host or account that starts with `-`, or holds a space, `;` or a control character, and a port of 0 or above 65535 are refused as `Unsupported` with the action `InvalidInput`, so a host name can never become an option. |
+| `ssh::SshOptions::args` | The arguments of one run, in this order: `-F` (a configuration file, when given), the fixed `-o` options of the list above (`BatchMode=yes`, `ConnectTimeout`, `ServerAliveInterval`, `ServerAliveCountMax`, `ControlMaster=no`, `ControlPath=none`, `LogLevel=ERROR`), `-i` with `IdentitiesOnly=yes` (when an identity file is given), the caller's own `-o` options, `-p`, `-T`, the caller's extra arguments, `--`, the destination and the remote command. |
+| `ssh::failure` | Turns what a failed `ssh` printed and its exit status into an `Error`: `Permission denied` and too many authentication failures give `AuthFailed`; a host key problem gives `HostKey`; refused, unreachable or unresolved gives `Unreachable`; a timeout gives `ErrorKind::Timeout`; status 127 gives `BackendMissing`; anything else is `Transport` with the last line, cleaned and cut to 200 characters. The class messages never repeat the host or the account. |
+| `rex::SshTunnel::open` | With `RemoteSocket::Discover`: one `ssh` run of `PATH="$HOME/.local/bin:$PATH" REX_AUTOSTART=0 rex server status --json` with `ClearAllForwardings=yes`; the `endpoint` (`unix:///path`) or else the primary Unix listener gives the remote socket (an absolute path without `:` or a line break; a server that listens on TCP only is `Incompatible`; a "not running" answer is `NotFound` and starts nothing). Then a fresh folder with mode 0700 (`dogr-shell-ssh-<pid>-<n>`, the socket path at most 100 bytes) and a long-lived `ssh -L <local>:<remote> host cat` with `ExitOnForwardFailure=yes`, `StreamLocalBindUnlink=yes` and `StreamLocalBindMask=0177`. The remote command is `cat` with a piped standard input: the remote side ends when this side does, so a killed client leaves no remote process. The wait for the local socket looks at the exit status first, and honours a timeout and the cancel token. |
+| `SshTunnel::dialer`, `close`, `is_up` | The dialer connects to the local socket and refuses with `NotConnected` once `ssh` has ended. `close` is idempotent: it kills `ssh`, removes the socket and the folder (also when the value is dropped). |
+| `rex::open_over_ssh`, `OverSsh` | The tunnel and a `RexConnection` through it; a failed connection ends the tunnel it opened. `OverSsh::close` closes the connection and then the tunnel. Closing only the connection does not end the tunnel, because the connection cannot know who else holds it. |
+
+Limits: Unix only (the Windows story is not covered); no reconnect (a lost link makes `RexConnection::wait_closed`
+return `Lost` and `SshTunnel::is_up` return false; the caller opens a new tunnel); a hard-killed process leaves one
+empty tunnel folder behind; the classification reads OpenSSH's English messages. Tests: `tests/ssh_args.rs`
+(5, pure), the unit tests of `src/rex/tunnel.rs` (3), `tests/rex_tunnel.rs` (9, a shell script stands in for `ssh`) and
+the live `tests/rex_ssh_live.rs` (section 13).
 
 ## 9. Extraction boundary (what moves from `dogr-hc`)
 
@@ -897,12 +917,13 @@ rexy (MIT) may be adapted with its notice. Nothing is copied from rex-linux (no 
 | `server.status` reports `instance_id` (new at every start) and `host_id` (the same across restarts with the same state directory, new for a new one). | Rex | verified live | Q12 |
 | Real data-stream snapshots of Rex Server 1.0.1 restore with libghostty-vt 1.0.2 (`ghostty_snapshot_decoder_*`): alternate screen, 300 and about 96000 history rows, wide and styled text, a parser stopped inside a CSI, UTF-8, OSC or kitty command (the server includes the continuation), and a still kitty image (pixels arrive after READY). The end found by walking records (CRC-32C checked) equals the decoder's `SOURCE_OFFSET` on all ten real snapshots. The snapshot is followed at once by the first `resize` message, and snapshot plus live output joined without a gap or repeat. Rex keeps a bounded scrollback, so a snapshot was at most about 16 MB (observed, not documented). A wrong version, a wrong magic, a cut snapshot and 750 randomly damaged snapshots were refused or harmless, with no crash. Not covered: another Rex version, animated or large images. | Rex | verified live | `docs/rex-live-research.md` section 3; Q3 |
 | `session.own_block` (`take`: owner at once; `request`: owner only when nobody is, otherwise waits in line) and `session.disown_block`; a block made by `session.create` has no owner; the owner leaving or closing its connection frees the block; `block_owner_changed` is an event of the session. A change of owner alone sends no APC `resize` message. | Rex | verified live (2026-12-08) | `tests/rex_live.rs`; section 6.4 |
-| A single `ssh -L` forward of the server socket serves both the control and the data connections. | Rex | verified for rexy's approach, not exercised by us | rexy `src/ssh.rs` |
+| A single `ssh -L` forward of the server socket serves both the control and the data connections. | Rex | verified live (2026-12-08): the whole world, a shell that runs typed input, a resize and the size owner went through one forward and a real `sshd` | `tests/rex_ssh_live.rs`; rexy `src/ssh.rs` |
+| `rex server status --json` (with `REX_AUTOSTART=0`) prints one JSON object with `endpoint` (`unix:///path`), `pid`, `instance_id`, `host_id`, `rex_version`, `api_revision` and `listeners` (each with `endpoint`, `addresses`, `transport`, `admission`, `primary`). The default socket is `$REX_RUNTIME_DIR/server.sock`. With no server it exits 1 and says `rex server is not running`, and starts nothing. | Rex | verified live (Rex 1.0.1, 2026-12-08) | `tests/rex_ssh_live.rs`; `src/rex/tunnel.rs` |
 
 ## 11. Command-line tool and JSON output
 
-The tool is `dgr` (D19), in the `cli` crate. Until milestone M2f it is still the `bench` crate with the binary
-`dogr-shell-bench`, and only `info` and `world` exist; this section describes the target.
+The tool is `dgr` (D19), in the `cli` crate (package `dogr-shell-cli`). All the commands below exist since milestone M4
+(2026-12-09); the benchmark's own decisions are D26.
 
 **Output.** Standard output carries data only. On a terminal it is a table; `--json` switches to JSON, and so does a
 pipe or a file, so a script always gets JSON (one line per object, indented only on a terminal). `watch` and the
@@ -913,7 +934,7 @@ benchmark commands always write JSON Lines. Progress and diagnostics go to stand
 |---|---|
 | 0 | Done. |
 | 1 | A backend, connection or file error (the `<kind>` says which). |
-| 2 | A wrong command line (the usage text is printed). |
+| 2 | A wrong command line, or a request the person must change: a benchmark with no backend chosen, a running backend without `--allow-attach`, a bad grid, two runs that `compare` refuses (the usage text or the reason is printed). |
 
 **Where the data comes from.** Exactly one source is chosen:
 
@@ -921,8 +942,8 @@ benchmark commands always write JSON Lines. Progress and diagnostics go to stand
 |---|---|
 | `--stub herdr\|rex` | A built-in synthetic world; no backend is contacted. Exists today. |
 | `--fixture <file>` | A world written by `world --json` (checked by `World::validate`). Exists today. |
-| `--socket <path>` | The herdr-core socket of a running core. The first live source (M2f). Finding the socket from a session name needs the endpoint rules of section 8 and waits for M4 (Q4). |
-| `--rex <address>` | A Rex server. The library side exists (M3); the flag waits for a trait that `Watch` of both backends share, so the tool does not need to know which adapter it holds. |
+| `--socket <path>` | The herdr-core socket of a running core, an absolute path. Exists since M2f. Finding the socket from a session name needs the endpoint rules of section 8 and is still not built (Q4). |
+| `--rex <address>` | A Rex server: `unix:///path`, an absolute path, or `ssh://[user@]host[:port]`. The ssh form opens the tunnel of section 8 (`rex::open_over_ssh`) and closes it when the command ends; `--ssh-config` and `--ssh-identity` pass `-F` and `-i` to the system `ssh`. Both live sources go through one small trait in `cli/src/live.rs` (`Live`), so no command needs to know which adapter it holds. |
 
 **Safety (D21).** `info`, `world` and `watch` only read, so they may be pointed at a running session. `bench run`
 attaches to terminals, resizes and writes: it creates its own isolated instance and refuses another address unless
@@ -934,46 +955,74 @@ instance that it did not create.
 | `info` | One JSON object: `BackendInfo`. |
 | `world` | One JSON object: `World`. Contains the user's own names, folders and titles; `--redact` replaces them with stable placeholders so the output can be shared. |
 | `watch` | JSON Lines, one `World` per change (also with `--redact`). |
-| `bench run <scenario>` | JSON Lines: one `sample` per measurement as it happens, then one `summary`. A cut-off run keeps what it measured. |
-| `bench compare <a.jsonl> <b.jsonl>` | A table (or JSON) comparing the summaries of two runs; it refuses runs with incompatible configurations unless `--force` is given. |
+| `bench run <scenario>` | JSON Lines: the `sample` records of one series, then its `summary` (a series that cannot be measured on this backend is one `skipped` record with the reason). Every line is flushed when written, so a cut-off run keeps what it measured. Starts a scratch instance of `--backend herdr` or `rex`; `--socket` or `--rex` with `--allow-attach` runs on an instance that is already there. `--samples`, `--warmup`, `--history N[,N...]` (one fresh terminal per size), `--grid COLSxROWS` (default 100x30). |
+| `bench compare <a.jsonl> <b.jsonl>` | A table (or, piped or with `--json`, one `dogr-shell.compare/1` object) with p50, p95, p99 of both runs and the ratio of the medians. It refuses (exit status 2) when a series both runs have was measured with another grid, credit policy, probe protocol, transport or unit, unless `--force` is given; then the differences are listed as warnings. Hop counts, processors and backend versions that differ are always warnings. |
 | `probe <mode>` | Hidden from `--help`. The program that runs inside the terminal under test (section 12.1); not for people. |
 
-Benchmark records share one envelope so results from different backends compare directly:
+Benchmark records share one envelope so results from different backends compare directly. A `sample` (as written by
+`dgr bench run`, one line each):
 
 ```json
 {
   "schema": "dogr-shell.bench/1",
   "type": "sample",
-  "run_id": "2026-12-07T10:30:00Z-3f9a",
-  "scenario": "echo_latency",
-  "config": { "history_lines": 0, "grid": [80, 24], "credit_policy": "<text>", "hops": 1, "probe": "dgr-probe/1" },
-  "backend": { "kind": "rex", "version": "<text>", "revision": 19 },
-  "transport": "unix",
+  "run_id": "20261209T021914Z-ef26",
+  "scenario": "first_byte",
+  "metric": "first_byte",
+  "config": { "history_lines": 0, "grid": "100x30", "credit_policy": "on_take", "hops": 0, "probe": "dgr-probe/1", "settle_ms": 100 },
+  "backend": { "kind": "rex", "version": "1.0.1", "revision": 31 },
+  "transport": "unix-socket",
   "snapshot_version": 1,
-  "env": { "os": "macos", "arch": "aarch64", "cpu": "<text>" },
-  "index": 17,
+  "env": { "os": "macos", "arch": "aarch64", "cpu": "Apple M3" },
+  "index": 0,
   "unit": "us",
-  "value": 812,
-  "censored": false
+  "value": 855,
+  "warmup": true,
+  "censored": false,
+  "outcome": "ok",
+  "loss": { "sent": 0, "received": 0, "inputs_rejected": 0, "input_failed": 0, "ended_early": 0 },
+  "extra": { "first_item": "restore", "first_item_bytes": 1478 }
 }
 ```
 
-A `summary` record has the same envelope with `count`, `warmup`, `censored`, `min`, `p50`, `p95`, `p99`, `max`.
-The `schema` string is bumped when a field changes meaning. **Benchmark records never contain terminal text, paths,
-host names or user names**; probe programs print generated data. This guarantee covers `sample` and `summary`
-records and log lines, not `world` and `watch`, which show the user's own data on purpose.
+| Field | Meaning |
+|---|---|
+| `scenario`, `metric` | A scenario can have more than one series: `resize_settle` has `resize_item` and `size_output`. |
+| `config` | Everything that changes the result and must match for a comparison: the history the terminal has and the attachments ask for, the grid as `COLSxROWS`, when credit goes back (`on_take`: when the caller takes an item from the stream), the processes between the library and the backend, the probe protocol and the quiet time the harness waits after a first paint. |
+| `transport` | `unix-socket` or `ssh-forward`. |
+| `value`, `unit` | `us` (microseconds, never 0) or `bytes`. `null` when nothing was measured. |
+| `outcome` | `ok`, `timeout`, `ended`, `refused:<reason>` or `missing:<reason>`. Only `ok` counts toward percentiles; `timeout` is a censored sample and stays in the file. |
+| `loss` | What was sent and received for this sample and what was rejected, failed or cut short. Present in every sample and added up in the summary. |
+| `extra` | Facts that belong to one scenario (the kind and size of the first item, the walk time of a snapshot, `attach_conflicts` and `attach_conflict_wait_us` when attaching was refused first, see D26). |
+
+A `summary` has the same envelope and, instead of `index` and `value`: `count`, `warmup`, `censored`, `refused`,
+`failed`, `loss` (summed), `attach_conflicts`, `min`, `p50`, `p95`, `p99`, `max` (nearest rank, warm-up leaves out). A
+series that cannot be measured on a backend is one `skipped` record with a `reason` and no numbers. The `schema` string
+is bumped when a field changes meaning. **Benchmark records never contain terminal text, paths, host names or user
+names**; probe programs print generated data. This guarantee covers `sample`, `summary` and `skipped` records and log
+lines, not `world` and `watch`, which show the user's own data on purpose.
+
+`bench compare` reads only `summary` records and matches them by scenario, metric and history size.
 
 ## 12. Benchmarks
 
 ### 12.1 The probe program
 
 The tool ships a probe, the hidden subcommand `dgr probe`: a tiny deterministic program that runs inside the terminal
-under test. The benchmark starts it with the tool's own path (`std::env::current_exe`), so nothing else has to be
-installed; for a remote run the same binary has to exist on that machine.
-It puts the terminal in raw mode with echo off (so the tty's own echo is not mistaken for a program response) and
-supports: `echo` (answers each request with a reply framed by a nonce and a sequence number), `flood N`
-(prints N bytes in numbered records so gaps and repaints are detectable), and `history N` (prints N lines and waits).
-Its protocol is versioned and its version is part of every record.
+under test. The benchmark types `exec '<path of dgr>' probe <mode> --nonce <8 hex>` into a fresh shell of the backend,
+using the tool's own path (`std::env::current_exe`), so nothing else has to be installed; for a backend on another
+machine `--probe-path` names `dgr` there (the same binary has to exist on that machine). The path may not contain a
+quote or a line end.
+
+The probe puts the terminal in raw mode with echo off (so the tty's own echo is not mistaken for a program response)
+and has three modes that print before it serves requests: `echo` (nothing), `history N` (N numbered lines, so the
+terminal has scrollback) and `flood N` (N bytes of numbered 62-byte records so gaps and repaints can be detected; no
+scenario uses it before M6). In every mode it answers a request `<nonce> <sequence>\r` at once with
+`dgr-probe/1 R <nonce> <sequence>`, and after each size change it prints `dgr-probe/1 SIZE <columns> <rows>`. The
+benchmark waits for the line `dgr-probe/1 READY <nonce>` before it measures anything. The protocol is versioned
+(`dgr-probe/1`) and the version is part of every record; the full table of lines is in the header of
+`cli/src/probe.rs`. A reply counts only when the marker is followed by a line end, so a prefix of a longer number
+(`SIZE 100 30` inside `SIZE 100 300`) is never taken for the answer.
 
 ### 12.2 Scenarios
 
@@ -990,6 +1039,16 @@ Its protocol is versioned and its version is part of every record.
 | `world_latency` | Time from creating or closing a pane to a `World` that shows it. | |
 | `scale` | Time and memory with N attached panes. | |
 | `transport` | The same scenarios over a local socket and over a loopback SSH forward. | Needs a scratch `sshd`. |
+
+**State (2026-12-09).** `first_byte`, `live_ready`, `ready_offset`, `echo_latency` and `resize_settle` are built (M4,
+D26). `input_integrity`, `flood`, `reconnect`, `world_latency`, `scale` and `transport` are M6. Two things differ from
+the table: `ready_offset` is written as a `skipped` record on herdr-core, because it never sends a snapshot; and
+`resize_settle` has two series, `resize_item` (time to the `Resize` item) and `size_output` (time to the probe's
+`SIZE` line). herdr-core sends `Resize` items only to an observer that asked for them, never to the controlling
+attachment the benchmark uses, so there `resize_item` is `skipped` with the reason and only `size_output` is measured.
+(An earlier version waited for the missing item and recorded 2 s timeouts; a series that cannot exist is now skipped,
+not censored.) `scenarios.rs` sets the defaults: 30 samples and 3 warm-up (`echo_latency`: 200 and 20), history
+0 and 10 000 lines for `first_byte`, 0, 10 000 and 100 000 for `live_ready` and `ready_offset`, 0 for the others.
 
 Snapshot decode time and paint time are **not** measured here: they need libghostty and belong to the client's own
 benchmark. A result named `first_byte`, `live_ready` or `ready_offset` must never be reported as "first paint".
@@ -1008,6 +1067,56 @@ benchmark. A result named `first_byte`, `live_ready` or `ready_offset` must neve
    recorded as a censored sample, never silently dropped.
 6. Local runs come before SSH runs; the results of the two are never mixed in one summary.
 7. A throughput number without the delivered-versus-generated accounting is invalid.
+8. **A refused attach is not part of the time.** Rex allows one data connection per client and terminal and may
+   answer `Conflict` when the connection of the previous sample was closed a moment ago. The harness repeats such an
+   attach every millisecond for up to two seconds, starts the clock just before the attempt that worked, and writes
+   `attach_conflicts` and `attach_conflict_wait_us` into the sample and the total into the summary. A run that never
+   sees one says `0`; it is never left out of the record.
+9. Numbers that are quoted come from a release build (`cargo run --release`). A debug build is several times slower
+   in the library and the tool and says nothing about the backends.
+
+### 12.4 First results (2026-12-09)
+
+Release build of `dgr` (the commit after `a8e9990` that adds the attach retry of rule 8), Apple M3, macOS, local Unix socket (0 extra
+processes), scratch instances of herdr-core 0.1.23 (`hc`) and Rex 1.0.1 (revision 31), grid 100x30, credit `on_take`,
+30 samples after 3 warm-up (echo: 200 after 20), one run of each. The computer was not dedicated to the run (other programs were open), so read the tails (p99) as upper bounds of one machine on one afternoon, not as properties of
+the backends. Times are p50 with p99 in brackets.
+
+| Series | History | herdr-core | Rex | Rex / herdr |
+|---|---|---|---|---|
+| `echo_latency` | 0 | 39 us (88 us) | 111 us (2.4 ms) | 2.9 |
+| `first_byte` | 0 | 819 us (4.1 ms) | 920 us (2.2 ms) | 1.1 |
+| `first_byte` | 10 000 lines | 9.9 ms (23 ms) | 3.0 ms (3.6 ms) | 0.3 |
+| `live_ready` | 0 | 917 us (2.9 ms) | 888 us (2.4 ms) | 1.0 |
+| `live_ready` | 10 000 lines | 10.6 ms (18 ms) | 3.0 ms (4.1 ms) | 0.3 |
+| `live_ready` | 100 000 lines | 11.4 ms (15 ms) | 16.6 ms (19.5 ms) | 1.5 |
+| `resize_settle` / `size_output` | 0 | 540 us (818 us) | 333 us (596 us) | 0.6 |
+| `resize_settle` / `resize_item` | 0 | skipped (no capability) | 318 us (565 us) | - |
+| `ready_offset` | 0 / 10 000 / 100 000 | skipped (no snapshot) | 1 452 / 2 744 / 15 119 bytes | - |
+
+What can and cannot be read from this:
+
+- Both backends take about a millisecond from `attach` to something usable on an empty terminal, and the echo round
+  trip is well under a millisecond on both. Rex's echo is about three times herdr-core's (the reason was not investigated);
+  neither is slow compared with what a person can feel.
+- With history the two do different work, so the numbers are not "the same job". The harness asks both for the
+  terminal's whole history (`history_lines` = the lines the probe printed). herdr-core's first byte costs 0.8 ms with
+  none and about 10 ms with 10 000 lines, and does not grow further at 100 000 (`live_ready` 10.6 and 11.4 ms; whether
+  a limit of herdr-core's own scrollback explains this was not checked). Rex sends one snapshot whose renderable
+  prefix (`ready_offset`) is 2.7 KB for 10 000 lines and 15 KB for 100 000: 3 ms at 10 000 lines and 16.6 ms at
+  100 000, so it grows with the scrollback, and the harness cannot limit it (`history_lines` does not apply to Rex,
+  section 6.2). The desktop's choice of history to request is therefore a cost lever on herdr-core and none on Rex.
+- These are the library's numbers at the point where an item reaches the caller. Decoding the snapshot and painting are
+  not included and are the client's own (section 12.2).
+- One run, one machine, one afternoon: no confidence intervals. The three runs of `first_byte` on Rex that were made
+  while the retry was added gave p50 within 7 percent of each other at history 10 000 (2.8 to 3.0 ms).
+- **Not measured**: SSH (M6), flood, reconnect, many panes, a slow consumer, memory.
+
+An earlier release run stopped with `Conflict: this client already has a connection to the terminal's data stream`
+on Rex, in the first scenario of the run. It was seen once and could not be reproduced in about 100 later runs; the
+harness attached right after closing the previous attachment, so the likely cause is the server releasing the old
+data connection a moment after our close (rule 8). That is a hypothesis, not a verified cause. What is verified is that
+the harness now retries and counts such an answer, and that no run of the later set needed a retry.
 
 ## 13. Testing and safety
 
@@ -1041,6 +1150,30 @@ benchmark. A result named `first_byte`, `live_ready` or `ready_offset` must neve
   - SSH: a scratch `sshd` on a spare port with a scratch host key, and a **controlled client**: scratch ssh
     configuration (`-F`), explicit identity (`-i`, `IdentitiesOnly=yes`) and scratch `UserKnownHostsFile`, because
     `ssh` ignores `$HOME` and would otherwise read the owner's real keys and known hosts.
+    **As built (M4, 2026-12-08):** `tests/rexcommon/sshd.rs` starts `/usr/sbin/sshd -D -e` as the ordinary user on a
+    spare loopback port under `/tmp/dss-<pid>` (own host key, own `authorized_keys`, `PasswordAuthentication no`,
+    `UsePAM no`). Every login runs a `ForceCommand` wrapper that throws the inherited environment away
+    (`env -i`) and runs the asked command in the scratch environment of the Rex test folder, and
+    `~/.local/bin/rex` of the scratch home is the `rex` the other computer "has", so the owner's `rex` and the owner's
+    login shell setup never decide anything. The client uses `-F <scratch ssh_config>` (which replaces the user's and
+    the system's files: scratch `UserKnownHostsFile`, `GlobalKnownHostsFile /dev/null`, `IdentityAgent none`) and
+    `-i <scratch key>`. The helper signals only the `sshd` child it started, reports every process below it that is
+    still alive after the stop and every process that names the scratch folder, and removes the folder by a checked
+    prefix. The owner's `known_hosts` and `known_hosts.old` were compared by checksum before and after the runs: unchanged.
+    Run: `DOGR_SHELL_REX="<path>/Rex Server.rex/Contents/MacOS/rex" cargo test --test rex_ssh_live -- --ignored
+    --test-threads=1`. Five checks pass in about 5 seconds, and five runs in a row passed (`the_world_through_a_forward`,
+    `discovery_finds_the_scratch_socket`, `no_server_is_not_found`, `a_refused_login_has_a_typed_answer`,
+    `a_lost_link_is_seen_and_a_new_one_works`). `tests/rexcommon/live.rs` holds the helpers that `rex_live` and
+    `rex_ssh_live` share, so both paths are checked with the same steps.
+- **The command-line tool** (M2f and M4). `cli/tests/cli.rs` runs the real binary on stubs and files (bad sources,
+  `bench` asking for a backend, `bench compare` with a refusal and `--force`, exit statuses). `cli/tests/live_cli.rs`
+  and `cli/tests/live_bench.rs` are `#[ignore]` live tests that need `DOGR_SHELL_HC` and `DOGR_SHELL_REX`: they start
+  scratch instances (a folder under `/tmp/dgr-`, a clean environment), check the records of every scenario on both
+  backends (counts, no censoring, no loss, `skipped` where a series cannot exist, one warm-up marked), that a running
+  backend needs `--allow-attach`, and that no `/tmp/dgr-` folder is left. Run:
+  `cargo test -p dogr-shell-cli --test live_cli --test live_bench -- --ignored --test-threads=1`. The unit tests of
+  `cli/src/bench/` cover percentiles, the record layout, `compare`, the marker scanner and the grid parser. The pump
+  that reads an attachment cannot be built without a real adapter, so it is tested through the live runs.
 - No live test ever connects to a running user session, and none touches the owner's Rex or herdr. (The tool's
   read-only commands may look at a running session; that is D21, not a test.)
 - Continuous checks (M2g) run the commands of the next bullet on every push, without the `#[ignore]` live tests.
@@ -1054,10 +1187,10 @@ benchmark. A result named `first_byte`, `live_ready` or `ready_offset` must neve
 | M0 | This document. | Reviewed by the owner. |
 | M1 (done 2026-12-07) | Workspace skeleton, model types with serde, fixture harness, `info` and `world` commands with a stub backend. M1 also holds the typed `Error`, the `Backend` trait (info and world only), `World::validate`, `World::redacted` and the change queue; the service traits of section 9.1 and the stream types are left to M2. | The cross-backend model fixtures of section 13 pass (25 tests, golden files in `tests/golden`). The field-by-field audit of `dogr-hc` is done; its findings are in sections 5 and 9, and `ScopedMachineId`, `TabId` and `label` versus `name` are in the types. |
 | M2 (M2a done 2026-12-07: wire layer with frames, connection, channels and the D12 burst test; M2b done 2026-12-07: event lines, world mapping and `Watch`; M2c done 2026-12-07: attachments, input, observer rule, close table; M2d done 2026-12-07: the services and the named documents of the watch; M2e done 2026-12-08: the desktop runs on the library's types directly, with no facade; M2 is closed without the endpoint context and the start policy, see the note below the table) | herdr adapter: move the connection code out of `dogr-hc`; `dogr-hc` uses it. Documents and machine services included. | The inventory of section 9 is complete; `NOTICE` is in place; no private dependency remains; the desktop behaves as before; moved tests pass; a live test on an isolated core passes; the sketches of section 9.1 are types; every queue is bounded and the acknowledgment rule (D12) passes the 32 MiB burst test; connecting and calls are cancellable; the desktop's saved-file migration (section 9.3) is done; the live tests are split. |
-| M2f (command line; after M2, no desktop dependency) | Rename `bench/` to `cli/`, package `dogr-shell-cli`, binary `dgr` (D19). Add `watch` and the source `--socket`. Move `run` and `compare` under `bench`; the hidden `probe` subcommand comes with the first scenario. | `dgr info`, `dgr world` and `dgr watch` work against an isolated core (and against a fixture) with the output rules of section 11; the tests of the crate run the real binary; `README.md` shows the new name. Land it after the desktop's M2e work has merged, so the two do not edit the same files. |
+| M2f (done 2026-12-09; command line, after M2, no desktop dependency) | Rename `bench/` to `cli/`, package `dogr-shell-cli`, binary `dgr` (D19). Add `watch` and the source `--socket`. Move `run` and `compare` under `bench`; the hidden `probe` subcommand comes with the first scenario. | `dgr info`, `dgr world` and `dgr watch` work against an isolated core (and against a fixture) with the output rules of section 11; the tests of the crate run the real binary; `README.md` shows the new name. Land it after the desktop's M2e work has merged, so the two do not edit the same files. |
 | M2g (open-source readiness) | The list in section 3.1: `README.md`, the workflow, `#[non_exhaustive]` on the enums that will grow, the lowest Rust version. | The workflow passes on a clean clone without the desktop; the library builds with `--no-default-features`; the first tag can be cut (D20). |
 | M3 (done except the snapshot restore spike, 2026-12-08: wire link and control connection, snapshot walker, APC filter and stream decoder, attachments with input and resume, world mapping and `Watch`, ownership calls, live tests on an isolated Rex) | Rex adapter, local: control and data sockets, APC filter, snapshot boundary, world mapping, input with D11, resize and ownership. | The parser and protocol fixtures pass; an **offline snapshot restore spike** in the desktop's test tree restores a synthetic snapshot (alternate screen, Unicode, scrollback, a non-ground parser continuation) with libghostty 1.0.2; a live test on an isolated Rex attaches, types and resizes. The spike includes a kitty image, a bounded decode and a peak-memory reading (the same cases were run by hand on 2026-12-08 against real captures, see `docs/rex-live-research.md` section 3; the automated spike has to reproduce them with fixtures that hold no Rex bytes until Q6 is answered); the D11 fixtures pass; resize evidence arrives in order; the automatic-reply policy (Q11) is decided. |
-| M4 | Rex over SSH, and the scenarios `first_byte`, `live_ready`, `ready_offset`, `echo_latency`, `resize_settle` on both backends. | The probe protocol is published; loss accounting is in every record; `compare` rejects incompatible configurations. |
+| M4 (done 2026-12-09: Rex over SSH (`ssh` module, `rex::tunnel`, scratch `sshd` live tests), the live sources `--socket` and `--rex`, the five scenarios, `bench run` and `bench compare`, D26) | Rex over SSH, and the scenarios `first_byte`, `live_ready`, `ready_offset`, `echo_latency`, `resize_settle` on both backends. | The probe protocol is published (`cli/src/probe.rs`, `dgr-probe/1`); loss accounting is in every record; `compare` rejects incompatible configurations. All three hold (tests `cli`, `live_cli`, `live_bench` and the unit tests of `cli/src/bench/`); the first numbers are in section 12.4. Not measured through SSH yet: the `transport` scenario is M6. |
 | M5 | Desktop integration: backend choice when a machine is created; the client reads `Restore`. | One machine of each backend works in the same UI. |
 | M6 | The remaining scenarios: `flood`, `reconnect`, `world_latency`, `scale`, `transport`. | Delivered-versus-generated accounting exists; the slow-consumer behavior of Rex is recorded. |
 
@@ -1072,7 +1205,7 @@ M3 and M4 together are the owner's "local plus SSH" first milestone for Rex.
 | Q1 | Who edits layout when the backend owns it (Rex) and when the client owns it (herdr-core)? | Splits, tab moves and swaps differ per backend. | Read only in M1 to M4; decide with the desktop's layout code in view. |
 | Q2 | Does a Rex home server proxy a remote host's terminals, or does the client connect to each host? | Changes what a "machine" is on Rex and whether one connection serves several machines. | **Answered 2026-12-08.** No proxying: a Rex server keeps only a list of other servers (label and endpoints); the client connects to each itself. With two scratch servers the home server's session list stayed empty and `-S LABEL` reached the other server directly. A machine on Rex is one server endpoint. The host list could later be offered as an import source. |
 | Q3 | Will snapshots from newer Rex versions stay readable by libghostty 1.0.2? | The format is declared unstable. | **Answered for Rex 1.0.1 on 2026-12-08** (section 10 and `docs/rex-live-research.md` section 3): real snapshots restore with the continuation, images and long history, the end is found by the record walk, and damaged input is refused. Still open: another Rex version (format is unstable; record the snapshot version per run), animated or very large images. |
-| Q4 | Does a direct herdr socket behave exactly like `hc connect` for endpoint discovery and a restarted core? | Local hop count and startup. | Left open when M2 closed without the endpoint context and start policy (2026-12-08); fixture and live check with the first direct-socket user. |
+| Q4 | Does a direct herdr socket behave exactly like `hc connect` for endpoint discovery and a restarted core? | Local hop count and startup. | **Partly answered 2026-12-09.** `--socket <path>` connects straight to a core's socket and `info`, `world`, `watch` and the benchmark's attachments work over it against a scratch core (`cli/tests/live_cli.rs`, `live_bench.rs`; 0 extra processes in the benchmark's `hops`). Still open: finding the socket from a session name (the endpoint rules of section 8, `EndpointContext`) and what a restarted core does to such a connection; both wait for a user that needs them. |
 | Q5 | Does a Rex instance with its own `--listen`, `--state-dir` and `--config` stay fully isolated from the owner's? | Safe live tests. | **Answered 2026-12-08: yes.** Recipe in section 10 and `docs/rex-live-research.md`. A test must also pass `-S` explicitly, set `REX_AUTOSTART=0` and never run `rex server install`. |
 | Q6 | May recorded Rex traffic be kept in this public repository? | Rex is closed source. | Hand-built fixtures only; check Rex's terms before publishing transcripts. |
 | Q7 | Mouse and wheel as structured Rex events? | Rex has `mouse` and `wheel` events with schemas the server publishes. | Out of scope until the desktop needs it; also the likely answer for Rex mouse input beyond ASCII. |
@@ -1083,7 +1216,7 @@ M3 and M4 together are the owner's "local plus SSH" first milestone for Rex.
 | Q12 | What is a Rex server's stable identity for `MachineId`? | Ids must survive an endpoint change. | **Answered 2026-12-08.** Use `host_id` from `server.status` (also on every block of `session.list_blocks`). It stays the same while the state directory stays and changes with a new one; Rex says it means nothing beyond "same files". `instance_id` changes at every start and must not be used. |
 | Q13 | Who answers a program's color queries, and when does a `Theme` update replace the client's own theme? | A Rex snapshot and `theme` messages carry colors; the client has its own theme. Two authorities would disagree. | **Answered 2026-12-08.** The server answers colour queries, from the colours set by `terminal.set_theme`, which applies at once only when the caller owns the block or no client does. Before a theme is set it does not answer OSC 10, 11 and 12. The client therefore sends its theme with `set_theme` when it owns the pane, keeps its own reply path off, and applies the `theme` APC message to its screen. |
 | Q14 | Does the client need a call that sends a paste and the Enter key as one unit? | Today the quick-command text and its return go as one `Bytes` call, which works, but a paste with Enter differs on Rex (native paste event). | Add a batch input only if the desktop needs it. |
-| Q15 | Where does the helper that creates an isolated instance live: in the `cli` crate, or in the library behind a feature? | D21 needs it for `bench run`; today it is test code (`tests/common/isolated.rs`) and the desktop has its own copy in `dogr-hc`. | Decide with M4, when the first scenario needs it. Prefer a small module in the `cli` crate; a library feature only if the desktop wants to share it. |
+| Q15 | Where does the helper that creates an isolated instance live: in the `cli` crate, or in the library behind a feature? | D21 needs it for `bench run`; the desktop has its own copy in `dogr-hc`. | **Answered 2026-12-09: the `cli` crate.** `cli/src/instance.rs` (`Scratch::start_herdr`, `start_rex`, `shutdown`, `resolve_program`; Unix only, a folder under `/tmp/dgr-`, a clean environment, only its own processes stopped). The library keeps its test helpers in `tests/`; nothing asked for a shared feature, so it stays out of the public API until the desktop wants it. |
 | Q16 | Can `rust-version` be lower than 1.98.1? | The value is the newest compiler, which forces every outside user onto it. | Build with older toolchains in the M2g workflow and lower it to what passes, if the owner agrees. |
 
 ## 16. Sources

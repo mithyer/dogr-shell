@@ -1,0 +1,30 @@
+# The command-line tool built on the library (design decision D1). It carries the
+# command-line dependencies so that the library itself stays free of them.
+[package]
+name = "dogr-shell-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+description = "Command-line tool (dgr) that shows and measures terminal backends through dogr-shell."
+repository = "https://github.com/mithyer/dogr-shell"
+license = "Apache-2.0"
+publish = false
+
+# A library next to the binary so that the integration tests can start the same isolated instances the benchmark does.
+[lib]
+name = "dogr_shell_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dgr"
+path = "src/main.rs"
+
+[dependencies]
+dogr-shell = { path = ".." }
+clap = { version = "4", features = ["derive", "env"] }
+serde = "1"
+serde_json = "1"
+
+# The probe program puts its terminal in raw mode and reads the window size; both need the C library.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -29,6 +29,7 @@ pub(crate) mod queue;
 #[cfg(feature = "rex")]
 pub mod rex;
 pub mod services;
+pub mod ssh;
 pub mod stream;
 pub mod transport;
 // The life cycle both watches share; a build without any adapter has no watch.
