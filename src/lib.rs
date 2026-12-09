@@ -17,6 +17,9 @@ pub mod attachment;
 pub mod backend;
 pub mod cancel;
 pub mod change;
+// The terminal commands (`ls`, `send`, `keys`, ...) both adapters answer; a build without any has no caller.
+#[cfg(any(feature = "herdr", feature = "rex"))]
+pub mod commands;
 pub mod error;
 pub mod fixture;
 #[cfg(feature = "herdr")]

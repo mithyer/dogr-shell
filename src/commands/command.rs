@@ -1,0 +1,379 @@
+//! The requests, answers and envelope of the terminal commands (design D30).
+//!
+//! These types are the single description of a command: the `dgr` tool parses its arguments into a [`Command`],
+//! runs it through [`super::Terminals::execute`] and prints the [`Envelope`] it gets back with `serde_json`, so the
+//! JSON a script reads is exactly the Rust value a program would see. Nothing here is specific to one backend.
+
+use std::fmt;
+
+use serde::de::Error as _;
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Value, json};
+
+use crate::error::Error;
+use crate::live::{StartOptions, Terminal};
+use crate::model::{BackendKind, Pane};
+
+use super::key::Key;
+
+/// The `schema` text of an [`Envelope`]; a change that breaks a reader raises the number.
+pub const ENVELOPE_SCHEMA: &str = "dogr-shell.cmd/1";
+
+/// The name of a command, which is also its name in JSON and on the command line.
+// TEST:commands_model[every_command_has_a_name_and_one_variant_each]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CommandName {
+    /// List the terminals.
+    Ls,
+    /// Show one terminal.
+    Get,
+    /// Start a terminal.
+    Run,
+    /// End a terminal's program.
+    Kill,
+    /// Remove what is left of an ended terminal.
+    Rm,
+    /// Set or remove labels.
+    Label,
+    /// Choose whether a lost program is replaced by a shell.
+    Keep,
+    /// Paste text.
+    Send,
+    /// Press keys.
+    Keys,
+    /// Press the stop key.
+    Interrupt,
+}
+
+impl CommandName {
+    /// Every command of phase 1, in the order the documentation lists them.
+    pub const ALL: [CommandName; 10] = [
+        CommandName::Ls,
+        CommandName::Get,
+        CommandName::Run,
+        CommandName::Kill,
+        CommandName::Rm,
+        CommandName::Label,
+        CommandName::Keep,
+        CommandName::Send,
+        CommandName::Keys,
+        CommandName::Interrupt,
+    ];
+
+    /// The name as written in JSON and on the command line.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CommandName::Ls => "ls",
+            CommandName::Get => "get",
+            CommandName::Run => "run",
+            CommandName::Kill => "kill",
+            CommandName::Rm => "rm",
+            CommandName::Label => "label",
+            CommandName::Keep => "keep",
+            CommandName::Send => "send",
+            CommandName::Keys => "keys",
+            CommandName::Interrupt => "interrupt",
+        }
+    }
+
+    /// Tells whether the command changes a terminal or the backend. The others only read, so they may be pointed at
+    /// a running session (design D21).
+    pub fn changes(self) -> bool {
+        !matches!(self, CommandName::Ls | CommandName::Get)
+    }
+}
+
+impl fmt::Display for CommandName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One request. The variant's snake-case name is the `command` field of its JSON.
+// TEST:commands_model[every_command_has_a_name_and_one_variant_each, every_command_round_trips_through_json]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Command {
+    /// List the terminals.
+    Ls,
+    /// Show one terminal.
+    Get {
+        /// The terminal.
+        terminal: Terminal,
+    },
+    /// Start a terminal that nobody is attached to yet.
+    Run {
+        /// What to start.
+        #[serde(default)]
+        options: StartOptions,
+    },
+    /// End a terminal's program.
+    Kill {
+        /// The terminal.
+        terminal: Terminal,
+    },
+    /// Remove what is left of an ended terminal.
+    Rm {
+        /// The terminal.
+        terminal: Terminal,
+    },
+    /// Set labels; a pair with an empty value removes that label.
+    Label {
+        /// The terminal.
+        terminal: Terminal,
+        /// The labels, as an object in JSON.
+        #[serde(with = "crate::live::label_pairs")]
+        labels: Vec<(String, String)>,
+    },
+    /// Choose whether a lost program is replaced by a shell in place.
+    Keep {
+        /// The terminal.
+        terminal: Terminal,
+        /// True to keep the terminal alive with a shell.
+        keep: bool,
+    },
+    /// Paste text into a terminal.
+    Send {
+        /// The terminal.
+        terminal: Terminal,
+        /// The text.
+        text: String,
+        /// Press Enter after the text. herdr-core always does (its `send` is "paste, then submit"), so `false` is
+        /// `unsupported` there.
+        #[serde(default = "yes")]
+        submit: bool,
+    },
+    /// Press keys, in order.
+    Keys {
+        /// The terminal.
+        terminal: Terminal,
+        /// The keys, each written as text such as `ctrl+c`.
+        keys: Vec<Key>,
+    },
+    /// Press the program's stop key.
+    Interrupt {
+        /// The terminal.
+        terminal: Terminal,
+    },
+}
+
+/// The default of [`Command::Send::submit`].
+fn yes() -> bool {
+    true
+}
+
+impl Command {
+    /// The name of the command.
+    pub fn name(&self) -> CommandName {
+        match self {
+            Command::Ls => CommandName::Ls,
+            Command::Get { .. } => CommandName::Get,
+            Command::Run { .. } => CommandName::Run,
+            Command::Kill { .. } => CommandName::Kill,
+            Command::Rm { .. } => CommandName::Rm,
+            Command::Label { .. } => CommandName::Label,
+            Command::Keep { .. } => CommandName::Keep,
+            Command::Send { .. } => CommandName::Send,
+            Command::Keys { .. } => CommandName::Keys,
+            Command::Interrupt { .. } => CommandName::Interrupt,
+        }
+    }
+}
+
+/// A terminal as `ls` and `get` show it: the address every other command accepts, and what is known of it.
+// TEST:commands_model[a_terminal_entry_round_trips_through_json]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalEntry {
+    /// The address, in JSON the [`Terminal`] value itself.
+    pub address: Terminal,
+    /// The address as text (`herdr:t7`, `rex:<session>/<block>`), for a command line and for people.
+    pub text: String,
+    /// What the backend reports about it.
+    pub pane: Pane,
+}
+
+impl TerminalEntry {
+    /// Makes an entry; the text form is derived from the address.
+    ///
+    /// * `address` - the terminal's address.
+    /// * `pane` - what the world says about it.
+    pub fn new(address: Terminal, pane: Pane) -> TerminalEntry {
+        TerminalEntry {
+            text: address.to_string(),
+            address,
+            pane,
+        }
+    }
+}
+
+/// One answer. The variant's snake-case name is the `command` field and its content the `result` field.
+// TEST:commands_model[every_command_round_trips_through_json]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "command", content = "result", rename_all = "snake_case")]
+#[non_exhaustive]
+// One answer is made per command and then read once, so the size of the largest variant costs nothing worth a box
+// in the public API.
+#[allow(clippy::large_enum_variant)]
+pub enum Reply {
+    /// The terminals.
+    Ls(Vec<TerminalEntry>),
+    /// One terminal.
+    Get(TerminalEntry),
+    /// The terminal that was started.
+    Run(Terminal),
+    /// The program was ended.
+    Kill,
+    /// What was left of the terminal is gone.
+    Rm,
+    /// The labels are set.
+    Label,
+    /// The setting is changed.
+    Keep,
+    /// The text was delivered.
+    Send,
+    /// The keys were pressed.
+    Keys,
+    /// The stop key was pressed.
+    Interrupt,
+}
+
+impl Reply {
+    /// The name of the command this answers.
+    pub fn name(&self) -> CommandName {
+        match self {
+            Reply::Ls(_) => CommandName::Ls,
+            Reply::Get(_) => CommandName::Get,
+            Reply::Run(_) => CommandName::Run,
+            Reply::Kill => CommandName::Kill,
+            Reply::Rm => CommandName::Rm,
+            Reply::Label => CommandName::Label,
+            Reply::Keep => CommandName::Keep,
+            Reply::Send => CommandName::Send,
+            Reply::Keys => CommandName::Keys,
+            Reply::Interrupt => CommandName::Interrupt,
+        }
+    }
+}
+
+/// Which backend answered, so a script can tell results apart and a benchmark can compare them.
+// TEST:commands_model[an_envelope_round_trips_and_names_its_backend]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendRef {
+    /// The backend kind.
+    pub kind: BackendKind,
+    /// The backend's own version text, when it was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// How the connection was reached (`unix-socket`, `ssh-forward`, or `none` for a built-in stub).
+    pub transport: String,
+    /// The name of the saved connection, when the choice came from one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+}
+
+/// What a command prints: one line of JSON with the backend, the command and either the result or the error.
+///
+/// In JSON: `{"schema":"dogr-shell.cmd/1","backend":{...},"command":"ls","ok":true,"result":[...]}`, or with
+/// `"ok":false` and an `"error"` object (the library's own [`Error`]) in place of `result`. A command with nothing
+/// to return has no `result`.
+// TEST:commands_model[an_envelope_round_trips_and_names_its_backend, a_failed_envelope_carries_the_error]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Envelope {
+    /// Which backend answered.
+    pub backend: BackendRef,
+    /// The command that was run, also when it failed.
+    pub command: CommandName,
+    /// The answer or the failure.
+    pub outcome: Result<Reply, Error>,
+}
+
+impl Envelope {
+    /// Makes an envelope.
+    ///
+    /// * `backend` - which backend answered.
+    /// * `command` - the command that was run.
+    /// * `outcome` - what came back.
+    pub fn new(
+        backend: BackendRef,
+        command: CommandName,
+        outcome: Result<Reply, Error>,
+    ) -> Envelope {
+        Envelope {
+            backend,
+            command,
+            outcome,
+        }
+    }
+
+    /// Tells whether the command succeeded.
+    pub fn ok(&self) -> bool {
+        self.outcome.is_ok()
+    }
+}
+
+impl Serialize for Envelope {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("schema", ENVELOPE_SCHEMA)?;
+        map.serialize_entry("backend", &self.backend)?;
+        map.serialize_entry("command", &self.command)?;
+        map.serialize_entry("ok", &self.ok())?;
+        match &self.outcome {
+            Ok(reply) => {
+                // The reply is adjacently tagged, so its own `result` (when it has one) is the envelope's.
+                let value = serde_json::to_value(reply).map_err(serde::ser::Error::custom)?;
+                if let Some(result) = value.get("result") {
+                    map.serialize_entry("result", result)?;
+                }
+            }
+            Err(error) => map.serialize_entry("error", error)?,
+        }
+        map.end()
+    }
+}
+
+/// The fields of an envelope as they sit in the JSON, before the answer is rebuilt.
+#[derive(Deserialize)]
+struct EnvelopeWire {
+    schema: String,
+    backend: BackendRef,
+    command: CommandName,
+    ok: bool,
+    #[serde(default)]
+    result: Option<Value>,
+    #[serde(default)]
+    error: Option<Error>,
+}
+
+impl<'de> Deserialize<'de> for Envelope {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Envelope, D::Error> {
+        let wire = EnvelopeWire::deserialize(deserializer)?;
+        if wire.schema != ENVELOPE_SCHEMA {
+            return Err(D::Error::custom(format!(
+                "unknown envelope schema {:?}",
+                wire.schema
+            )));
+        }
+        let outcome = match (wire.ok, wire.error) {
+            (false, Some(error)) => Err(error),
+            (false, None) => return Err(D::Error::custom("a failed envelope has no error")),
+            (true, _) => {
+                // Put the tag and the content back together and let `Reply` read them.
+                let mut value = json!({ "command": wire.command });
+                if let Some(result) = wire.result {
+                    value["result"] = result;
+                }
+                Ok(serde_json::from_value::<Reply>(value).map_err(D::Error::custom)?)
+            }
+        };
+        Ok(Envelope {
+            backend: wire.backend,
+            command: wire.command,
+            outcome,
+        })
+    }
+}

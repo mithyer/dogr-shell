@@ -16,6 +16,16 @@ pub enum BackendKind {
     Rex,
 }
 
+impl BackendKind {
+    /// The name as it is written in JSON and on a command line: `herdr` or `rex`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BackendKind::Herdr => "herdr",
+            BackendKind::Rex => "rex",
+        }
+    }
+}
+
 /// Something a backend can do. A client reads these instead of branching on the backend's name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -1,0 +1,275 @@
+//! The terminal commands, the same for herdr-core and Rex (design D30, section 11.1).
+//!
+//! One typed method per command lives on the [`Terminals`] trait; a [`Command`] value is only the same request
+//! written as data, so the `dgr` tool can parse a command line into one and print the [`Envelope`] that comes back.
+//! [`Terminals::execute`] is the one place that turns a request into a method call, and its `match` has no wildcard:
+//! a new command is a compile error until every step of it is handled.
+//!
+//! What a command means is fixed here, and a backend that cannot give that meaning answers `Unsupported`
+//! (and [`Terminals::supports`] says so beforehand) instead of doing something a little different.
+
+mod command;
+mod key;
+
+use crate::cancel::CallOptions;
+use crate::error::{Error, ErrorKind};
+use crate::live::{DEFAULT_CALL, Live, StartOptions, Terminal};
+use crate::model::World;
+use crate::watch::{WatchState, WorldWatch};
+
+pub use command::{
+    BackendRef, Command, CommandName, ENVELOPE_SCHEMA, Envelope, Reply, TerminalEntry,
+};
+pub use key::{Key, KeyCode};
+
+/// Reads the first world of a watch, for a command that only needs one look.
+///
+/// # Parameters
+/// - `watch`: a watch that was just started.
+/// - `call`: the deadline (the library default when it has none) and the cancellation.
+///
+/// # Errors
+/// `Cancelled` when the call was cancelled, the watch's own error when it has ended, otherwise `Timeout`.
+pub(crate) fn first_world(watch: &dyn WorldWatch, call: &CallOptions) -> Result<World, Error> {
+    if call.cancelled() {
+        return Err(Error::new(ErrorKind::Cancelled, "the call was cancelled"));
+    }
+    let wait = call.timeout.unwrap_or(DEFAULT_CALL);
+    if let Some(world) = watch.wait_newer(None, wait) {
+        return Ok(world);
+    }
+    match watch.state() {
+        WatchState::Ended(error) => Err(error),
+        WatchState::Live => Err(Error::new(
+            ErrorKind::Timeout,
+            "the backend sent no world in time",
+        )),
+    }
+}
+
+/// An error for a terminal that belongs to the other backend.
+///
+/// * `what` - the name of the backend whose terminals the caller handles, such as "herdr-core".
+pub(crate) fn foreign(what: &str) -> Error {
+    Error::new(ErrorKind::Unsupported, format!("not a {what} terminal"))
+}
+
+/// What a command line or a program can do with the terminals of a backend.
+///
+/// The methods that change something take [`CallOptions`] and mark them as changing themselves, so a lost reply is
+/// `OutcomeUnknown` and never a retry. A method that is not supported answers `Unsupported` without sending
+/// anything; [`Terminals::supports`] tells it beforehand.
+// TEST:commands_herdr[every_command_is_answered_by_the_fake_core]
+// TEST:commands_rex[every_command_is_answered_by_a_scratch_rex]
+pub trait Terminals: Live {
+    /// Tells whether the backend can do a command at all (without looking at its arguments).
+    ///
+    /// * `command` - the command.
+    fn supports(&self, command: CommandName) -> bool;
+
+    /// Reads the text form of a terminal's address that [`Terminal`]'s `Display` writes, or the backend's own bare
+    /// form (`t7` for herdr-core, `<session id>/<block id>` for Rex).
+    ///
+    /// * `text` - the address as typed.
+    ///
+    /// # Errors
+    /// `Protocol` with `InvalidInput` when the text is not an address of this backend (also an address that carries
+    /// the other backend's prefix).
+    fn terminal(&self, text: &str) -> Result<Terminal, Error>;
+
+    /// Lists the terminals the backend has, in world order.
+    ///
+    /// # Parameters
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Errors
+    /// `Transport`, `Timeout`, `Closed` from reading the world once.
+    fn list(&self, call: CallOptions) -> Result<Vec<TerminalEntry>, Error>;
+
+    /// Shows one terminal.
+    ///
+    /// # Parameters
+    /// - `terminal`: the terminal.
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Errors
+    /// `NotFound` when the world has no such terminal, plus the errors of [`Terminals::list`].
+    fn get(&self, terminal: &Terminal, call: CallOptions) -> Result<TerminalEntry, Error> {
+        self.list(call)?
+            .into_iter()
+            .find(|entry| &entry.address == terminal)
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, format!("no terminal {terminal}")))
+    }
+
+    /// Starts a terminal that nobody is attached to yet.
+    ///
+    /// # Parameters
+    /// - `options`: what to start; see [`StartOptions`].
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// The new terminal.
+    ///
+    /// # Errors
+    /// The errors of [`Live::start`].
+    fn run(&self, options: &StartOptions, call: CallOptions) -> Result<Terminal, Error> {
+        self.start(options, call.mutating())
+    }
+
+    /// Ends a terminal's program. The terminal stays in the list until [`Terminals::rm`] on herdr-core, and a Rex
+    /// block is closed and gone.
+    ///
+    /// # Parameters
+    /// - `terminal`: the terminal.
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Errors
+    /// `NotFound`, `Unsupported` for a terminal of the other backend, `Transport`, `Timeout`, `OutcomeUnknown`.
+    fn kill(&self, terminal: &Terminal, call: CallOptions) -> Result<(), Error>;
+
+    /// Removes what is left of a terminal whose program has ended.
+    ///
+    /// # Parameters
+    /// - `terminal`: the terminal.
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Errors
+    /// `Conflict` when the terminal still runs (herdr-core) or its Rex session still holds terminals, `NotFound`,
+    /// `Unsupported`, `Transport`, `Timeout`, `OutcomeUnknown`.
+    fn rm(&self, terminal: &Terminal, call: CallOptions) -> Result<(), Error>;
+
+    /// Sets labels; a pair with an empty value removes that label.
+    ///
+    /// # Parameters
+    /// - `terminal`: the terminal.
+    /// - `labels`: at least one pair.
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Errors
+    /// `Protocol` with `InvalidInput` for an empty list, `Unsupported` where the backend has no labels (Rex),
+    /// `NotFound`, `Transport`, `Timeout`, `OutcomeUnknown`.
+    fn label(
+        &self,
+        terminal: &Terminal,
+        labels: &[(String, String)],
+        call: CallOptions,
+    ) -> Result<(), Error>;
+
+    /// Chooses whether a lost program is replaced by a shell in place instead of ending the terminal.
+    ///
+    /// # Parameters
+    /// - `terminal`: the terminal.
+    /// - `keep`: true to keep it alive.
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Errors
+    /// `Unsupported` where the backend has no such setting (Rex), `NotFound`, `Transport`, `Timeout`,
+    /// `OutcomeUnknown`.
+    fn keep(&self, terminal: &Terminal, keep: bool, call: CallOptions) -> Result<(), Error>;
+
+    /// Pastes text into a terminal and, with `submit`, presses Enter after it.
+    ///
+    /// # Parameters
+    /// - `terminal`: the terminal.
+    /// - `text`: the text, pasted as one piece (not typed key by key).
+    /// - `submit`: press Enter after the text. herdr-core only knows "paste, then Enter", so `false` is
+    ///   `Unsupported` there; use [`Terminals::keys`] for single keys.
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Errors
+    /// `Unsupported`, `Conflict` (herdr-core refuses a program that waits on a dialog), `NotFound`, `Transport`,
+    /// `Timeout`, `OutcomeUnknown`.
+    fn send(
+        &self,
+        terminal: &Terminal,
+        text: &str,
+        submit: bool,
+        call: CallOptions,
+    ) -> Result<(), Error>;
+
+    /// Presses keys, in order, as a keyboard would.
+    ///
+    /// # Parameters
+    /// - `terminal`: the terminal.
+    /// - `keys`: at least one key.
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Errors
+    /// `Protocol` with `InvalidInput` for an empty list, `NotFound`, `Unsupported`, `Transport`, `Timeout`,
+    /// `OutcomeUnknown` (some of the keys may have arrived).
+    fn keys(&self, terminal: &Terminal, keys: &[Key], call: CallOptions) -> Result<(), Error>;
+
+    /// Presses the program's stop key. herdr-core picks the key (Esc for a program that reports its status, else
+    /// Ctrl+C) and looks at the effect; Rex has no such call, so there `keys` with `ctrl+c` does it.
+    ///
+    /// # Parameters
+    /// - `terminal`: the terminal.
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Errors
+    /// `Unsupported` where the backend has no such call (Rex), `NotFound`, `Transport`, `Timeout`,
+    /// `OutcomeUnknown`.
+    fn interrupt(&self, terminal: &Terminal, call: CallOptions) -> Result<(), Error>;
+
+    /// Runs a command given as data: the one place where a [`Command`] becomes a method call.
+    ///
+    /// # Parameters
+    /// - `command`: the request.
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// The answer, which names the same command.
+    ///
+    /// # Errors
+    /// `Unsupported` when [`Terminals::supports`] says no (nothing is sent), otherwise the errors of the method.
+    // TEST:commands_herdr[every_command_is_answered_by_the_fake_core, an_unsupported_command_sends_nothing]
+    fn execute(&self, command: &Command, call: CallOptions) -> Result<Reply, Error> {
+        if !self.supports(command.name()) {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "the {} backend has no `{}` command",
+                    self.kind().as_str(),
+                    command.name()
+                ),
+            ));
+        }
+        Ok(match command {
+            Command::Ls => Reply::Ls(self.list(call)?),
+            Command::Get { terminal } => Reply::Get(self.get(terminal, call)?),
+            Command::Run { options } => Reply::Run(self.run(options, call)?),
+            Command::Kill { terminal } => {
+                self.kill(terminal, call)?;
+                Reply::Kill
+            }
+            Command::Rm { terminal } => {
+                self.rm(terminal, call)?;
+                Reply::Rm
+            }
+            Command::Label { terminal, labels } => {
+                self.label(terminal, labels, call)?;
+                Reply::Label
+            }
+            Command::Keep { terminal, keep } => {
+                self.keep(terminal, *keep, call)?;
+                Reply::Keep
+            }
+            Command::Send {
+                terminal,
+                text,
+                submit,
+            } => {
+                self.send(terminal, text, *submit, call)?;
+                Reply::Send
+            }
+            Command::Keys { terminal, keys } => {
+                self.keys(terminal, keys, call)?;
+                Reply::Keys
+            }
+            Command::Interrupt { terminal } => {
+                self.interrupt(terminal, call)?;
+                Reply::Interrupt
+            }
+        })
+    }
+}
