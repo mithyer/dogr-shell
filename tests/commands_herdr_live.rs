@@ -161,8 +161,10 @@ fn every_command_works_on_a_real_core() {
     let core = IsolatedCore::start();
     {
         let live = open(&core);
+        // Every command but `layout`: herdr-core keeps its layout in a document, not behind a terminal command (D33).
         for command in dogr_shell::commands::CommandName::ALL {
-            assert!(live.supports(command), "the real core lacks `{command}`");
+            let layout = command == dogr_shell::commands::CommandName::Layout;
+            assert_eq!(live.supports(command), !layout, "`{command}`");
         }
         let terminal = shell(&live, true);
         let entry = listed(&live, &terminal).expect("ls shows the new terminal");

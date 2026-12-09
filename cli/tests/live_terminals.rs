@@ -187,6 +187,8 @@ fn walk(kind: &str, name: &str) {
     assert!(commands.contains(&"ls") && commands.contains(&"run") && commands.contains(&"kill"));
     assert_eq!(commands.contains(&"label"), labels, "{commands:?}");
     assert_eq!(commands.contains(&"interrupt"), labels, "{commands:?}");
+    // Only Rex edits its layout through commands.
+    assert_eq!(commands.contains(&"layout"), !labels, "{commands:?}");
 
     // Start a terminal: the answer carries its address in the text form every other command accepts.
     let before = addresses(&rig.cmd(&["ls"]), kind);
