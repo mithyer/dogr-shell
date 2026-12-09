@@ -8,6 +8,7 @@ mod attachment;
 mod control;
 mod errors;
 mod handshake;
+mod layout;
 mod live;
 mod mapping;
 mod snapshot;
@@ -23,6 +24,7 @@ pub use control::{
     API_REVISION, CloseReason, ConnectionState, Dialer, EventScope, EventStream, OpenOptions,
     Reply, RexConnection, RexEvent, ServerFacts,
 };
+pub use layout::{NewWindow, Placement, Side};
 pub use live::RexLive;
 pub use snapshot::{SnapshotShape, snapshot_shape};
 #[cfg(unix)]

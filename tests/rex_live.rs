@@ -18,7 +18,13 @@ mod rexcommon;
 
 use std::time::Duration;
 
-use dogr_shell::{Input, OwnershipOutcome, ResizeOutcome, SizeClaim, SizeOwner, StreamItem};
+use dogr_shell::live::Live;
+use dogr_shell::model::{Axis, LayerKind, LayoutNode};
+use dogr_shell::rex::{Placement, RexLive, Side};
+use dogr_shell::{
+    ActionRequired, CallOptions, ConnectionId, ErrorKind, Input, OwnershipOutcome, ResizeOutcome,
+    SizeClaim, SizeOwner, StreamItem, World,
+};
 use rexcommon::isolated::IsolatedRex;
 use rexcommon::live::{Reader, STEP, create_session, owner_in, pane_of, watch_of, world_until};
 
@@ -151,6 +157,152 @@ fn the_size_owner_follows_the_claims() {
         drop(reader_a);
         drop(watch);
         a.close();
+    }
+    assert_eq!(rex.shutdown(), Vec::<u32>::new(), "processes left behind");
+}
+
+/// The tiled split tree of the tab that holds `block`, written compactly: a pane is its name, a split is
+/// `H<permille>(first,second)` for side by side and `V<permille>(first,second)` for one above the other.
+///
+/// * `world` - the world to read.
+/// * `names` - the block ids the test knows, with the short name to print for each.
+/// * `block` - a block of the tab.
+///
+/// Returns `None` when the world has no such tab or the tab has no tiled tree.
+fn shape_of(world: &World, names: &[(&str, &str)], block: &str) -> Option<String> {
+    fn write(node: &LayoutNode, names: &[(&str, &str)]) -> String {
+        match node {
+            LayoutNode::Pane { pane } => names
+                .iter()
+                .find(|(id, _)| *id == pane.0.native)
+                .map_or_else(|| pane.0.native.clone(), |(_, name)| (*name).to_owned()),
+            LayoutNode::Split {
+                axis,
+                first_permille,
+                first,
+                second,
+            } => format!(
+                "{}{first_permille}({},{})",
+                if *axis == Axis::Horizontal { 'H' } else { 'V' },
+                write(first, names),
+                write(second, names)
+            ),
+        }
+    }
+    let tab = world
+        .machines
+        .iter()
+        .flat_map(|m| &m.workspaces)
+        .flat_map(|w| &w.tabs)
+        .find(|t| t.panes.iter().any(|p| p.id.0.native == block))?;
+    let layer = tab
+        .layout
+        .as_ref()?
+        .layers
+        .iter()
+        .find(|l| l.kind == LayerKind::Tiled)?;
+    layer.tree.as_ref().map(|tree| write(tree, names))
+}
+
+/// Every layout call changes the server's layout and the change comes back through the watch: a split, a second
+/// split, a swap, a border move, a move into another split, a new window and the server's own refusals.
+// TEST:rex_live[layout_edits_come_back_through_the_watch]
+#[test]
+#[ignore = "needs a Rex server program: set DOGR_SHELL_REX"]
+fn layout_edits_come_back_through_the_watch() {
+    let mut rex = IsolatedRex::start();
+    {
+        let live = RexLive::new(rex.connect("dogr-live"), ConnectionId::new("rex-live"));
+        let call = || CallOptions::with_timeout(STEP);
+        let made = create_session(live.connection(), "layout");
+        let session = made.session.as_str();
+        let b1 = made.block.clone();
+        let watch = watch_of(live.connection());
+        world_until(
+            &watch,
+            |w| pane_of(w, &b1).is_some(),
+            "the first terminal in the world",
+        );
+
+        // One block split side by side, then its second part split top and bottom.
+        let b2 = live
+            .split_block(
+                session,
+                &b1,
+                Placement::even(Axis::Horizontal, Side::After),
+                call(),
+            )
+            .expect("split b1");
+        let b3 = live
+            .split_block(
+                session,
+                &b2,
+                Placement::even(Axis::Vertical, Side::After).with_ratio(0.3),
+                call(),
+            )
+            .expect("split b2");
+        let names = [
+            (b1.as_str(), "b1"),
+            (b2.as_str(), "b2"),
+            (b3.as_str(), "b3"),
+        ];
+        let expect = |shape: &str| {
+            world_until(
+                &watch,
+                |w| shape_of(w, &names, &b1).as_deref() == Some(shape),
+                shape,
+            );
+        };
+        expect("H500(b1,V300(b2,b3))");
+
+        // Two blocks trade places and nothing else changes.
+        live.swap_blocks(session, &b1, &b3, call()).expect("swap");
+        expect("H500(b3,V300(b2,b1))");
+
+        // The border between the left part and the right part moves; any block of each side names it.
+        live.resize_split(session, Axis::Horizontal, &b3, &b1, 0.7, call())
+            .expect("resize");
+        expect("H700(b3,V300(b2,b1))");
+
+        // A block leaves its split and goes beside another: the split it left collapses.
+        live.move_block(
+            session,
+            &b1,
+            &b3,
+            Placement::even(Axis::Vertical, Side::Before),
+            call(),
+        )
+        .expect("move");
+        expect("H700(V500(b1,b3),b2)");
+
+        // A pair with no split of that direction between it is the server's own refusal.
+        let refused = live
+            .resize_split(session, Axis::Vertical, &b2, &b3, 0.5, call())
+            .unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::Protocol);
+        assert_eq!(refused.action, Some(ActionRequired::InvalidInput));
+
+        // A new window is one more tab with one shell, and the first tab keeps its shape.
+        let window = live.new_window(session, call()).expect("new window");
+        let world = world_until(
+            &watch,
+            |w| pane_of(w, &window.block).is_some(),
+            "the new window's terminal in the world",
+        );
+        let tabs: Vec<_> = world
+            .machines
+            .iter()
+            .flat_map(|m| &m.workspaces)
+            .flat_map(|w| &w.tabs)
+            .collect();
+        assert_eq!(tabs.len(), 2, "one tab per window");
+        assert_eq!(
+            shape_of(&world, &names, &b1).as_deref(),
+            Some("H700(V500(b1,b3),b2)")
+        );
+
+        drop(watch);
+        live.close();
     }
     assert_eq!(rex.shutdown(), Vec::<u32>::new(), "processes left behind");
 }
