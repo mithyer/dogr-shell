@@ -1,0 +1,416 @@
+//! The data of the terminal commands, with no backend: the key vocabulary, the requests, the answers and the
+//! envelope as JSON, and the terminal address. These are the shapes a script reads, so they are checked against
+//! written-out JSON and not only round-tripped.
+#![cfg(any(feature = "herdr", feature = "rex"))]
+
+use std::collections::BTreeMap;
+
+use dogr_shell::commands::{
+    BackendRef, Command, CommandName, ENVELOPE_SCHEMA, Envelope, Key, Reply, TerminalEntry,
+};
+use dogr_shell::live::{StartOptions, Terminal};
+use dogr_shell::{
+    Activity, ActivityState, BackendKind, ConnectionId, Error, ErrorKind, MachineId, Pane, PaneId,
+    ScopedMachineId, SizeOwner,
+};
+use serde_json::{Value, json};
+
+/// The pane every entry in these tests shows.
+fn pane() -> Pane {
+    let machine = ScopedMachineId::new(ConnectionId::new("c1"), MachineId::new("core-1"));
+    Pane {
+        id: PaneId::new(machine, "t1"),
+        name: Some("build".into()),
+        title: None,
+        cwd: Some("/w".into()),
+        program: None,
+        foreground: None,
+        activity: Activity {
+            state: ActivityState::Idle,
+            failed: false,
+            since: None,
+        },
+        size: None,
+        size_owner: SizeOwner::Unknown,
+        exited: None,
+        labels: BTreeMap::from([("a".to_owned(), "1".to_owned())]),
+    }
+}
+
+/// The terminal of [`pane`].
+fn terminal() -> Terminal {
+    Terminal::Herdr(pane().id)
+}
+
+/// Every command with an example, so that a test can go through all of them and a new command has to be added.
+fn every_command() -> Vec<Command> {
+    let mut options = StartOptions::new();
+    options.argv = vec!["pi".into(), "--fast".into()];
+    options.cwd = Some("/w".into());
+    options.labels = vec![("a".into(), "1".into())];
+    options.keep = true;
+    vec![
+        Command::Ls,
+        Command::Get {
+            terminal: terminal(),
+        },
+        Command::Run { options },
+        Command::Kill {
+            terminal: terminal(),
+        },
+        Command::Rm {
+            terminal: terminal(),
+        },
+        Command::Label {
+            terminal: terminal(),
+            labels: vec![("a".into(), "1".into()), ("b".into(), String::new())],
+        },
+        Command::Keep {
+            terminal: terminal(),
+            keep: false,
+        },
+        Command::Send {
+            terminal: terminal(),
+            text: "ls".into(),
+            submit: true,
+        },
+        Command::Keys {
+            terminal: terminal(),
+            keys: vec!["ctrl+c".parse().unwrap(), "enter".parse().unwrap()],
+        },
+        Command::Interrupt {
+            terminal: terminal(),
+        },
+    ]
+}
+
+/// The answer that goes with a command.
+///
+/// * `command` - the command.
+fn reply_to(command: &Command) -> Reply {
+    match command {
+        Command::Ls => Reply::Ls(vec![TerminalEntry::new(terminal(), pane())]),
+        Command::Get { .. } => Reply::Get(TerminalEntry::new(terminal(), pane())),
+        Command::Run { .. } => Reply::Run(terminal()),
+        Command::Kill { .. } => Reply::Kill,
+        Command::Rm { .. } => Reply::Rm,
+        Command::Label { .. } => Reply::Label,
+        Command::Keep { .. } => Reply::Keep,
+        Command::Send { .. } => Reply::Send,
+        Command::Keys { .. } => Reply::Keys,
+        Command::Interrupt { .. } => Reply::Interrupt,
+        _ => unreachable!("a new command needs an example here"),
+    }
+}
+
+/// The backend every envelope in these tests names.
+fn backend() -> BackendRef {
+    BackendRef {
+        kind: BackendKind::Herdr,
+        version: Some("9.9.9".into()),
+        transport: "unix-socket".into(),
+        connection: None,
+    }
+}
+
+/// A key is read leniently and written in one canonical form that reads back as the same key.
+// TEST:commands_model[keys_parse_and_print_in_one_canonical_form]
+#[test]
+fn keys_parse_and_print_in_one_canonical_form() {
+    let cases = [
+        ("ctrl+c", "ctrl+c"),
+        ("CTRL+C", "ctrl+c"),
+        ("shift+ctrl+alt+x", "ctrl+alt+shift+x"),
+        ("enter", "enter"),
+        ("return", "enter"),
+        ("escape", "esc"),
+        ("esc", "esc"),
+        ("pgup", "pageup"),
+        ("page_down", "pagedown"),
+        ("del", "delete"),
+        ("shift+f5", "shift+f5"),
+        ("f12", "f12"),
+        ("space", "space"),
+        ("7", "7"),
+        ("  up ", "up"),
+    ];
+    for (typed, canonical) in cases {
+        let key: Key = typed.parse().unwrap_or_else(|e| panic!("{typed}: {e:?}"));
+        assert_eq!(key.to_string(), canonical, "{typed}");
+        assert_eq!(canonical.parse::<Key>().unwrap(), key, "{typed}");
+        // In JSON a key is its text.
+        assert_eq!(serde_json::to_value(key).unwrap(), json!(canonical));
+        assert_eq!(
+            serde_json::from_value::<Key>(json!(canonical)).unwrap(),
+            key
+        );
+    }
+}
+
+/// A name outside the subset the two backends share is refused, never guessed.
+// TEST:commands_model[keys_outside_the_subset_are_refused]
+#[test]
+fn keys_outside_the_subset_are_refused() {
+    for bad in [
+        "",
+        "+",
+        "ctrl+",
+        "ctrl+ctrl+c",
+        "meta+c",
+        "f0",
+        "f13",
+        "f1x",
+        "[Slash]",
+        "ctrl+shift",
+        "é",
+        "cc",
+        "ctrl c",
+        "ctrl++c",
+        "alt+option",
+    ] {
+        let error = bad.parse::<Key>().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Protocol, "{bad:?}");
+        assert!(
+            serde_json::from_value::<Key>(json!(bad)).is_err(),
+            "{bad:?}"
+        );
+    }
+}
+
+/// A key becomes the event Rex's `block.event` takes: the W3C key name, the modifiers in Rex's order, and no text
+/// when control or alt is held.
+// TEST:commands_model[a_key_becomes_the_rex_key_event]
+#[test]
+fn a_key_becomes_the_rex_key_event() {
+    let event = |text: &str| text.parse::<Key>().unwrap().rex_event();
+    assert_eq!(
+        event("ctrl+c"),
+        json!({"key": "key_c", "mods": "ctrl", "consumed_mods": "", "text": "",
+               "unshifted_codepoint": 99, "composing": false, "action": "press"})
+    );
+    assert_eq!(
+        event("enter"),
+        json!({"key": "enter", "mods": "", "consumed_mods": "", "text": "\r",
+               "unshifted_codepoint": 13, "composing": false, "action": "press"})
+    );
+    // Rex lists shift, ctrl, alt in that order, whatever order the key was typed in.
+    assert_eq!(event("alt+ctrl+shift+left")["mods"], "shift+ctrl+alt");
+    assert_eq!(event("left")["key"], "arrow_left");
+    assert_eq!(event("pageup")["key"], "page_up");
+    assert_eq!(event("5")["key"], "digit_5");
+    assert_eq!(event("5")["text"], "5");
+    // Shift turns a letter into its capital, and says that shift was used up for it.
+    let capital = event("shift+a");
+    assert_eq!(capital["text"], "A");
+    assert_eq!(capital["consumed_mods"], "shift");
+    assert_eq!(event("f5")["key"], "f5");
+}
+
+/// Every name has a variant, the names are what JSON and the command line use, and only the commands that change
+/// something say so.
+// TEST:commands_model[every_command_has_a_name_and_one_variant_each]
+#[test]
+fn every_command_has_a_name_and_one_variant_each() {
+    let commands = every_command();
+    let names: Vec<CommandName> = commands.iter().map(Command::name).collect();
+    assert_eq!(names, CommandName::ALL);
+    let texts: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            "ls",
+            "get",
+            "run",
+            "kill",
+            "rm",
+            "label",
+            "keep",
+            "send",
+            "keys",
+            "interrupt"
+        ]
+    );
+    for command in &commands {
+        let value = serde_json::to_value(command).unwrap();
+        assert_eq!(value["command"], command.name().as_str());
+        assert_eq!(reply_to(command).name(), command.name());
+    }
+    let changing: Vec<&str> = names
+        .iter()
+        .filter(|n| n.changes())
+        .map(|n| n.as_str())
+        .collect();
+    assert_eq!(
+        changing,
+        [
+            "run",
+            "kill",
+            "rm",
+            "label",
+            "keep",
+            "send",
+            "keys",
+            "interrupt"
+        ]
+    );
+}
+
+/// A request is written as one object with the command name and its fields, and reads back as the same value.
+// TEST:commands_model[every_command_round_trips_through_json]
+#[test]
+fn every_command_round_trips_through_json() {
+    for command in every_command() {
+        let value = serde_json::to_value(&command).unwrap();
+        let back: Command = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(back, command, "{value}");
+        let reply = reply_to(&command);
+        let value = serde_json::to_value(&reply).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Reply>(value.clone()).unwrap(),
+            reply,
+            "{value}"
+        );
+    }
+    // The shapes a script writes by hand.
+    let send: Command = serde_json::from_value(json!({
+        "command": "send", "terminal": {"herdr": {"machine": {"connection": "c1", "machine": "core-1"},
+        "native": "t1"}}, "text": "hi"
+    }))
+    .unwrap();
+    // `submit` defaults to true.
+    assert!(matches!(send, Command::Send { submit: true, .. }));
+    let run: Command = serde_json::from_value(json!({"command": "run"})).unwrap();
+    assert_eq!(
+        run,
+        Command::Run {
+            options: StartOptions::new()
+        }
+    );
+    assert!(serde_json::from_value::<Command>(json!({"command": "fly"})).is_err());
+    assert!(serde_json::from_value::<Command>(json!({"command": "keys", "terminal": 1})).is_err());
+}
+
+/// A terminal has a JSON form that a script can pass back and a short text form for a command line.
+// TEST:commands_model[a_terminal_has_a_text_form_and_a_json_form]
+#[test]
+fn a_terminal_has_a_text_form_and_a_json_form() {
+    let herdr = terminal();
+    assert_eq!(herdr.to_string(), "herdr:t1");
+    let value = serde_json::to_value(&herdr).unwrap();
+    assert_eq!(
+        value,
+        json!({"herdr": {"machine": {"connection": "c1", "machine": "core-1"}, "native": "t1"}})
+    );
+    assert_eq!(serde_json::from_value::<Terminal>(value).unwrap(), herdr);
+    let rex = Terminal::Rex {
+        session: "session:1".into(),
+        block: "block:2".into(),
+    };
+    assert_eq!(rex.to_string(), "rex:session:1/block:2");
+    let value = serde_json::to_value(&rex).unwrap();
+    assert_eq!(
+        value,
+        json!({"rex": {"session": "session:1", "block": "block:2"}})
+    );
+    assert_eq!(serde_json::from_value::<Terminal>(value).unwrap(), rex);
+}
+
+/// Start options leave out what is not set, write labels as an object and read an empty object as no options.
+// TEST:commands_model[a_start_option_set_round_trips_through_json]
+#[test]
+fn a_start_option_set_round_trips_through_json() {
+    assert_eq!(
+        serde_json::to_value(StartOptions::new()).unwrap(),
+        json!({"keep": false})
+    );
+    let mut options = StartOptions::new();
+    options.argv = vec!["pi".into()];
+    options.cwd = Some("/w".into());
+    options.labels = vec![("b".into(), "2".into()), ("a".into(), "1".into())];
+    options.keep = true;
+    let value = serde_json::to_value(&options).unwrap();
+    assert_eq!(
+        value,
+        json!({"argv": ["pi"], "cwd": "/w", "labels": {"a": "1", "b": "2"}, "keep": true})
+    );
+    // An object has no order: the labels come back sorted by key.
+    let back: StartOptions = serde_json::from_value(value).unwrap();
+    options.labels.sort();
+    assert_eq!(back, options);
+    assert_eq!(
+        serde_json::from_value::<StartOptions>(json!({})).unwrap(),
+        StartOptions::new()
+    );
+}
+
+/// An entry shows the address both ways next to what the backend reports.
+// TEST:commands_model[a_terminal_entry_round_trips_through_json]
+#[test]
+fn a_terminal_entry_round_trips_through_json() {
+    let entry = TerminalEntry::new(terminal(), pane());
+    assert_eq!(entry.text, "herdr:t1");
+    let value = serde_json::to_value(&entry).unwrap();
+    assert_eq!(value["text"], "herdr:t1");
+    assert_eq!(value["address"], serde_json::to_value(terminal()).unwrap());
+    assert_eq!(value["pane"]["labels"], json!({"a": "1"}));
+    assert_eq!(
+        serde_json::from_value::<TerminalEntry>(value).unwrap(),
+        entry
+    );
+}
+
+/// An envelope names the backend and the command, carries `result` for an answer and `error` for a failure, and
+/// reads back as the same value. A command with nothing to return has no `result` key.
+// TEST:commands_model[an_envelope_round_trips_and_names_its_backend]
+#[test]
+fn an_envelope_round_trips_and_names_its_backend() {
+    let kill = Envelope::new(backend(), CommandName::Kill, Ok(Reply::Kill));
+    let value = serde_json::to_value(&kill).unwrap();
+    assert_eq!(
+        value,
+        json!({"schema": ENVELOPE_SCHEMA, "backend": {"kind": "herdr", "version": "9.9.9",
+               "transport": "unix-socket"}, "command": "kill", "ok": true})
+    );
+    assert!(kill.ok());
+    assert_eq!(serde_json::from_value::<Envelope>(value).unwrap(), kill);
+
+    let run = Envelope::new(backend(), CommandName::Run, Ok(Reply::Run(terminal())));
+    let value = serde_json::to_value(&run).unwrap();
+    assert_eq!(value["result"], serde_json::to_value(terminal()).unwrap());
+    assert_eq!(serde_json::from_value::<Envelope>(value).unwrap(), run);
+
+    for command in every_command() {
+        let envelope = Envelope::new(backend(), command.name(), Ok(reply_to(&command)));
+        let text = serde_json::to_string(&envelope).unwrap();
+        assert!(!text.contains('\n'), "an envelope is one line");
+        assert_eq!(
+            serde_json::from_str::<Envelope>(&text).unwrap(),
+            envelope,
+            "{text}"
+        );
+    }
+}
+
+/// A failed envelope has `ok: false` and the library's own error, and an unknown schema is not read.
+// TEST:commands_model[a_failed_envelope_carries_the_error]
+#[test]
+fn a_failed_envelope_carries_the_error() {
+    let error = Error::new(ErrorKind::Unsupported, "Rex has no `label` for terminals");
+    let envelope = Envelope::new(backend(), CommandName::Label, Err(error.clone()));
+    assert!(!envelope.ok());
+    let value = serde_json::to_value(&envelope).unwrap();
+    assert_eq!(value["ok"], false);
+    assert!(value.get("result").is_none());
+    assert_eq!(value["error"]["kind"], "unsupported");
+    assert_eq!(
+        serde_json::from_value::<Envelope>(value.clone()).unwrap(),
+        envelope
+    );
+
+    let mut other: Value = value.clone();
+    other["schema"] = json!("dogr-shell.cmd/9");
+    assert!(serde_json::from_value::<Envelope>(other).is_err());
+    let mut no_error = value;
+    no_error.as_object_mut().unwrap().remove("error");
+    assert!(serde_json::from_value::<Envelope>(no_error).is_err());
+}

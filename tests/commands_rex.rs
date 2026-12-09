@@ -1,0 +1,324 @@
+//! The terminal commands against a fake Rex server: what each command sends in Rex's words, what the answer looks
+//! like, and what is refused before anything is sent.
+//!
+//! Nothing here starts a real Rex, and every id and name is made up. The real server is checked by
+//! `commands_rex_live.rs`.
+#![cfg(all(unix, feature = "rex"))]
+
+mod rexcommon;
+
+use std::time::Duration;
+
+use dogr_shell::commands::{Command, CommandName, Key, KeyCode, Reply, Terminals};
+use dogr_shell::live::{StartOptions, Terminal};
+use dogr_shell::rex::RexLive;
+use dogr_shell::{
+    CallOptions, ConnectionId, ErrorKind, Limits, MachineId, PaneId, ScopedMachineId,
+};
+use rexcommon::{Answer, FakeRex, open_with};
+use serde_json::{Value, json};
+
+/// What `session.list_blocks` answers for `session:1`: the blocks it holds.
+type Blocks = std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>;
+
+/// A block entry as the view and the list carry it.
+///
+/// * `id` - the block's id.
+fn block(id: &str) -> Value {
+    json!({
+        "block_id": id, "label": id, "creator_name": "com.superlogical.terminal",
+        "flavor": "com.superlogical.terminal.shell", "host_id": "host-1"
+    })
+}
+
+/// A session view with one window that holds one block.
+///
+/// * `block_id` - the block.
+fn view(block_id: &str) -> Value {
+    json!({
+        "revision": 1, "session_id": "session:1", "label": "work",
+        "active_window_id": "window:1",
+        "windows": [{
+            "window_id": "window:1", "label": "window:1", "focused_block_id": block_id,
+            "layers": [{
+                "layer_id": "layer:1", "kind": "tiled", "bounds": [0, 0, 1, 1],
+                "layout": {"rect": [0, 0, 1, 1], "block_id": block_id},
+                "blocks": [block(block_id)]
+            }]
+        }]
+    })
+}
+
+/// Starts a fake server with one session, `session:1`, that holds one block, `block:l`, and opens a [`RexLive`].
+///
+/// Returns the connection's fake (to read what was sent), the shared block list of `session:1` (a test empties it
+/// to play a killed terminal) and the live connection.
+fn start() -> (FakeRex, Blocks, RexLive) {
+    let blocks: Blocks = std::sync::Arc::new(std::sync::Mutex::new(vec!["block:l"]));
+    let answers = blocks.clone();
+    let (connection, fake) = open_with(
+        move |method: &str, payload: &Value| match method {
+            "session.attach_all" => Answer::Ok(json!({"sessions": []})),
+            "session.list" => Answer::Ok(json!({"sessions": [
+                {"session_id": "session:1", "label": "work"}]})),
+            "session.view" => Answer::Ok(view("block:l")),
+            "session.list_blocks" => {
+                let held = answers.lock().unwrap();
+                let mut entries: Vec<Value> = held.iter().map(|id| block(id)).collect();
+                for entry in &mut entries {
+                    entry["placement"] = json!("placed");
+                }
+                // The session of the payload must be the one asked for.
+                assert_eq!(payload["session_id"], "session:1");
+                Answer::Ok(json!({ "blocks": entries }))
+            }
+            "session.create" => Answer::Ok(json!({
+                "session_id": "session:9", "initial_windows": [{"block_ids": ["block:9"]}]
+            })),
+            "com.superlogical.terminal.title" => Answer::Ok(json!({"title": "zsh"})),
+            "com.superlogical.terminal.pwd" => Answer::Ok(json!({"pwd": "/w"})),
+            "com.superlogical.terminal.process" => Answer::Ok(json!({"last_exit": null})),
+            "com.superlogical.terminal.program_status" => Answer::Ok(json!({"records": []})),
+            "com.superlogical.terminal.size" => {
+                Answer::Ok(json!({"columns": 80, "rows": 24, "owner": null, "desired": []}))
+            }
+            other => rexcommon::std_answer(other, payload),
+        },
+        Limits::default(),
+    );
+    (
+        fake,
+        blocks,
+        RexLive::new(connection, ConnectionId::new("c1")),
+    )
+}
+
+/// Calls that fail fast when the fake stays silent.
+fn quick() -> CallOptions {
+    CallOptions::with_timeout(Duration::from_secs(5))
+}
+
+/// The payloads of the calls to one method, in order.
+///
+/// * `fake` - the fake server.
+/// * `method` - the method name.
+fn sent(fake: &FakeRex, method: &str) -> Vec<Value> {
+    fake.requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _)| m == method)
+        .map(|(_, p)| p.clone())
+        .collect()
+}
+
+/// The terminal `block:l` of `session:1`.
+fn terminal(live: &RexLive) -> Terminal {
+    live.terminal("rex:session:1/block:l").unwrap()
+}
+
+/// A Rex address is `<session>/<block>`; another backend's address and malformed text are refused.
+// TEST:commands_rex[a_terminal_address_is_read_from_text]
+#[test]
+fn a_terminal_address_is_read_from_text() {
+    let (_fake, _blocks, live) = start();
+    let expected = Terminal::Rex {
+        session: "session:1".into(),
+        block: "block:l".into(),
+    };
+    assert_eq!(live.terminal("rex:session:1/block:l").unwrap(), expected);
+    assert_eq!(live.terminal("session:1/block:l").unwrap(), expected);
+    assert_eq!(expected.to_string(), "rex:session:1/block:l");
+    for bad in [
+        "",
+        "rex:",
+        "rex:session:1",
+        "rex:/block:l",
+        "rex:session:1/",
+        "herdr:t1",
+        "herdr:box/t1",
+        "t1",
+        "a/b/c",
+        "a/b c",
+    ] {
+        let error = live.terminal(bad).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Protocol, "{bad:?}");
+    }
+}
+
+/// Every supported command goes through `execute` and arrives as Rex's own calls; the answers name the command.
+// TEST:commands_rex[every_command_is_answered_by_a_fake_rex]
+#[test]
+fn every_command_is_answered_by_a_fake_rex() {
+    let (fake, blocks, live) = start();
+    let t = terminal(&live);
+    let run = |command: Command| live.execute(&command, quick()).unwrap();
+
+    let Reply::Ls(entries) = run(Command::Ls) else {
+        panic!("not a list")
+    };
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].text, "rex:session:1/block:l");
+    assert_eq!(entries[0].address, t);
+    let Reply::Get(entry) = run(Command::Get {
+        terminal: t.clone(),
+    }) else {
+        panic!("not an entry")
+    };
+    assert_eq!(entry.pane.id.0.native, "block:l");
+
+    let Reply::Run(started) = run(Command::Run {
+        options: StartOptions::new(),
+    }) else {
+        panic!("not a terminal")
+    };
+    assert_eq!(started.to_string(), "rex:session:9/block:9");
+
+    // A paste, then Enter.
+    assert_eq!(
+        run(Command::Send {
+            terminal: t.clone(),
+            text: "ls -l".into(),
+            submit: true
+        }),
+        Reply::Send
+    );
+    let events = sent(&fake, "block.event");
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[0],
+        json!({"session_id": "session:1", "block_id": "block:l",
+               "event": {"type": "paste", "payload": {"text": "ls -l"}}})
+    );
+    assert_eq!(events[1]["event"]["type"], "key");
+    assert_eq!(
+        events[1]["event"]["payload"],
+        Key::plain(KeyCode::Enter).rex_event()
+    );
+
+    // One key event per key, in order.
+    let keys = vec![
+        "ctrl+c".parse::<Key>().unwrap(),
+        "shift+left".parse().unwrap(),
+    ];
+    assert_eq!(
+        run(Command::Keys {
+            terminal: t.clone(),
+            keys
+        }),
+        Reply::Keys
+    );
+    let events = sent(&fake, "block.event");
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[2]["event"]["payload"]["key"], "key_c");
+    assert_eq!(events[2]["event"]["payload"]["mods"], "ctrl");
+    assert_eq!(events[3]["event"]["payload"]["key"], "arrow_left");
+    assert_eq!(events[3]["event"]["payload"]["mods"], "shift");
+
+    // `kill` closes the block and nothing else.
+    assert_eq!(
+        run(Command::Kill {
+            terminal: t.clone()
+        }),
+        Reply::Kill
+    );
+    assert_eq!(
+        sent(&fake, "block.close"),
+        [json!({"session_id": "session:1", "block_id": "block:l"})]
+    );
+    assert!(sent(&fake, "session.destroy").is_empty());
+
+    // `rm` removes what is left: the session, once it holds nothing.
+    blocks.lock().unwrap().clear();
+    assert_eq!(run(Command::Rm { terminal: t }), Reply::Rm);
+    assert_eq!(
+        sent(&fake, "session.destroy"),
+        [json!({"session_id": "session:1"})]
+    );
+}
+
+/// `rm` never ends a session that still holds a terminal: not the terminal asked about, and not a neighbor.
+// TEST:commands_rex[rm_refuses_a_session_that_still_holds_terminals]
+#[test]
+fn rm_refuses_a_session_that_still_holds_terminals() {
+    let (fake, blocks, live) = start();
+    let t = terminal(&live);
+    // The terminal itself still runs.
+    let error = live.rm(&t, quick()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    // It is gone, but another one is in the session.
+    *blocks.lock().unwrap() = vec!["block:other"];
+    let error = live.rm(&t, quick()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    assert!(sent(&fake, "session.destroy").is_empty());
+}
+
+/// Rex has no labels, no keep setting and no smart interrupt: the commands say so and send nothing.
+// TEST:commands_rex[label_keep_and_interrupt_are_unsupported]
+#[test]
+fn label_keep_and_interrupt_are_unsupported() {
+    let (fake, _blocks, live) = start();
+    let t = terminal(&live);
+    for command in [
+        CommandName::Label,
+        CommandName::Keep,
+        CommandName::Interrupt,
+    ] {
+        assert!(!live.supports(command), "{command}");
+    }
+    for command in [
+        CommandName::Ls,
+        CommandName::Run,
+        CommandName::Kill,
+        CommandName::Send,
+        CommandName::Keys,
+    ] {
+        assert!(live.supports(command), "{command}");
+    }
+    let calls = [
+        Command::Label {
+            terminal: t.clone(),
+            labels: vec![("a".into(), "1".into())],
+        },
+        Command::Keep {
+            terminal: t.clone(),
+            keep: true,
+        },
+        Command::Interrupt { terminal: t },
+    ];
+    for command in calls {
+        let error = live.execute(&command, quick()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+    }
+    assert!(sent(&fake, "block.event").is_empty());
+}
+
+/// A send without Enter pastes and presses nothing else; an empty key list and a terminal of herdr-core are
+/// refused before the wire.
+// TEST:commands_rex[send_without_submit_sends_only_the_paste, a_keys_command_without_keys_is_refused]
+#[test]
+fn small_refusals_and_the_paste_alone() {
+    let (fake, _blocks, live) = start();
+    let t = terminal(&live);
+    live.send(&t, "abc", false, quick()).unwrap();
+    let events = sent(&fake, "block.event");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event"]["type"], "paste");
+
+    let error = live.keys(&t, &[], quick()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Protocol);
+
+    let herdr = Terminal::Herdr(PaneId::new(
+        ScopedMachineId::new(ConnectionId::new("c1"), MachineId::new("core-1")),
+        "t1",
+    ));
+    for result in [
+        live.kill(&herdr, quick()),
+        live.rm(&herdr, quick()),
+        live.send(&herdr, "x", true, quick()),
+        live.keys(&herdr, &[Key::plain(KeyCode::Enter)], quick()),
+    ] {
+        assert_eq!(result.unwrap_err().kind, ErrorKind::Unsupported);
+    }
+    assert_eq!(sent(&fake, "block.event").len(), 1, "nothing else was sent");
+}
