@@ -12,5 +12,7 @@ pub mod live;
 pub mod probe;
 pub mod render;
 pub mod saved;
+#[cfg(unix)]
+pub mod scratch;
 pub mod source;
 pub mod term;

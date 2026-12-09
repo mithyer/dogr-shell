@@ -229,6 +229,12 @@ enum Command {
     Interrupt(Aim),
     /// Save a connection under a name, choose the current one, list or forget them.
     Use(UseArgs),
+    /// Start, list and stop scratch backends that are not yours, to try the commands that change terminals on.
+    Scratch {
+        /// What to do.
+        #[command(subcommand)]
+        command: ScratchCommand,
+    },
     /// Measure a backend, or compare two measurements.
     Bench {
         /// What to do.
@@ -388,6 +394,40 @@ struct UseArgs {
     /// Forget the named connection.
     #[arg(long)]
     forget: bool,
+}
+
+/// The commands of `scratch`.
+#[derive(Subcommand, Debug)]
+enum ScratchCommand {
+    /// Start a scratch backend of its own that stays until `scratch stop` (its folder is /tmp/dgr-s<pid>-<kind>).
+    Start(ScratchStart),
+    /// Stop a kept scratch backend and remove its folder. Names the instance when more than one is kept.
+    Stop {
+        /// The instance, as `scratch list` shows it; without it the only kept instance is stopped.
+        id: Option<String>,
+    },
+    /// List the kept scratch backends.
+    List,
+}
+
+/// The arguments of `scratch start`.
+#[derive(clap::Args, Debug)]
+struct ScratchStart {
+    /// The backend to start.
+    #[arg(value_enum)]
+    backend: BackendChoice,
+
+    /// The `hc` program for a scratch herdr-core (else the environment variable DOGR_SHELL_HC).
+    #[arg(long, value_name = "PATH")]
+    hc: Option<PathBuf>,
+
+    /// The Rex server program for a scratch Rex (else the environment variable DOGR_SHELL_REX).
+    #[arg(long, value_name = "PATH")]
+    rex_program: Option<PathBuf>,
+
+    /// Save a connection of this name to the instance (changes allowed) and make it the current one.
+    #[arg(long = "use", value_name = "NAME")]
+    use_name: Option<String>,
 }
 
 /// The commands of `bench`.
@@ -648,6 +688,9 @@ fn run(cli: &Cli, out: &mut impl Write, is_terminal: bool) -> Result<(), Error> 
     if let Command::Use(args) = &cli.command {
         return run_use(cli, args, out, is_terminal);
     }
+    if let Command::Scratch { command } = &cli.command {
+        return run_scratch(cli, command, out, is_terminal);
+    }
     if let Some((request, force)) = cli.command.request() {
         return run_terminal(cli, &request, force, out, is_terminal);
     }
@@ -869,6 +912,96 @@ fn run_use(
     } else {
         write!(out, "{}", render::connections_table(&saved, cli.redact)).map_err(write_error)
     }
+}
+
+/// Runs a `scratch` command.
+///
+/// * `cli` - the parsed command line (a source flag makes no sense here and is refused).
+/// * `command` - the scratch command.
+/// * `out` - where to write.
+/// * `is_terminal` - whether `out` is a terminal; decides between a table and JSON.
+///
+/// Returns an error when the request is wrong, a program is missing or an instance would not start or stop; a stop that
+/// leaves a process behind prints the answer and then fails.
+// TEST:cli_scratch[scratch_commands_ask_for_what_they_need], live_scratch[a_kept_core_outlives_its_starter_and_is_stopped_by_name]
+#[cfg(unix)]
+fn run_scratch(
+    cli: &Cli,
+    command: &ScratchCommand,
+    out: &mut impl Write,
+    is_terminal: bool,
+) -> Result<(), Error> {
+    use dogr_shell_cli::scratch;
+    if cli.socket.is_some() || cli.rex.is_some() || cli.stub.is_some() || cli.fixture.is_some() {
+        return Err(source_error(
+            "scratch makes its own backend: it takes no --socket, --rex, --stub or --fixture",
+        ));
+    }
+    let human = is_terminal && !cli.json;
+    match command {
+        ScratchCommand::Start(args) => {
+            // The saved file is only needed (and only an error when missing) with `--use`.
+            let dir = match &args.use_name {
+                Some(_) => Some(saved::config_dir()?),
+                None => None,
+            };
+            let started = scratch::start(
+                args.backend,
+                args.hc.as_deref(),
+                args.rex_program.as_deref(),
+                args.use_name.as_deref(),
+                dir.as_deref(),
+            )?;
+            if human {
+                write!(out, "{}", scratch::started_table(&started)).map_err(write_error)
+            } else {
+                write_json(out, &scratch::started_value(&started), false).map_err(write_error)
+            }
+        }
+        ScratchCommand::List => {
+            let instances = scratch::list();
+            if human {
+                write!(out, "{}", scratch::list_table(&instances)).map_err(write_error)
+            } else {
+                write_json(out, &scratch::list_value(&instances), false).map_err(write_error)
+            }
+        }
+        ScratchCommand::Stop { id } => {
+            let stopped = scratch::stop(id.as_deref(), saved::config_dir().ok().as_deref())?;
+            let shown = if human {
+                write!(out, "{}", scratch::stopped_table(&stopped)).map_err(write_error)
+            } else {
+                write_json(out, &scratch::stopped_value(&stopped), false).map_err(write_error)
+            };
+            shown?;
+            if stopped.left.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::new(
+                    ErrorKind::Transport,
+                    format!(
+                        "{} is stopped but {} process(es) of it are still running",
+                        stopped.kept.id,
+                        stopped.left.len()
+                    ),
+                ))
+            }
+        }
+    }
+}
+
+/// Scratch backends are made of Unix processes and sockets.
+#[cfg(not(unix))]
+fn run_scratch(
+    _cli: &Cli,
+    _command: &ScratchCommand,
+    _out: &mut impl Write,
+    _is_terminal: bool,
+) -> Result<(), Error> {
+    Err(Error::new(
+        ErrorKind::Unsupported,
+        "scratch backends need a Unix system",
+    ))
 }
 
 /// Runs a `bench` command.
