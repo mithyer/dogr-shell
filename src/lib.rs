@@ -22,6 +22,9 @@ pub mod fixture;
 #[cfg(feature = "herdr")]
 pub mod herdr;
 pub mod limits;
+// The calls both adapters share (show, start, attach, stop, close); a build without any has no caller.
+#[cfg(any(feature = "herdr", feature = "rex"))]
+pub mod live;
 pub mod model;
 // The writer queue and the bounded join serve the backend adapters; a build without any has no caller.
 #[cfg(any(feature = "herdr", feature = "rex"))]

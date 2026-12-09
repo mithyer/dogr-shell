@@ -11,12 +11,14 @@ pub mod connection;
 pub mod errors;
 pub(crate) mod events;
 pub mod frame;
+mod live;
 pub(crate) mod mapping;
 mod services;
 pub mod watch;
 
 pub use channel::{AckMode, Channel, ChannelConfig, ChannelEnd, ChannelHandle, ChannelItem};
 pub use connection::{CloseReason, CloseReport, Connection, ConnectionState, OpenOptions};
+pub use live::HerdrLive;
 pub use watch::{
     DocumentSnapshot, SourceKind, SourceStatus, Watch, WatchConfig, WatchState, WatchStatus,
     WatchedDocument,

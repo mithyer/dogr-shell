@@ -15,7 +15,7 @@ use dogr_shell::{
 };
 
 use super::record::{Loss, Sample, entropy_hex};
-use crate::live::{Live, Terminal};
+use crate::live::{self, Live, Terminal};
 use crate::probe;
 
 /// How long one sample may wait for what it measures. A sample that waits this long is censored.
@@ -228,7 +228,8 @@ pub struct Case<'a> {
 impl Drop for Case<'_> {
     /// Ends the terminal, whatever happened to the run.
     fn drop(&mut self) {
-        self.live.stop_terminal(&self.terminal);
+        // The terminal may be gone already; there is nobody to tell.
+        let _ = self.live.stop(&self.terminal, live::call());
     }
 }
 
@@ -254,7 +255,7 @@ impl<'a> Case<'a> {
                 "the probe program's path must not contain a quote or a line break",
             ));
         }
-        let terminal = live.start_shell(grid)?;
+        let terminal = live::start_shell(live, grid)?;
         let case = Case {
             live,
             terminal,
@@ -309,6 +310,7 @@ impl<'a> Case<'a> {
                 ack: AckMode::OnTake,
                 ..AttachOptions::default()
             },
+            live::call(),
         )
     }
 
