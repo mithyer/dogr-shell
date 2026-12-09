@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::error::Error;
 use crate::live::{StartOptions, Terminal};
-use crate::model::{BackendKind, Pane};
+use crate::model::{BackendKind, Pane, Redactor};
 
 use super::key::Key;
 
@@ -197,6 +197,36 @@ pub struct TerminalEntry {
 }
 
 impl TerminalEntry {
+    /// Copies a list of entries with every personal text replaced by a placeholder, so the output can be shared.
+    ///
+    /// The pane is redacted as [`crate::model::World::redacted`] does it. The address becomes a placeholder too, because
+    /// a herdr-core address can carry the name of a machine; the same terminal gets the same placeholder in the
+    /// address and in the pane, and the text form is made again from the redacted address. A redacted address names no
+    /// real terminal, so it is for reading only.
+    ///
+    /// * `entries` - the entries to copy; one call numbers the placeholders across the whole list.
+    ///
+    /// Returns the redacted copies in the same order.
+    // TEST:commands_model[redacting_terminal_entries_hides_the_addresses]
+    pub fn redact_all(entries: &[TerminalEntry]) -> Vec<TerminalEntry> {
+        let mut redactor = Redactor::default();
+        entries
+            .iter()
+            .map(|entry| {
+                let pane = redactor.pane(&entry.pane);
+                let address = match &entry.address {
+                    // The pane id was replaced as a whole value, so the address is that same id.
+                    Terminal::Herdr(_) => Terminal::Herdr(pane.id.clone()),
+                    Terminal::Rex { session, block } => Terminal::Rex {
+                        session: redactor.id("session", session.clone()),
+                        block: redactor.id("block", format!("{session}/{block}")),
+                    },
+                };
+                TerminalEntry::new(address, pane)
+            })
+            .collect()
+    }
+
     /// Makes an entry; the text form is derived from the address.
     ///
     /// * `address` - the terminal's address.

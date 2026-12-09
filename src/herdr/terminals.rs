@@ -9,7 +9,7 @@ use crate::cancel::CallOptions;
 use crate::commands::{CommandName, Key, TerminalEntry, Terminals, first_world, foreign};
 use crate::error::Error;
 use crate::live::Terminal;
-use crate::model::{MachineId, PaneId, ScopedMachineId};
+use crate::model::{BackendInfo, MachineId, PaneId, ScopedMachineId};
 
 use super::live::HerdrLive;
 use super::services::{invalid, label_object, require, with_default};
@@ -65,6 +65,10 @@ impl HerdrLive {
 }
 
 impl Terminals for HerdrLive {
+    fn info(&self) -> BackendInfo {
+        self.connection().info()
+    }
+
     fn supports(&self, command: CommandName) -> bool {
         let method = match command {
             // Both read the world, which every core can give.

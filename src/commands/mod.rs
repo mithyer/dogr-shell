@@ -14,7 +14,7 @@ mod key;
 use crate::cancel::CallOptions;
 use crate::error::{Error, ErrorKind};
 use crate::live::{DEFAULT_CALL, Live, StartOptions, Terminal};
-use crate::model::World;
+use crate::model::{BackendInfo, World};
 use crate::watch::{WatchState, WorldWatch};
 
 pub use command::{
@@ -60,8 +60,12 @@ pub(crate) fn foreign(what: &str) -> Error {
 /// `OutcomeUnknown` and never a retry. A method that is not supported answers `Unsupported` without sending
 /// anything; [`Terminals::supports`] tells it beforehand.
 // TEST:commands_herdr[every_command_is_answered_by_the_fake_core]
-// TEST:commands_rex[every_command_is_answered_by_a_scratch_rex]
+// TEST:commands_rex[every_command_is_answered_by_a_fake_rex]
 pub trait Terminals: Live {
+    /// What the backend is, as read during the handshake: the kind, its version and its protocol line. The command
+    /// line puts it in every envelope, so a script can tell which backend answered.
+    fn info(&self) -> BackendInfo;
+
     /// Tells whether the backend can do a command at all (without looking at its arguments).
     ///
     /// * `command` - the command.

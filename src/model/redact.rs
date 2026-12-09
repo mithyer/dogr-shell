@@ -38,7 +38,7 @@ impl World {
 
 /// The state of one redaction: which text got which placeholder.
 #[derive(Default)]
-struct Redactor {
+pub(crate) struct Redactor {
     /// Placeholder for each `(category prefix, text)` pair.
     texts: HashMap<(&'static str, String), String>,
     /// How many placeholders each category prefix has handed out.
@@ -68,7 +68,7 @@ impl Redactor {
     }
 
     /// Returns the placeholder for a whole id. The id is keyed by its debug form, which includes every part.
-    fn id(&mut self, kind: &'static str, key: String) -> String {
+    pub(crate) fn id(&mut self, kind: &'static str, key: String) -> String {
         if let Some(found) = self.ids.get(&(kind, key.clone())) {
             return found.clone();
         }
@@ -176,7 +176,7 @@ impl Redactor {
     }
 
     /// Redacts one pane. Program names and process names stay: they are what agents and the shell report.
-    fn pane(&mut self, p: &Pane) -> Pane {
+    pub(crate) fn pane(&mut self, p: &Pane) -> Pane {
         Pane {
             id: self.pane_id(&p.id),
             name: p.name.as_deref().map(|n| self.text("name", n)),

@@ -359,6 +359,52 @@ fn a_terminal_entry_round_trips_through_json() {
     );
 }
 
+/// Redacted entries keep no name, folder, label value or real id; the same terminal has the same placeholder in the
+/// address, the text and the pane, and a second call numbers them the same way. A Rex address is replaced as well.
+// TEST:commands_model[redacting_terminal_entries_hides_the_addresses]
+#[test]
+fn redacting_terminal_entries_hides_the_addresses() {
+    let herdr = TerminalEntry::new(terminal(), pane());
+    let mut second_pane = pane();
+    second_pane.id = PaneId::new(second_pane.id.0.machine.clone(), "box/t2");
+    second_pane.name = Some("deploy".into());
+    let rex = TerminalEntry::new(
+        Terminal::Rex {
+            session: "11111111-aaaa".into(),
+            block: "22222222-bbbb".into(),
+        },
+        second_pane,
+    );
+    let entries = vec![herdr, rex];
+    let redacted = TerminalEntry::redact_all(&entries);
+    assert_eq!(redacted.len(), 2);
+    let text = serde_json::to_string(&redacted).unwrap();
+    for secret in [
+        "build",
+        "deploy",
+        "\"/w\"",
+        "core-1",
+        "t1",
+        "box/t2",
+        "11111111-aaaa",
+        "22222222-bbbb",
+    ] {
+        assert!(!text.contains(secret), "{secret} is still there: {text}");
+    }
+    // The address, its text and the pane id say the same thing.
+    let Terminal::Herdr(address) = &redacted[0].address else {
+        panic!("a herdr address stays a herdr address");
+    };
+    assert_eq!(address, &redacted[0].pane.id);
+    assert_eq!(redacted[0].text, redacted[0].address.to_string());
+    assert!(matches!(redacted[1].address, Terminal::Rex { .. }));
+    assert_eq!(redacted[1].text, redacted[1].address.to_string());
+    // Placeholders are numbered by first appearance, so the same list always gives the same output.
+    assert_eq!(redacted, TerminalEntry::redact_all(&entries));
+    // The inputs are untouched.
+    assert_eq!(entries[0].pane.name.as_deref(), Some("build"));
+}
+
 /// An envelope names the backend and the command, carries `result` for an answer and `error` for a failure, and
 /// reads back as the same value. A command with nothing to return has no `result` key.
 // TEST:commands_model[an_envelope_round_trips_and_names_its_backend]

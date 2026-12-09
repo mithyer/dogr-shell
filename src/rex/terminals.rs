@@ -10,6 +10,7 @@ use crate::cancel::CallOptions;
 use crate::commands::{CommandName, Key, KeyCode, TerminalEntry, Terminals, first_world, foreign};
 use crate::error::{ActionRequired, Error, ErrorKind};
 use crate::live::Terminal;
+use crate::model::BackendInfo;
 
 use super::live::RexLive;
 
@@ -78,6 +79,10 @@ impl RexLive {
 }
 
 impl Terminals for RexLive {
+    fn info(&self) -> BackendInfo {
+        self.connection().info()
+    }
+
     fn supports(&self, command: CommandName) -> bool {
         !matches!(
             command,

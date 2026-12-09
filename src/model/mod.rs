@@ -11,6 +11,7 @@ mod world;
 
 pub use capability::{BackendInfo, BackendKind, Capability, CapabilityScope, ScopedCapability};
 pub use ids::{ConnectionId, MachineId, ObjectId, PaneId, ScopedMachineId, TabId, WorkspaceId};
+pub(crate) use redact::Redactor;
 pub use validate::ValidationProblem;
 pub use world::{
     Activity, ActivityState, Axis, Bounds, Exit, Foreground, Layer, LayerKind, Layout, LayoutNode,
