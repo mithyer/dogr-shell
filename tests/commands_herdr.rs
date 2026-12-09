@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use common::{FakeCore, connect, std_hello};
-use dogr_shell::commands::{Command, CommandName, Key, Reply, Terminals};
+use dogr_shell::commands::{Command, CommandName, Key, ReadKind, ReadScope, Reply, Terminals};
 use dogr_shell::herdr::HerdrLive;
 use dogr_shell::herdr::frame::{self, kind};
 use dogr_shell::live::{Route, StartOptions, Terminal};
@@ -72,6 +72,7 @@ fn hello(without: &[&str]) -> Value {
         "terminal.send",
         "terminal.keys",
         "terminal.interrupt",
+        "terminal.read",
     ] {
         methods.push(json!(extra));
     }
@@ -108,7 +109,7 @@ fn serve(core: &mut FakeCore, hello: Value, calls: &Mutex<Vec<(String, Value)>>)
         let id = message["id"].as_u64().unwrap();
         let method = message["method"].as_str().unwrap().to_owned();
         let params = message["params"].clone();
-        calls.lock().unwrap().push((method.clone(), params));
+        calls.lock().unwrap().push((method.clone(), params.clone()));
         let result = match method.as_str() {
             "events.subscribe" => {
                 subscriptions += 1;
@@ -122,6 +123,16 @@ fn serve(core: &mut FakeCore, hello: Value, calls: &Mutex<Vec<(String, Value)>>)
             "terminal.keys" => json!({"turn": 2}),
             "terminal.interrupt" => json!({"outcome": "stopped", "key": "ctrl+c"}),
             "terminal.rm" => json!({"removed": "t1"}),
+            // The text depends on how much history is asked for, so a test can tell the two answers apart.
+            "terminal.read" if params["lines"] == 0 => {
+                json!({"text": "screen", "complete": true, "how": "screen"})
+            }
+            "terminal.read" if params["lines"] == 999 => {
+                json!({"text": "busy", "complete": false, "how": "screen", "why": "working"})
+            }
+            "terminal.read" => {
+                json!({"text": "history\nscreen", "complete": true, "how": "history"})
+            }
             _ => json!({}),
         };
         let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
@@ -262,8 +273,64 @@ fn every_command_is_answered_by_the_fake_core() {
         [json!({"terminal": "t1", "keys": ["ctrl+c", "shift+left"]})]
     );
 
-    assert_eq!(run(Command::Interrupt { terminal: t }), Reply::Interrupt);
+    assert_eq!(
+        run(Command::Interrupt {
+            terminal: t.clone()
+        }),
+        Reply::Interrupt
+    );
     assert_eq!(rig.of("terminal.interrupt"), [json!({"terminal": "t1"})]);
+
+    let Reply::Read(read) = run(Command::Read {
+        terminal: t,
+        scope: ReadScope::Default,
+    }) else {
+        panic!("not a text")
+    };
+    assert_eq!(
+        (read.text.as_str(), read.kind),
+        ("screen", ReadKind::Screen)
+    );
+    assert_eq!(
+        rig.of("terminal.read"),
+        [json!({"terminal": "t1", "lines": 0})]
+    );
+}
+
+/// `read` asks the core for the screen or for a number of history lines, says what it got, and refuses the Rex way
+/// (the whole scrollback) without a call.
+// TEST:commands_herdr[read_asks_for_lines_and_refuses_the_whole_scrollback]
+#[test]
+fn read_asks_for_lines_and_refuses_the_whole_scrollback() {
+    let (rig, live) = start(hello(&[]));
+    let t = t1(&live);
+    let history = live.read(&t, ReadScope::Lines(30), quick()).unwrap();
+    assert_eq!(history.text, "history\nscreen");
+    assert_eq!(history.kind, ReadKind::History);
+    assert!(history.complete && history.note.is_none());
+    // A screen the core could not scroll comes back incomplete, with the core's reason.
+    let busy = live.read(&t, ReadScope::Lines(999), quick()).unwrap();
+    assert_eq!(busy.kind, ReadKind::Screen);
+    assert!(!busy.complete);
+    assert_eq!(busy.note.as_deref(), Some("working"));
+    assert_eq!(
+        rig.of("terminal.read"),
+        [
+            json!({"terminal": "t1", "lines": 30}),
+            json!({"terminal": "t1", "lines": 999})
+        ]
+    );
+    // The whole scrollback is not something this core can give; nothing goes on the wire.
+    let error = live.read(&t, ReadScope::All, quick()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert_eq!(rig.of("terminal.read").len(), 2);
+    // A core without the method answers `Unsupported` too.
+    let (_rig, old) = start(hello(&["terminal.read"]));
+    assert!(!old.supports(CommandName::Read));
+    let error = old
+        .read(&t1(&old), ReadScope::Default, quick())
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
 }
 
 /// A core that does not list a method answers `Unsupported` and nothing goes on the wire.

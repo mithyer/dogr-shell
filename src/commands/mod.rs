@@ -10,6 +10,7 @@
 
 mod command;
 mod key;
+mod read;
 
 use crate::cancel::CallOptions;
 use crate::error::{Error, ErrorKind};
@@ -21,6 +22,7 @@ pub use command::{
     BackendRef, Command, CommandName, ENVELOPE_SCHEMA, Envelope, Reply, TerminalEntry,
 };
 pub use key::{Key, KeyCode};
+pub use read::{ReadKind, ReadOutput, ReadScope};
 
 /// Reads the first world of a watch, for a command that only needs one look.
 ///
@@ -215,6 +217,30 @@ pub trait Terminals: Live {
     /// `OutcomeUnknown`.
     fn interrupt(&self, terminal: &Terminal, call: CallOptions) -> Result<(), Error>;
 
+    /// Reads the text of a terminal, the screen and, as the backend allows, its history.
+    ///
+    /// The backends give different amounts and this call does not hide it (design D32 (1)): herdr-core reads the
+    /// screen and a number of history lines above it, Rex gives the whole scrollback. A scope the backend cannot
+    /// honor is `Unsupported` and nothing is read.
+    ///
+    /// # Parameters
+    /// - `terminal`: the terminal.
+    /// - `scope`: what to read; [`ReadScope::Default`] is the backend's own default.
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// The text and what was really read.
+    ///
+    /// # Errors
+    /// `Unsupported` for a scope the backend cannot give or a terminal of the other backend, `NotFound`,
+    /// `Transport`, `Timeout`, `LimitExceeded` (Rex: the text is larger than the library accepts).
+    fn read(
+        &self,
+        terminal: &Terminal,
+        scope: ReadScope,
+        call: CallOptions,
+    ) -> Result<ReadOutput, Error>;
+
     /// Runs a command given as data: the one place where a [`Command`] becomes a method call.
     ///
     /// # Parameters
@@ -274,6 +300,7 @@ pub trait Terminals: Live {
                 self.interrupt(terminal, call)?;
                 Reply::Interrupt
             }
+            Command::Read { terminal, scope } => Reply::Read(self.read(terminal, *scope, call)?),
         })
     }
 }

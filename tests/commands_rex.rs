@@ -9,7 +9,9 @@ mod rexcommon;
 
 use std::time::Duration;
 
-use dogr_shell::commands::{Command, CommandName, Key, KeyCode, Reply, Terminals};
+use dogr_shell::commands::{
+    Command, CommandName, Key, KeyCode, ReadKind, ReadScope, Reply, Terminals,
+};
 use dogr_shell::live::{StartOptions, Terminal};
 use dogr_shell::rex::RexLive;
 use dogr_shell::{
@@ -75,6 +77,24 @@ fn start() -> (FakeRex, Blocks, RexLive) {
             "session.create" => Answer::Ok(json!({
                 "session_id": "session:9", "initial_windows": [{"block_ids": ["block:9"]}]
             })),
+            // The text of a terminal. The block named `block:long` answers in three parts and `block:stuck` stops
+            // after the first, so a test can tell the reading loop from a single answer.
+            "com.superlogical.terminal.format" => Answer::Ok(match payload["block_id"].as_str() {
+                Some("block:long" | "block:stuck") => {
+                    json!({"content": "AAAA", "id": 7, "eof": false})
+                }
+                _ => json!({"content": "one\ntwo", "eof": true}),
+            }),
+            "com.superlogical.terminal.blob_read" => Answer::Ok(
+                match (
+                    payload["block_id"].as_str(),
+                    payload["args"]["offset"].as_u64(),
+                ) {
+                    (Some("block:stuck"), _) => json!({"data": "", "eof": false}),
+                    (_, Some(4)) => json!({"data": "BBBB", "eof": false}),
+                    _ => json!({"data": "CC", "eof": true}),
+                },
+            ),
             "com.superlogical.terminal.title" => Answer::Ok(json!({"title": "zsh"})),
             "com.superlogical.terminal.pwd" => Answer::Ok(json!({"pwd": "/w"})),
             "com.superlogical.terminal.process" => Answer::Ok(json!({"last_exit": null})),
@@ -235,6 +255,84 @@ fn every_command_is_answered_by_a_fake_rex() {
         sent(&fake, "session.destroy"),
         [json!({"session_id": "session:1"})]
     );
+}
+
+/// `read` asks for the text once, in the words Rex knows, and gives the whole scrollback.
+// TEST:commands_rex[read_gives_the_text_of_one_answer]
+#[test]
+fn read_gives_the_text_of_one_answer() {
+    let (fake, _blocks, live) = start();
+    let t = terminal(&live);
+    for scope in [ReadScope::Default, ReadScope::All] {
+        let Reply::Read(read) = live
+            .execute(
+                &Command::Read {
+                    terminal: t.clone(),
+                    scope,
+                },
+                quick(),
+            )
+            .unwrap()
+        else {
+            panic!("not a text")
+        };
+        assert_eq!(read.text, "one\ntwo");
+        assert_eq!(read.kind, ReadKind::All);
+        assert!(read.complete && read.note.is_none());
+    }
+    let asked = sent(&fake, "com.superlogical.terminal.format");
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[0]["session_id"], "session:1");
+    assert_eq!(asked[0]["block_id"], "block:l");
+    assert_eq!(asked[0]["args"]["format"], "text");
+    assert_eq!(asked[0]["args"]["trim"], true);
+    // No second call when the first held everything.
+    assert!(sent(&fake, "com.superlogical.terminal.blob_read").is_empty());
+}
+
+/// A long text comes back in parts that are read from the stored result, each from where the last one ended, and a
+/// part that makes no progress ends the read with an error instead of looping.
+// TEST:commands_rex[read_collects_a_long_text_in_parts]
+#[test]
+fn read_collects_a_long_text_in_parts() {
+    let (fake, _blocks, live) = start();
+    let long = live.terminal("rex:session:1/block:long").unwrap();
+    let read = live.read(&long, ReadScope::Default, quick()).unwrap();
+    assert_eq!(read.text, "AAAABBBBCC");
+    let parts = sent(&fake, "com.superlogical.terminal.blob_read");
+    let offsets: Vec<u64> = parts
+        .iter()
+        .map(|p| p["args"]["offset"].as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        offsets,
+        [4, 8],
+        "each part starts where the text so far ends"
+    );
+    assert!(parts.iter().all(|p| p["args"]["id"] == 7));
+
+    let stuck = live.terminal("rex:session:1/block:stuck").unwrap();
+    let error = live.read(&stuck, ReadScope::All, quick()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Protocol);
+}
+
+/// Rex cannot cut history, so a number of lines is refused and nothing is sent; a terminal of herdr-core is refused
+/// the same way.
+// TEST:commands_rex[read_refuses_history_lines]
+#[test]
+fn read_refuses_history_lines() {
+    let (fake, _blocks, live) = start();
+    let t = terminal(&live);
+    let error = live.read(&t, ReadScope::Lines(20), quick()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    let herdr = Terminal::Herdr(PaneId::new(
+        ScopedMachineId::new(ConnectionId::new("c1"), MachineId::new("core-1")),
+        "t1",
+    ));
+    let error = live.read(&herdr, ReadScope::Default, quick()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(sent(&fake, "com.superlogical.terminal.format").is_empty());
+    assert!(live.supports(CommandName::Read));
 }
 
 /// `rm` never ends a session that still holds a terminal: not the terminal asked about, and not a neighbor.

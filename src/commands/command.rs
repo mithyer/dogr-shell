@@ -16,6 +16,7 @@ use crate::live::{StartOptions, Terminal};
 use crate::model::{BackendKind, Pane, Redactor};
 
 use super::key::Key;
+use super::read::{ReadOutput, ReadScope};
 
 /// The `schema` text of an [`Envelope`]; a change that breaks a reader raises the number.
 pub const ENVELOPE_SCHEMA: &str = "dogr-shell.cmd/1";
@@ -46,11 +47,13 @@ pub enum CommandName {
     Keys,
     /// Press the stop key.
     Interrupt,
+    /// Read the text of a terminal.
+    Read,
 }
 
 impl CommandName {
-    /// Every command of phase 1, in the order the documentation lists them.
-    pub const ALL: [CommandName; 10] = [
+    /// Every command, in the order the documentation lists them.
+    pub const ALL: [CommandName; 11] = [
         CommandName::Ls,
         CommandName::Get,
         CommandName::Run,
@@ -61,6 +64,7 @@ impl CommandName {
         CommandName::Send,
         CommandName::Keys,
         CommandName::Interrupt,
+        CommandName::Read,
     ];
 
     /// The name as written in JSON and on the command line.
@@ -76,13 +80,14 @@ impl CommandName {
             CommandName::Send => "send",
             CommandName::Keys => "keys",
             CommandName::Interrupt => "interrupt",
+            CommandName::Read => "read",
         }
     }
 
     /// Tells whether the command changes a terminal or the backend. The others only read, so they may be pointed at
     /// a running session (design D21).
     pub fn changes(self) -> bool {
-        !matches!(self, CommandName::Ls | CommandName::Get)
+        !matches!(self, CommandName::Ls | CommandName::Get | CommandName::Read)
     }
 }
 
@@ -159,6 +164,14 @@ pub enum Command {
         /// The terminal.
         terminal: Terminal,
     },
+    /// Read the text of a terminal.
+    Read {
+        /// The terminal.
+        terminal: Terminal,
+        /// What part of the text to read; the default is whatever the backend reads without being told.
+        #[serde(default)]
+        scope: ReadScope,
+    },
 }
 
 /// The default of [`Command::Send::submit`].
@@ -180,6 +193,7 @@ impl Command {
             Command::Send { .. } => CommandName::Send,
             Command::Keys { .. } => CommandName::Keys,
             Command::Interrupt { .. } => CommandName::Interrupt,
+            Command::Read { .. } => CommandName::Read,
         }
     }
 }
@@ -269,6 +283,8 @@ pub enum Reply {
     Keys,
     /// The stop key was pressed.
     Interrupt,
+    /// The text of a terminal.
+    Read(ReadOutput),
 }
 
 impl Reply {
@@ -285,6 +301,7 @@ impl Reply {
             Reply::Send => CommandName::Send,
             Reply::Keys => CommandName::Keys,
             Reply::Interrupt => CommandName::Interrupt,
+            Reply::Read(_) => CommandName::Read,
         }
     }
 }

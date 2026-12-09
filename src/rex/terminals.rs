@@ -7,7 +7,10 @@
 use serde_json::{Value, json};
 
 use crate::cancel::CallOptions;
-use crate::commands::{CommandName, Key, KeyCode, TerminalEntry, Terminals, first_world, foreign};
+use crate::commands::{
+    CommandName, Key, KeyCode, ReadKind, ReadOutput, ReadScope, TerminalEntry, Terminals,
+    first_world, foreign,
+};
 use crate::error::{ActionRequired, Error, ErrorKind};
 use crate::live::Terminal;
 use crate::model::BackendInfo;
@@ -16,6 +19,14 @@ use super::live::RexLive;
 
 /// The text prefix of a Rex address.
 const PREFIX: &str = "rex:";
+
+/// The most bytes of text one `format` or `blob_read` reply is asked to hold. Rex lowers anything above this to this
+/// (960 KiB); the number is measured once the text is encoded as a JSON string.
+const READ_CHUNK: u64 = 983_040;
+
+/// The most text `read` collects. Rex keeps about 64 MiB of scrollback, so this is twice what a terminal can hold:
+/// a server that never says it is done cannot make the tool allocate without end.
+const READ_LIMIT: usize = 128 << 20;
 
 /// An error for a request that is not usable; nothing was sent.
 ///
@@ -225,5 +236,73 @@ impl Terminals for RexLive {
 
     fn interrupt(&self, _terminal: &Terminal, _call: CallOptions) -> Result<(), Error> {
         Err(missing("interrupt", "; send the key `ctrl+c` with `keys`"))
+    }
+
+    // TEST:commands_rex[read_gives_the_text_of_one_answer, read_collects_a_long_text_in_parts, read_refuses_history_lines]
+    fn read(
+        &self,
+        terminal: &Terminal,
+        scope: ReadScope,
+        call: CallOptions,
+    ) -> Result<ReadOutput, Error> {
+        let (session, block) = self.parts(terminal)?;
+        if let ReadScope::Lines(_) = scope {
+            // Rex's `format` always starts at the oldest line; cutting the last N lines here would mean deciding
+            // which lines belong to the screen, and the library never reads terminal text (design D32 (1)).
+            return Err(missing(
+                "read --lines",
+                "; it gives the whole scrollback, so use `--all` or no option",
+            ));
+        }
+        let first = self.connection().block_call(
+            session,
+            block,
+            "com.superlogical.terminal.format",
+            json!({ "format": "text", "trim": true, "max_bytes": READ_CHUNK }),
+            call.clone(),
+        )?;
+        let mut text = first["content"]
+            .as_str()
+            .ok_or_else(|| Error::new(ErrorKind::Protocol, "format answered without content"))?
+            .to_owned();
+        // A reply with an `id` holds only the first part; the rest is read from that stored result, which keeps
+        // every part from one moment of the screen.
+        if let Some(id) = first["id"].as_u64() {
+            loop {
+                let part = self.connection().block_call(
+                    session,
+                    block,
+                    "com.superlogical.terminal.blob_read",
+                    json!({ "id": id, "offset": text.len(), "max_bytes": READ_CHUNK }),
+                    call.clone(),
+                )?;
+                let data = part["data"].as_str().ok_or_else(|| {
+                    Error::new(ErrorKind::Protocol, "blob_read answered without data")
+                })?;
+                text.push_str(data);
+                if text.len() > READ_LIMIT {
+                    return Err(Error::new(
+                        ErrorKind::LimitExceeded,
+                        "the terminal's text is larger than this library reads",
+                    ));
+                }
+                if part["eof"].as_bool() == Some(true) {
+                    break;
+                }
+                // A part that holds nothing and is not the end would repeat for ever.
+                if data.is_empty() {
+                    return Err(Error::new(
+                        ErrorKind::Protocol,
+                        "blob_read made no progress before the end of the text",
+                    ));
+                }
+            }
+        }
+        Ok(ReadOutput {
+            text,
+            kind: ReadKind::All,
+            complete: true,
+            note: None,
+        })
     }
 }

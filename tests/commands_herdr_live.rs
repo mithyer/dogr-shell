@@ -17,7 +17,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::isolated::IsolatedCore;
-use dogr_shell::commands::{Command, Key, Reply, Terminals};
+use dogr_shell::commands::{Command, Key, ReadKind, ReadScope, Reply, Terminals};
 use dogr_shell::herdr::HerdrLive;
 use dogr_shell::live::{Live, Route, StartOptions, Terminal};
 use dogr_shell::{AckMode, AttachOptions, Attachment, CallOptions, ErrorKind, Size, StreamItem};
@@ -290,6 +290,79 @@ fn every_command_works_on_a_real_core() {
             .execute(&Command::Kill { terminal }, call())
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::NotFound, "{error}");
+        live.close();
+    }
+    assert_eq!(core.shutdown(), Vec::<u32>::new(), "processes left behind");
+}
+
+/// Reads a terminal until the text holds a marker.
+///
+/// * `live` - the connection.
+/// * `terminal` - the terminal to read.
+/// * `scope` - how much to read.
+/// * `needle` - the text to wait for.
+///
+/// Returns the answer that held the marker; panics when none does within a step.
+fn read_until(
+    live: &HerdrLive,
+    terminal: &Terminal,
+    scope: ReadScope,
+    needle: &str,
+) -> dogr_shell::commands::ReadOutput {
+    let end = Instant::now() + STEP;
+    loop {
+        let out = live.read(terminal, scope, call()).expect("read");
+        if out.text.contains(needle) {
+            return out;
+        }
+        assert!(
+            Instant::now() < end,
+            "`{needle}` never showed in {:?}",
+            out.text
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// `read` shows the screen by default and history above it when asked; the whole scrollback is refused, and a
+/// terminal that was killed can still be read.
+// TEST:commands_herdr_live[read_shows_the_screen_and_the_history_above_it]
+#[test]
+#[ignore = "needs herdr-core: set DOGR_SHELL_HC"]
+fn read_shows_the_screen_and_the_history_above_it() {
+    let core = IsolatedCore::start();
+    {
+        let live = open(&core);
+        let terminal = shell(&live, true);
+        // The markers are sums, so seeing them means the shell computed them and not that the typed line is shown.
+        live.send(
+            &terminal,
+            "echo dogr-$((1+1))-first; seq 1 150; echo dogr-$((2+2))-last",
+            true,
+            call(),
+        )
+        .expect("send");
+        let screen = read_until(&live, &terminal, ReadScope::Default, "dogr-4-last");
+        assert_eq!(screen.kind, ReadKind::Screen);
+        assert!(
+            !screen.text.contains("dogr-2-first"),
+            "150 lines do not fit a screen of {} rows",
+            GRID.rows
+        );
+        let history = read_until(&live, &terminal, ReadScope::Lines(500), "dogr-2-first");
+        assert_eq!(history.kind, ReadKind::History);
+        assert!(history.text.contains("dogr-4-last"));
+        assert!(history.text.len() > screen.text.len());
+
+        let error = live.read(&terminal, ReadScope::All, call()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{error}");
+
+        live.kill(&terminal, call()).expect("kill");
+        let after = live.read(&terminal, ReadScope::Default, call());
+        assert!(
+            after.is_ok(),
+            "a killed terminal is still readable: {after:?}"
+        );
         live.close();
     }
     assert_eq!(core.shutdown(), Vec::<u32>::new(), "processes left behind");

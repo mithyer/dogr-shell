@@ -17,7 +17,7 @@ mod rexcommon;
 
 use std::time::{Duration, Instant};
 
-use dogr_shell::commands::{Command, CommandName, Key, Reply, Terminals};
+use dogr_shell::commands::{Command, CommandName, Key, ReadKind, ReadScope, Reply, Terminals};
 use dogr_shell::live::{Live, StartOptions, Terminal};
 use dogr_shell::rex::RexLive;
 use dogr_shell::{
@@ -248,6 +248,60 @@ fn rm_does_not_end_a_running_terminal() {
             listed(&live, &terminal).is_some(),
             "the terminal survived `rm`"
         );
+        live.kill(&terminal, call()).expect("kill");
+        live.close();
+    }
+    assert_eq!(rex.shutdown(), Vec::<u32>::new(), "processes left behind");
+}
+
+/// `read` gives the whole scrollback of a real terminal, also when it is larger than one answer of the server
+/// (983040 bytes), and refuses a number of lines.
+// TEST:commands_rex_live[read_gives_a_scrollback_larger_than_one_answer]
+#[test]
+#[ignore = "needs a Rex server program: set DOGR_SHELL_REX"]
+fn read_gives_a_scrollback_larger_than_one_answer() {
+    let mut rex = IsolatedRex::start();
+    {
+        let live = RexLive::new(rex.connect("dogr-cmd"), ConnectionId::new("rex-live"));
+        let terminal = shell(&live);
+        // 30000 numbered lines of 47 characters are about 1.4 MB, so the text needs a second part. The last line is
+        // checked, so a read that ran before the output ended is tried again.
+        live.send(
+            &terminal,
+            "seq -f 'dogr-line-%06g-padpadpadpadpadpadpadpadpadpad' 1 30000",
+            true,
+            call(),
+        )
+        .expect("send");
+        let end = Instant::now() + STEP;
+        let read = loop {
+            let read = live
+                .read(&terminal, ReadScope::Default, call())
+                .expect("read");
+            if read.text.contains("dogr-line-030000-") {
+                break read;
+            }
+            assert!(Instant::now() < end, "the output never ended");
+            std::thread::sleep(Duration::from_millis(300));
+        };
+        assert_eq!(read.kind, ReadKind::All);
+        assert!(read.complete);
+        assert!(read.text.len() > 983_040, "{} bytes", read.text.len());
+        // Every line is there once and in order: parts that overlapped or lost a piece would break the count.
+        let numbers: Vec<u32> = read
+            .text
+            .lines()
+            .filter_map(|l| l.strip_prefix("dogr-line-")?.get(..6)?.parse().ok())
+            .collect();
+        assert_eq!(numbers, (1..=30_000).collect::<Vec<u32>>());
+        // The same answer when the whole scrollback is asked for by name.
+        let again = live.read(&terminal, ReadScope::All, call()).expect("read");
+        assert_eq!(again.kind, ReadKind::All);
+
+        let error = live
+            .read(&terminal, ReadScope::Lines(20), call())
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{error}");
         live.kill(&terminal, call()).expect("kill");
         live.close();
     }

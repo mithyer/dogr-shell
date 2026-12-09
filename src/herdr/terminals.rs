@@ -1,12 +1,15 @@
 //! herdr-core's answers to the terminal commands (design D30): `terminal.kill`, `.rm`, `.label`, `.keep`, `.send`,
-//! `.keys` and `.interrupt` on one [`HerdrLive`], and the list of terminals read from the world.
+//! `.keys`, `.interrupt` and `.read` on one [`HerdrLive`], and the list of terminals read from the world.
 
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use crate::cancel::CallOptions;
-use crate::commands::{CommandName, Key, TerminalEntry, Terminals, first_world, foreign};
+use crate::commands::{
+    CommandName, Key, ReadKind, ReadOutput, ReadScope, TerminalEntry, Terminals, first_world,
+    foreign,
+};
 use crate::error::Error;
 use crate::live::Terminal;
 use crate::model::{BackendInfo, MachineId, PaneId, ScopedMachineId};
@@ -81,6 +84,7 @@ impl Terminals for HerdrLive {
             CommandName::Send => "terminal.send",
             CommandName::Keys => "terminal.keys",
             CommandName::Interrupt => "terminal.interrupt",
+            CommandName::Read => "terminal.read",
         };
         self.connection().has_method(method)
     }
@@ -217,5 +221,55 @@ impl Terminals for HerdrLive {
             Value::Null,
             with_default(call, TALK_TIMEOUT),
         )
+    }
+
+    // TEST:commands_herdr[every_command_is_answered_by_the_fake_core, read_asks_for_lines_and_refuses_the_whole_scrollback]
+    fn read(
+        &self,
+        terminal: &Terminal,
+        scope: ReadScope,
+        call: CallOptions,
+    ) -> Result<ReadOutput, Error> {
+        let pane = self.pane(terminal)?;
+        let lines = match scope {
+            ReadScope::Default => 0,
+            ReadScope::Lines(lines) => lines,
+            // The core counts history in lines and has no call for "all of it": the owner chose not to fake one
+            // (design D32 (1)).
+            _ => {
+                return Err(Error::new(
+                    crate::error::ErrorKind::Unsupported,
+                    "herdr-core reads the screen and a number of history lines (`--lines N`); \
+                     the whole scrollback is a Rex call",
+                ));
+            }
+        };
+        require(self.connection(), "terminal.read")?;
+        let reply = self.connection().call(
+            "terminal.read",
+            json!({ "terminal": pane.0.native, "lines": lines }),
+            call,
+        )?;
+        let text = reply["text"].as_str().ok_or_else(|| {
+            Error::new(
+                crate::error::ErrorKind::Protocol,
+                "terminal.read answered without text",
+            )
+        })?;
+        // `how` says how the core got the text: the screen alone (also when history was asked for but a busy
+        // full-screen program cannot be scrolled), history above the screen, or a full-screen program read by
+        // scrolling it.
+        let kind = match reply["how"].as_str() {
+            Some("screen") => ReadKind::Screen,
+            Some("history" | "stitched") => ReadKind::History,
+            _ if lines == 0 => ReadKind::Screen,
+            _ => ReadKind::History,
+        };
+        Ok(ReadOutput {
+            text: text.to_owned(),
+            kind,
+            complete: reply["complete"].as_bool().unwrap_or(true),
+            note: reply["why"].as_str().map(str::to_owned),
+        })
     }
 }

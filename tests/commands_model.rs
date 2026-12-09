@@ -6,7 +6,8 @@
 use std::collections::BTreeMap;
 
 use dogr_shell::commands::{
-    BackendRef, Command, CommandName, ENVELOPE_SCHEMA, Envelope, Key, Reply, TerminalEntry,
+    BackendRef, Command, CommandName, ENVELOPE_SCHEMA, Envelope, Key, ReadKind, ReadOutput,
+    ReadScope, Reply, TerminalEntry,
 };
 use dogr_shell::live::{StartOptions, Terminal};
 use dogr_shell::{
@@ -81,6 +82,10 @@ fn every_command() -> Vec<Command> {
         Command::Interrupt {
             terminal: terminal(),
         },
+        Command::Read {
+            terminal: terminal(),
+            scope: ReadScope::Lines(40),
+        },
     ]
 }
 
@@ -99,6 +104,12 @@ fn reply_to(command: &Command) -> Reply {
         Command::Send { .. } => Reply::Send,
         Command::Keys { .. } => Reply::Keys,
         Command::Interrupt { .. } => Reply::Interrupt,
+        Command::Read { .. } => Reply::Read(ReadOutput {
+            text: "one\ntwo".into(),
+            kind: ReadKind::History,
+            complete: true,
+            note: None,
+        }),
         _ => unreachable!("a new command needs an example here"),
     }
 }
@@ -227,7 +238,8 @@ fn every_command_has_a_name_and_one_variant_each() {
             "keep",
             "send",
             "keys",
-            "interrupt"
+            "interrupt",
+            "read"
         ]
     );
     for command in &commands {
@@ -288,6 +300,68 @@ fn every_command_round_trips_through_json() {
     );
     assert!(serde_json::from_value::<Command>(json!({"command": "fly"})).is_err());
     assert!(serde_json::from_value::<Command>(json!({"command": "keys", "terminal": 1})).is_err());
+}
+
+/// The three ways to read are written as plain words and a one-key object, and a request that names none reads the
+/// backend's default.
+// TEST:commands_model[a_read_scope_round_trips_through_json]
+#[test]
+fn a_read_scope_round_trips_through_json() {
+    for (scope, json) in [
+        (ReadScope::Default, json!("default")),
+        (ReadScope::Lines(40), json!({"lines": 40})),
+        (ReadScope::All, json!("all")),
+    ] {
+        assert_eq!(serde_json::to_value(scope).unwrap(), json);
+        assert_eq!(serde_json::from_value::<ReadScope>(json).unwrap(), scope);
+    }
+    assert_eq!(ReadScope::default(), ReadScope::Default);
+    assert!(serde_json::from_value::<ReadScope>(json!("some")).is_err());
+    assert!(serde_json::from_value::<ReadScope>(json!({"lines": -1})).is_err());
+    // A script that leaves the scope out gets the default.
+    let read: Command = serde_json::from_value(json!({
+        "command": "read", "terminal": {"herdr": {"machine": {"connection": "c1", "machine": "core-1"},
+        "native": "t1"}}
+    }))
+    .unwrap();
+    assert_eq!(
+        read,
+        Command::Read {
+            terminal: terminal(),
+            scope: ReadScope::Default
+        }
+    );
+}
+
+/// An answer to `read` carries the text, what was read and whether it is whole; the note is left out when empty.
+// TEST:commands_model[a_read_output_round_trips_through_json]
+#[test]
+fn a_read_output_round_trips_through_json() {
+    let whole = ReadOutput {
+        text: "a\nb".into(),
+        kind: ReadKind::Screen,
+        complete: true,
+        note: None,
+    };
+    let value = serde_json::to_value(&whole).unwrap();
+    assert_eq!(
+        value,
+        json!({"text": "a\nb", "kind": "screen", "complete": true})
+    );
+    assert_eq!(serde_json::from_value::<ReadOutput>(value).unwrap(), whole);
+    let partial = ReadOutput {
+        text: String::new(),
+        kind: ReadKind::All,
+        complete: false,
+        note: Some("working".into()),
+    };
+    let value = serde_json::to_value(&partial).unwrap();
+    assert_eq!(value["kind"], "all");
+    assert_eq!(value["note"], "working");
+    assert_eq!(
+        serde_json::from_value::<ReadOutput>(value).unwrap(),
+        partial
+    );
 }
 
 /// A terminal has a JSON form that a script can pass back and a short text form for a command line.
