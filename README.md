@@ -42,6 +42,8 @@ the API may change at any time.
 
 Cargo features: `herdr` (the herdr-core adapter) and `rex` (the Rex adapter; it brings in `tungstenite` for the WebSocket framing), both on by default.
 
+**Rust version.** The crate follows the newest stable compiler (`rust-version` and `rust-toolchain.toml` say which: 1.100.1 on 2026-12-10), the same one Dogr Desktop uses, and promises no older minimum. It happens to compile on 1.98.1 and 1.94.1 today; do not depend on that. **Growing enums.** Most public enums (errors, capabilities, states, outcomes, input kinds) are `#[non_exhaustive]`: keep a catch-all arm in a `match`. The list and the rule are in `docs/design.md`, D49.
+
 ## The `dgr` tool: commands and the backend calls behind them
 
 `dgr` goes through the library, so one command runs on either backend. The tables say what each command does and which
@@ -200,7 +202,7 @@ Section 3.1 says how each of the three uses depends on the library, and section 
 
 ## Development
 
-The pinned Rust toolchain is declared in `rust-toolchain.toml`. The library builds on its own; it does not require a Dogr Desktop checkout.
+The pinned Rust toolchain (the newest stable, see D49) is declared in `rust-toolchain.toml`; `rustup` installs it on the first `cargo` call. The library builds on its own; it does not require a Dogr Desktop checkout.
 
 ```sh
 cargo fmt --all --check
