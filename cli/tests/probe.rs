@@ -276,6 +276,56 @@ fn burst_mode_floods_when_asked() {
     probe.finish();
 }
 
+/// In `tick` mode the probe prints a numbered record at the interval a request names, goes on answering requests
+/// while it ticks, and `tick 0` stops it and says how many records it printed.
+// TEST:probe[tick_mode_prints_records_on_a_schedule]
+#[test]
+fn tick_mode_prints_records_on_a_schedule() {
+    use dogr_shell_cli::probe::RecordScan;
+
+    let mut probe = Probe::start(&["tick", "--nonce", "t"]);
+    probe.until("dgr-probe/1 READY t");
+    let quiet = String::from_utf8_lossy(&probe.seen).into_owned();
+    assert!(!quiet.contains("F0000"), "{quiet}");
+    probe.type_in(b"tick 10\r");
+    probe.until("F00000010");
+    // A request typed while it ticks is answered, and the ticking goes on after it.
+    probe.type_in(b"ab12 7\r");
+    probe.until("dgr-probe/1 R ab12 7");
+    probe.until("F00000030");
+    probe.type_in(b"tick 0\r");
+    probe.until("dgr-probe/1 FLOOD-END ");
+    probe.until_with("the end line", |seen| {
+        String::from_utf8_lossy(seen).contains("FLOOD-END ") && seen.ends_with(b"\r\n")
+    });
+    let text = String::from_utf8_lossy(&probe.seen).into_owned();
+    let end: u64 = text
+        .split("FLOOD-END ")
+        .nth(1)
+        .and_then(|rest| rest.trim().parse().ok())
+        .expect("the end line says how many records there were");
+    let mut scan = RecordScan::default();
+    scan.feed(&probe.seen);
+    let numbers = scan.numbers();
+    assert_eq!(
+        numbers.len() as u64,
+        end,
+        "the end line counts the records printed"
+    );
+    assert!(
+        numbers.iter().enumerate().all(|(i, n)| *n == i as u64),
+        "records are numbered from 0 with no gap: {numbers:?}"
+    );
+    // Stopped means stopped: nothing more arrives.
+    std::thread::sleep(Duration::from_millis(100));
+    while probe.read_some(0) {}
+    let mut after = RecordScan::default();
+    after.feed(&probe.seen);
+    assert_eq!(after.numbers().len() as u64, end);
+    probe.type_in(b"quit\r");
+    probe.finish();
+}
+
 /// In `bytes` mode the probe reports every byte it is typed, exactly and in order, whatever the bytes are, and the
 /// word `quit` is data there, not a command.
 // TEST:probe[bytes_mode_reports_every_byte_and_ignores_quit]

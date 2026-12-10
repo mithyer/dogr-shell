@@ -1174,6 +1174,8 @@ enum ProbeMode {
     Bytes,
     /// Print nothing first, then print a flood of the size a request names.
     Burst,
+    /// Print nothing first, then print a numbered record at the interval a request names.
+    Tick,
 }
 
 /// What a source opened into.
@@ -1267,6 +1269,7 @@ fn run_probe(args: &ProbeArgs) -> Result<(), Error> {
         ProbeMode::Flood => probe::Mode::Flood(args.count.unwrap_or(0)),
         ProbeMode::Bytes => probe::Mode::Bytes,
         ProbeMode::Burst => probe::Mode::Burst,
+        ProbeMode::Tick => probe::Mode::Tick,
     };
     #[cfg(unix)]
     {

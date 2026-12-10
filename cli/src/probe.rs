@@ -15,6 +15,7 @@
 //! | probe to client | `F<8 digits><dots>` | One 62-byte record of `flood N`, then `\r\n`; the digits count from 0. |
 //! | probe to client | `dgr-probe/1 FLOOD-END <count>` | The flood printed `<count>` records. |
 //! | client to probe | `<request nonce> <bytes>\r` | `burst` mode only: the number is a size, not a sequence. The probe prints that many bytes (at most 1 GiB) of flood records, as `flood N` does, then the `FLOOD-END` line, and sends no `R` reply. |
+//! | client to probe | `tick <ms>\r` | `tick` mode only (the word `tick` is not a usable request nonce): starts one numbered flood record every `<ms>` milliseconds (1 to 60000), numbered from 0 on, and `tick 0` stops it and prints the `FLOOD-END` line with the number of records printed so far. Requests are answered while it ticks. |
 //! | client to probe | `<request nonce> <sequence>\r` | A request: 1 to 32 letters or digits, a space, a decimal number. Other lines are ignored. |
 //! | probe to client | `dgr-probe/1 R <request nonce> <sequence>` | The reply to a request, written at once. |
 //! | probe to client | `dgr-probe/1 SIZE <columns> <rows>` | Written after every window size change the probe notices (`SIGWINCH`). |
@@ -44,7 +45,14 @@ pub enum Mode {
     /// Nothing first; then a request prints a flood of the size the request names, so a benchmark can attach first
     /// and start the flood afterwards (the `flood` scenario).
     Burst,
+    /// Nothing first; then `tick <ms>` prints one numbered record every so many milliseconds until `tick 0`, and
+    /// requests are still answered, so a benchmark can cut the connection while output flows (the `reconnect`
+    /// scenario).
+    Tick,
 }
+
+/// The longest interval a `tick` request may ask for, in milliseconds.
+pub const TICK_LIMIT_MS: u64 = 60_000;
 
 /// The most bytes one `burst` request may ask for, so a stray line cannot start a flood that never ends.
 pub const BURST_LIMIT: u64 = 1 << 30;
@@ -122,6 +130,13 @@ pub fn request_bytes(request_nonce: &str, sequence: u64) -> Vec<u8> {
     format!("{request_nonce} {sequence}\r").into_bytes()
 }
 
+/// Builds the bytes of a `tick` request, as a keyboard would send them.
+///
+/// * `interval_ms` - the interval between records in milliseconds; 0 stops the ticking.
+pub fn tick_bytes(interval_ms: u64) -> Vec<u8> {
+    format!("tick {interval_ms}\r").into_bytes()
+}
+
 /// What one line sent to the probe means.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
@@ -134,6 +149,11 @@ pub enum Request {
     },
     /// The line `quit`.
     Quit,
+    /// The line `tick <ms>`: start (or, with 0, stop) printing a record every `<ms>` milliseconds.
+    Tick {
+        /// The interval; 0 stops.
+        interval_ms: u64,
+    },
     /// Anything else (the shell's own typed line, for one): ignored.
     Ignored,
 }
@@ -156,6 +176,11 @@ pub fn parse_request(line: &[u8]) -> Request {
     let nonce_ok =
         (1..=32).contains(&nonce.len()) && nonce.bytes().all(|b| b.is_ascii_alphanumeric());
     match sequence.parse::<u64>() {
+        // `tick` is a word of the protocol, never a nonce (a nonce is random hex).
+        Ok(interval_ms) if nonce == "tick" && interval_ms <= TICK_LIMIT_MS => {
+            Request::Tick { interval_ms }
+        }
+        Ok(_) if nonce == "tick" => Request::Ignored,
         Ok(sequence) if nonce_ok => Request::Echo {
             nonce: nonce.to_owned(),
             sequence,
@@ -316,6 +341,88 @@ impl FloodCounter {
     /// What has been counted so far.
     pub fn count(&self) -> FloodCount {
         self.count
+    }
+}
+
+/// What a stretch of bytes holds at one position when it starts with `F`.
+enum RecordAt {
+    /// A whole record, with its number.
+    Whole(u64),
+    /// So far a record, but the bytes end before it is complete.
+    Partial,
+    /// Not a record.
+    No,
+}
+
+/// Reads the bytes at a position that starts with `F` as a flood record.
+///
+/// * `bytes` - the bytes from the `F` on.
+fn record_at(bytes: &[u8]) -> RecordAt {
+    let digits_end = bytes.len().min(9);
+    if !bytes[1..digits_end].iter().all(u8::is_ascii_digit) {
+        return RecordAt::No;
+    }
+    if bytes.len() > 9 {
+        let fill_end = bytes.len().min(FLOOD_RECORD);
+        if !bytes[9..fill_end].iter().all(|&b| b == b'.') {
+            return RecordAt::No;
+        }
+    }
+    if bytes.len() < FLOOD_RECORD {
+        return RecordAt::Partial;
+    }
+    match std::str::from_utf8(&bytes[1..9])
+        .ok()
+        .and_then(|digits| digits.parse::<u64>().ok())
+    {
+        Some(number) => RecordAt::Whole(number),
+        None => RecordAt::No,
+    }
+}
+
+/// Finds numbered flood records anywhere in a stream of bytes, whatever surrounds them.
+///
+/// [`FloodCounter`] needs each record to be a line of its own. A restore snapshot or a repaint of the screen puts
+/// the same 62 characters between cursor moves and colour codes instead, so this scanner looks for the record itself
+/// (`F`, eight digits, and dots up to 62 bytes) at any position, however the bytes are cut into chunks. It needs
+/// records that were not wrapped by the terminal, so the terminal must be at least 64 columns wide.
+// TEST:probe[a_record_scan_finds_records_anywhere]
+#[derive(Debug, Default, Clone)]
+pub struct RecordScan {
+    /// The end of the last chunk when it may be the start of a record (at most 61 bytes).
+    tail: Vec<u8>,
+    /// The numbers found, in the order they were found; a record that comes twice is listed twice.
+    found: Vec<u64>,
+}
+
+impl RecordScan {
+    /// Takes in the next bytes of the stream.
+    ///
+    /// * `bytes` - the next chunk.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        let mut buf = std::mem::take(&mut self.tail);
+        buf.extend_from_slice(bytes);
+        let mut i = 0;
+        while let Some(offset) = buf[i..].iter().position(|&b| b == b'F') {
+            i += offset;
+            match record_at(&buf[i..]) {
+                RecordAt::Whole(number) => {
+                    self.found.push(number);
+                    i += FLOOD_RECORD;
+                }
+                RecordAt::Partial => {
+                    // It may complete with the next chunk.
+                    self.tail = buf[i..].to_vec();
+                    return;
+                }
+                RecordAt::No => i += 1,
+            }
+        }
+    }
+
+    /// The numbers found so far, in the order they came.
+    pub fn numbers(&self) -> &[u64] {
+        &self.found
     }
 }
 
@@ -502,6 +609,7 @@ pub use run::run;
 mod run {
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
     use super::{
         BURST_LIMIT, Mode, Request, bytes_line, flood_end_marker, flood_record, flood_records,
@@ -582,6 +690,49 @@ mod run {
         }
     }
 
+    /// The schedule of `tick` mode: record number `k` since the start is due at `start + k * interval`.
+    struct Ticking {
+        /// When the schedule started (the first record is due at once).
+        start: Instant,
+        /// The time between records.
+        interval: Duration,
+        /// How many records of this schedule were printed.
+        printed: u64,
+    }
+
+    impl Ticking {
+        /// How many records are due now and not yet printed (at most 1000 at a time, so a process that was held
+        /// up does not print one huge burst; the next turn catches up).
+        fn due(&self) -> u64 {
+            let elapsed = self.start.elapsed().as_micros();
+            let target = elapsed / self.interval.as_micros().max(1) + 1;
+            (target as u64).saturating_sub(self.printed).min(1000)
+        }
+
+        /// How long to wait for input before the next record is due, in whole milliseconds rounded up.
+        fn wait_ms(&self) -> i32 {
+            let next = self.interval * u32::try_from(self.printed).unwrap_or(u32::MAX);
+            let left = (self.start + next).saturating_duration_since(Instant::now());
+            i32::try_from(left.as_micros().div_ceil(1000)).unwrap_or(i32::MAX)
+        }
+    }
+
+    /// Waits until standard input can be read, or the time is up.
+    ///
+    /// * `timeout_ms` - the longest to wait.
+    ///
+    /// Returns whether input is there (also an end of input or an error, which `read` then reports); a signal or the
+    /// end of the wait is `false`.
+    fn input_ready(timeout_ms: i32) -> bool {
+        let mut poll = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid `pollfd` on file descriptor 0.
+        unsafe { libc::poll(&mut poll, 1, timeout_ms) > 0 }
+    }
+
     /// Writes bytes to standard output and flushes them at once.
     fn emit(out: &mut std::io::Stdout, text: &str) -> std::io::Result<()> {
         out.write_all(text.as_bytes())?;
@@ -621,7 +772,7 @@ mod run {
         let mut out = std::io::stdout();
         let io = |e: std::io::Error| format!("cannot write: {}", e.kind());
         match mode {
-            Mode::Echo | Mode::Bytes | Mode::Burst => {}
+            Mode::Echo | Mode::Bytes | Mode::Burst | Mode::Tick => {}
             Mode::History(lines) => {
                 // Written in chunks so a large history does not build one huge string.
                 let mut chunk = String::new();
@@ -641,11 +792,31 @@ mod run {
         let mut buf = [0u8; 4096];
         // The bytes read so far; only `bytes` mode reports it.
         let mut total = 0u64;
+        // `tick` mode: the running schedule, and how many records were printed in all (the next record's number).
+        let mut ticking: Option<Ticking> = None;
+        let mut ticked = 0usize;
         loop {
             if RESIZED.swap(false, Ordering::SeqCst)
                 && let Some((cols, rows)) = window_size()
             {
                 emit(&mut out, &size_line(cols, rows)).map_err(io)?;
+            }
+            if let Some(schedule) = ticking.as_mut() {
+                // Due records go out first, so input that never stops cannot starve the ticking.
+                let due = schedule.due();
+                if due > 0 {
+                    let mut chunk = String::new();
+                    for _ in 0..due {
+                        chunk.push_str(&flood_record(ticked));
+                        ticked += 1;
+                    }
+                    schedule.printed += due;
+                    emit(&mut out, &chunk).map_err(io)?;
+                }
+                // Then wait for input only until the next record is due.
+                if !input_ready(schedule.wait_ms()) {
+                    continue;
+                }
             }
             // SAFETY: reads at most `buf.len()` bytes into `buf` from file descriptor 0.
             let n = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
@@ -677,7 +848,20 @@ mod run {
                         emit(&mut out, &reply_line(&nonce, sequence)).map_err(io)?;
                     }
                     Request::Quit => return Ok(()),
-                    Request::Ignored => {}
+                    Request::Tick { interval_ms } if mode == Mode::Tick => {
+                        if interval_ms == 0 {
+                            ticking = None;
+                            emit(&mut out, &format!("{}\r\n", flood_end_marker(ticked)))
+                                .map_err(io)?;
+                        } else {
+                            ticking = Some(Ticking {
+                                start: Instant::now(),
+                                interval: Duration::from_millis(interval_ms),
+                                printed: 0,
+                            });
+                        }
+                    }
+                    Request::Tick { .. } | Request::Ignored => {}
                 }
             }
         }
@@ -700,6 +884,12 @@ mod tests {
             }
         );
         assert_eq!(parse_request(b"quit"), Request::Quit);
+        // `tick` is a word of the protocol with its own meaning, and a number outside its range is nothing.
+        assert_eq!(parse_request(b"tick 10"), Request::Tick { interval_ms: 10 });
+        assert_eq!(parse_request(b"tick 0"), Request::Tick { interval_ms: 0 });
+        assert_eq!(parse_request(b"tick 60001"), Request::Ignored);
+        assert_eq!(parse_request(b"tick"), Request::Ignored);
+        assert_eq!(tick_bytes(25), b"tick 25\r");
         for bad in [
             &b""[..],
             b"ab12",
@@ -745,6 +935,42 @@ mod tests {
         assert_eq!(find(b"xxabcxx", b"abc"), Some(2));
         assert_eq!(find(b"xx", b"abc"), None);
         assert_eq!(find(b"xx", b""), None);
+    }
+
+    /// The record scan finds records between other bytes, across chunks, and nothing that only looks like one.
+    // TEST:probe[a_record_scan_finds_records_anywhere]
+    #[test]
+    fn a_record_scan_finds_records_anywhere() {
+        let mut text = Vec::new();
+        text.extend_from_slice(b"\x1b[2J\x1b[1;1H");
+        for i in [3, 4] {
+            text.extend_from_slice(flood_record(i).as_bytes());
+        }
+        // Records of a repaint sit between cursor moves, with no line end of their own.
+        text.extend_from_slice(b"\x1b[5;1H");
+        text.extend_from_slice(flood_record(9).trim_end().as_bytes());
+        text.extend_from_slice(b"\x1b[0m");
+        // Look-alikes: a short run of dots, letters in the digits, a record cut short.
+        text.extend_from_slice(b"F00000001.....\r\nF0000000x");
+        text.extend_from_slice("F00000002".as_bytes());
+        text.extend_from_slice(&[b'.'; 40]);
+        text.extend_from_slice(b"\r\n");
+        let mut whole = RecordScan::default();
+        whole.feed(&text);
+        assert_eq!(whole.numbers(), &[3, 4, 9]);
+        // However the bytes are cut, the same records come out.
+        for size in [1, 2, 7, 61, 62, 63] {
+            let mut cut = RecordScan::default();
+            for chunk in text.chunks(size) {
+                cut.feed(chunk);
+            }
+            assert_eq!(cut.numbers(), &[3, 4, 9], "chunks of {size}");
+        }
+        // A record that comes twice is listed twice.
+        let mut twice = RecordScan::default();
+        twice.feed(flood_record(5).as_bytes());
+        twice.feed(flood_record(5).as_bytes());
+        assert_eq!(twice.numbers(), &[5, 5]);
     }
 
     /// The flood counter sees every record, however the stream is cut, and notices gaps.
