@@ -91,7 +91,10 @@ pub fn run_target(
                 ));
             }
             let live = live::open(source, &target.ssh)?;
-            let result = scenarios::run(live.as_ref(), plan, out, notes);
+            // `reconnect` puts a relay in front of the backend's socket, so it must know where it is.
+            let mut plan = plan.clone();
+            plan.source = Some(source.clone());
+            let result = scenarios::run(live.as_ref(), &plan, out, notes);
             live.close();
             result
         }
@@ -136,6 +139,7 @@ fn run_on_scratch(
     // processes from other people's (`scale`).
     let mut plan = plan.clone();
     plan.baseline = Some(scratch.baseline());
+    plan.source = Some(scratch.source().clone());
     let result = live::open(scratch.source(), &SshFlags::default()).and_then(|live| {
         let result = scenarios::run(live.as_ref(), &plan, out, notes);
         live.close();

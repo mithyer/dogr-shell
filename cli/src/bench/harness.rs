@@ -281,6 +281,25 @@ impl<'a> Case<'a> {
         Case::open_mode(live, grid, 0, probe_exe, "burst")
     }
 
+    /// Starts a shell and runs the probe in `tick` mode (it prints numbered records on a schedule when asked, and
+    /// still answers requests).
+    ///
+    /// * `live` - the connection (the direct one: the terminal is stopped through it when the case ends).
+    /// * `grid` - the size of the terminal.
+    /// * `history` - the history lines the case's attachments ask for.
+    /// * `probe_exe` - the program that answers `probe`.
+    ///
+    /// Returns the case, or an error when the shell or the probe did not come up in time.
+    // TEST:live_bench[reconnect_runs_on_both_backends]
+    pub fn open_tick(
+        live: &'a dyn Live,
+        grid: Size,
+        history: usize,
+        probe_exe: &Path,
+    ) -> Result<Case<'a>, Error> {
+        Case::open_mode(live, grid, history, probe_exe, "tick")
+    }
+
     /// What to type to make a `burst` probe print a flood.
     ///
     /// * `bytes` - the size of the flood.
@@ -365,7 +384,25 @@ impl<'a> Case<'a> {
         history_lines: usize,
         extra_credit: usize,
     ) -> Result<Attachment, Error> {
-        self.live.attach(
+        self.attach_via(self.live, mode, history_lines, extra_credit)
+    }
+
+    /// Attaches to the case's terminal through another connection to the same backend (the `reconnect` scenario
+    /// reaches the backend through a relay that it cuts, while the case itself stays on the direct connection).
+    ///
+    /// * `live` - the connection to attach through; a terminal is the same on every connection to its backend.
+    /// * `mode` - control or observe.
+    /// * `history_lines` - the history lines of the first paint.
+    /// * `extra_credit` - bytes of credit on top of the backend's own window.
+    // TEST:live_bench[reconnect_runs_on_both_backends]
+    pub fn attach_via(
+        &self,
+        live: &dyn Live,
+        mode: AttachMode,
+        history_lines: usize,
+        extra_credit: usize,
+    ) -> Result<Attachment, Error> {
+        live.attach(
             &self.terminal,
             self.grid,
             &AttachOptions {
@@ -404,11 +441,26 @@ impl<'a> Case<'a> {
     /// * `extra_credit` - bytes of credit on top of the backend's own window.
     // TEST:live_bench[flood_runs_on_both_backends]
     pub fn attach_timed_with_credit(&self, extra_credit: usize) -> Result<Attached, Error> {
+        self.attach_timed_via(self.live, self.history, extra_credit)
+    }
+
+    /// [`Case::attach_timed`] through another connection and with a history of the caller's choosing.
+    ///
+    /// * `live` - the connection to attach through.
+    /// * `history_lines` - the history lines of the first paint.
+    /// * `extra_credit` - bytes of credit on top of the backend's own window.
+    // TEST:live_bench[reconnect_runs_on_both_backends]
+    pub fn attach_timed_via(
+        &self,
+        live: &dyn Live,
+        history_lines: usize,
+        extra_credit: usize,
+    ) -> Result<Attached, Error> {
         let began = Instant::now();
         let mut conflicts = 0u32;
         loop {
             let start = Instant::now();
-            match self.attach_with_credit(AttachMode::Control, self.history, extra_credit) {
+            match self.attach_via(live, AttachMode::Control, history_lines, extra_credit) {
                 Ok(attachment) => {
                     return Ok(Attached {
                         attachment,

@@ -9,6 +9,8 @@ pub mod flood;
 pub mod harness;
 pub mod input_integrity;
 pub mod launch;
+#[cfg(unix)]
+pub mod reconnect;
 pub mod record;
 pub mod scale;
 pub mod scenarios;

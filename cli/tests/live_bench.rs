@@ -399,6 +399,88 @@ fn scale_runs_on_both_backends() {
     }
 }
 
+/// `reconnect` runs on both backends through the cutting relay: every link case is usable again on both, the data
+/// cases only exist on Rex (herdr-core carries everything on one connection and says so), the output of a cut that
+/// lasts a second comes back whole when the caller asks for history (and on Rex whatever it asks for, because the
+/// restore holds the whole scrollback), and nothing is repeated or left behind.
+// TEST:live_bench[reconnect_runs_on_both_backends]
+#[cfg(unix)]
+#[test]
+#[ignore = "needs hc and a Rex server: set DOGR_SHELL_HC and DOGR_SHELL_REX"]
+fn reconnect_runs_on_both_backends() {
+    for backend in ["herdr", "rex"] {
+        let run = bench(backend, "reconnect", &[]);
+        for metric in ["link_cut", "link_cut_1s"] {
+            let summaries = run.of("summary", metric);
+            let histories: BTreeSet<u64> = summaries
+                .iter()
+                .map(|s| s["config"]["history_lines"].as_u64().unwrap())
+                .collect();
+            assert_eq!(histories, BTreeSet::from([0, 2000]), "{backend} {metric}");
+            for summary in summaries {
+                let history = summary["config"]["history_lines"].as_u64().unwrap();
+                assert_eq!(summary["unit"], "us", "{backend} {metric}");
+                assert_eq!(summary["count"], 3, "{backend} {metric}: {summary}");
+                assert_eq!(summary["censored"], 0, "{backend} {metric}: {summary}");
+                assert_eq!(summary["failed"], 0, "{backend} {metric}: {summary}");
+                assert_eq!(summary["loss"]["ended_early"], 0, "{backend} {metric}");
+                assert_eq!(summary["loss"]["input_failed"], 0, "{backend} {metric}");
+                // A cut that lasts a second cannot be answered sooner than the outage.
+                if metric == "link_cut_1s" {
+                    assert!(
+                        summary["p50"].as_u64().unwrap() >= 1_000_000,
+                        "{backend} {metric}: {summary}"
+                    );
+                }
+                // What came back: always everything on Rex; on herdr-core everything only with history, and with
+                // none it may be the screen alone (an outage of 0 is too short for output to be lost either way).
+                let lost = summary["loss"]["sent"] != summary["loss"]["received"];
+                if backend == "rex" || history > 0 || metric == "link_cut" {
+                    assert!(!lost, "{backend} {metric} {history}: {summary}");
+                }
+            }
+            for sample in run.of("sample", metric) {
+                let extra = &sample["extra"];
+                assert_eq!(sample["outcome"], "ok", "{backend} {metric}: {sample}");
+                assert_eq!(extra["reattached"], true, "{backend} {metric}");
+                assert!(extra["detect_us"].is_u64(), "{backend} {metric}: {sample}");
+                assert!(extra["reopen_us"].is_u64(), "{backend} {metric}: {sample}");
+                assert!(extra["connections_cut"].as_u64().unwrap() >= 1);
+                assert_eq!(extra["repeats"], 0, "{backend} {metric}: {sample}");
+            }
+        }
+        for metric in ["data_cut", "data_cut_1s"] {
+            if backend == "rex" {
+                let summary = run.summary(metric);
+                assert_eq!(summary["count"], 3, "{metric}: {summary}");
+                assert_eq!(summary["censored"], 0, "{metric}: {summary}");
+                assert_eq!(summary["failed"], 0, "{metric}: {summary}");
+                // The library resumed the stream by itself: no new attachment, and not one record lost or repeated.
+                assert_eq!(
+                    summary["loss"]["sent"], summary["loss"]["received"],
+                    "{metric}: {summary}"
+                );
+                assert_eq!(summary["loss"]["ended_early"], 0, "{metric}: {summary}");
+                for sample in run.of("sample", metric) {
+                    assert_eq!(sample["extra"]["reattached"], false, "{metric}");
+                    assert_eq!(sample["extra"]["repeats"], 0, "{metric}: {sample}");
+                }
+            } else {
+                let skipped = run.of("skipped", metric);
+                assert_eq!(skipped.len(), 1, "{metric}: {:?}", run.records);
+                assert!(
+                    skipped[0]["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("one connection"),
+                    "{}",
+                    skipped[0]
+                );
+            }
+        }
+    }
+}
+
 /// A run on a backend that is already running is refused without `--allow-attach`, before anything is attached to,
 /// and the refusal is the person's mistake (exit status 2). Uses a scratch instance only to have a real socket.
 // TEST:live_bench[a_running_backend_needs_allow_attach]

@@ -11,6 +11,7 @@
 //! | `input_integrity` | Whether bytes sent as input reach the program unchanged, one series per kind of input (module `input_integrity`). |
 //! | `flood` | How much of a burst of output arrives and how fast, with a fast and a stalled caller (module `flood`). |
 //! | `scale` | Time and memory with 1, 8 and 32 attached terminals (module `scale`). |
+//! | `reconnect` | What a cut connection costs the caller and loses, through a relay that cuts it on purpose (module `reconnect`). |
 //!
 //! A sample that waits longer than [`SAMPLE_TIMEOUT`](super::harness::SAMPLE_TIMEOUT) is written as censored at the time
 //! it waited, so a slow backend cannot look faster by timing out.
@@ -32,11 +33,14 @@ use super::harness::{
     Attached, Case, End, Flow, SAMPLE_TIMEOUT, SETTLE, Scanner, pump, send_request, settle, usage,
 };
 use super::input_integrity;
+#[cfg(unix)]
+use super::reconnect;
 use super::record::{Header, Loss, Outcome, Recorder, Sample, Series, new_run_id};
 use super::scale;
 use super::world_latency;
 use crate::live::{self, Live};
 use crate::probe;
+use crate::source::Source;
 
 /// How long the other half of a measurement may take after the first half arrived.
 const GRACE: Duration = Duration::from_secs(2);
@@ -72,6 +76,9 @@ pub enum Scenario {
     /// Time and memory with many terminals attached at once.
     #[value(name = "scale")]
     Scale,
+    /// What a cut connection costs the caller and loses.
+    #[value(name = "reconnect")]
+    Reconnect,
 }
 
 impl Scenario {
@@ -87,6 +94,8 @@ impl Scenario {
             Scenario::InputIntegrity => input_integrity::NAME,
             Scenario::Flood => flood::NAME,
             Scenario::Scale => scale::NAME,
+            // The scenario needs a relay on a Unix socket, so its module exists on Unix only; the name does not.
+            Scenario::Reconnect => "reconnect",
         }
     }
 
@@ -100,6 +109,8 @@ impl Scenario {
             Scenario::Flood => 5,
             // Every count of terminals opens and attaches them again for every sample.
             Scenario::Scale => 5,
+            // Four cases, each cut in a terminal of its own; a cut with an outage takes a second or more.
+            Scenario::Reconnect => 5,
             _ => 30,
         }
     }
@@ -111,6 +122,7 @@ impl Scenario {
             Scenario::InputIntegrity => 1,
             Scenario::Flood => 1,
             Scenario::Scale => 1,
+            Scenario::Reconnect => 1,
             _ => 3,
         }
     }
@@ -120,6 +132,9 @@ impl Scenario {
         match self {
             Scenario::FirstByte => vec![0, 10_000],
             Scenario::LiveReady | Scenario::ReadyOffset => vec![0, 10_000, 100_000],
+            // The link cases attach again after the cut: once with no history asked for, once with a screenful and
+            // more of it (the probe's records fill the terminal's scrollback while it ticks).
+            Scenario::Reconnect => vec![0, 2_000],
             // The history does not matter to the rest: they need a probe's screen or no screen, never its history.
             Scenario::EchoLatency
             | Scenario::ResizeSettle
@@ -151,6 +166,9 @@ pub struct Plan {
     /// The backend processes that were on the machine before the scratch instance started, so that `scale` can read
     /// the instance's own memory; `None` on a backend that was already running (no reading of its memory then).
     pub baseline: Option<Vec<u32>>,
+    /// Where the backend is, so that `reconnect` can put a relay in front of its socket; `None` when the caller does
+    /// not know (the scenario then writes its cases as skipped).
+    pub source: Option<Source>,
 }
 
 impl Plan {
@@ -170,6 +188,7 @@ impl Plan {
             probe_exe,
             panes: scale::default_panes(),
             baseline: None,
+            source: None,
         }
     }
 }
@@ -215,7 +234,7 @@ pub fn run(
     };
     // Four scenarios do not run once per history size: `world_latency` starts no probe terminal at all,
     // `input_integrity` and `flood` start their own, with the probe in `bytes` or `burst` mode, for every case, and
-    // `scale` starts as many as its counts ask for.
+    // `scale` starts as many as its counts ask for, and `reconnect` one for every sample.
     if plan.scenario == Scenario::WorldLatency {
         let mut series = Vec::new();
         let result = world_latency::run(live, plan, SAMPLE_TIMEOUT, &mut series);
@@ -239,6 +258,20 @@ pub fn run(
         let result = scale::run(live, plan, scale::LIMIT, &mut series);
         flush(&mut recorder, &series, notes)?;
         return result;
+    }
+    if plan.scenario == Scenario::Reconnect {
+        #[cfg(unix)]
+        {
+            let mut series = Vec::new();
+            let result = reconnect::run(live, plan, reconnect::LIMIT, &mut series);
+            flush(&mut recorder, &series, notes)?;
+            return result;
+        }
+        #[cfg(not(unix))]
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "reconnect puts a relay in front of a Unix socket; this system has none",
+        ));
     }
     for &history in &plan.histories {
         if plan.scenario == Scenario::ReadyOffset && live.kind() == BackendKind::Herdr {
@@ -319,6 +352,10 @@ fn run_case(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> Resul
         Scenario::Flood => Err(usage("flood starts a terminal of its own for every sample")),
         // Run by `run` itself: it opens as many terminals as the count asks for.
         Scenario::Scale => Err(usage("scale opens its own terminals for every count")),
+        // Run by `run` itself: its terminals have the probe in tick mode and are reached through a relay.
+        Scenario::Reconnect => Err(usage(
+            "reconnect starts a terminal of its own for every sample",
+        )),
     }
 }
 
