@@ -4,7 +4,7 @@
 name = "dogr-shell-cli"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.98.1"
+rust-version = "1.100.1"
 description = "Command-line tool (dgr) that shows and measures terminal backends through dogr-shell."
 repository = "https://github.com/mithyer/dogr-shell"
 license = "Apache-2.0"

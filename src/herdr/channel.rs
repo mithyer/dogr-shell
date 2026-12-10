@@ -317,7 +317,7 @@ impl ChannelHandle {
         let took = self
             .flow
             .in_flight
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                 Some(n.saturating_sub(bytes))
             })
             .map_or(0, |before| before.min(bytes));
@@ -393,11 +393,13 @@ impl Channel {
         match (&item, self.ack) {
             (ChannelItem::Data(bytes), AckMode::OnTake) => self.handle.acknowledge(bytes.len()),
             (ChannelItem::Resize { .. }, _) => {
-                let _ = self.handle.flow.resizes.fetch_update(
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                    |n| Some(n.saturating_sub(1)),
-                );
+                let _ =
+                    self.handle
+                        .flow
+                        .resizes
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                            Some(n.saturating_sub(1))
+                        });
             }
             _ => {}
         }

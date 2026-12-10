@@ -3,7 +3,7 @@
 name = "dogr-shell"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.98.1"
+rust-version = "1.100.1"
 description = "A Rust library for terminal session backends, starting with herdr-core and Rex."
 repository = "https://github.com/mithyer/dogr-shell"
 readme = "README.md"
