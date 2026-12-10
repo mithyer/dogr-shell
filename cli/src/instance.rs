@@ -69,7 +69,7 @@ pub fn resolve_program(flag: Option<&Path>, variable: &str, what: &str) -> Resul
 }
 
 /// The process ids and command lines of every process on the machine.
-fn processes() -> Vec<(u32, String)> {
+pub(crate) fn processes() -> Vec<(u32, String)> {
     let Ok(out) = Command::new("ps").args(["-axo", "pid=,command="]).output() else {
         return Vec::new();
     };
@@ -86,7 +86,7 @@ fn processes() -> Vec<(u32, String)> {
 /// The ids of every process below `root` in the process tree (children, their children and so on).
 ///
 /// * `root` - the process whose descendants are wanted.
-fn descendants(root: u32) -> Vec<u32> {
+pub(crate) fn descendants(root: u32) -> Vec<u32> {
     let Ok(out) = Command::new("ps").args(["-axo", "pid=,ppid="]).output() else {
         return Vec::new();
     };
@@ -116,7 +116,7 @@ fn descendants(root: u32) -> Vec<u32> {
 /// a permission error.
 ///
 /// * `pid` - the process id.
-fn alive(pid: u32) -> bool {
+pub(crate) fn alive(pid: u32) -> bool {
     Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "pid="])
         .output()
@@ -126,7 +126,7 @@ fn alive(pid: u32) -> bool {
 /// Sends `SIGTERM` to a process this module owns or can prove is its own.
 ///
 /// * `pid` - the process id.
-fn terminate(pid: u32) {
+pub(crate) fn terminate(pid: u32) {
     let _ = Command::new("kill")
         .args(["-TERM", &pid.to_string()])
         .stderr(Stdio::null())
@@ -642,7 +642,7 @@ impl Drop for Scratch {
 /// The error of a request the person must change.
 ///
 /// * `message` - what is wrong and what to do about it.
-fn invalid(message: impl Into<String>) -> Error {
+pub(crate) fn invalid(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Unsupported, message).with_action(ActionRequired::InvalidInput)
 }
 
@@ -804,7 +804,7 @@ impl Kept {
 ///
 /// * `path` - the file.
 /// * `text` - what to write.
-fn write_private(path: &Path, text: &str) -> Result<(), Error> {
+pub(crate) fn write_private(path: &Path, text: &str) -> Result<(), Error> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()

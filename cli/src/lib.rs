@@ -18,4 +18,6 @@ pub mod saved;
 #[cfg(unix)]
 pub mod scratch;
 pub mod source;
+#[cfg(unix)]
+pub mod sshd;
 pub mod term;
