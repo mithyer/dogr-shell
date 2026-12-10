@@ -7,6 +7,8 @@
 
 pub mod bench;
 #[cfg(unix)]
+pub mod cut;
+#[cfg(unix)]
 pub mod instance;
 pub mod live;
 pub mod memory;
