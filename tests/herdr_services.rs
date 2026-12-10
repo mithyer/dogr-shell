@@ -325,6 +325,56 @@ fn a_machine_is_removed_and_connected_by_its_id() {
     finish(conn, core);
 }
 
+/// A machine is renamed by its id: the core is asked by the name it has now, the answer keeps the id under the new
+/// name, a refused name keeps its kind, and an empty name or the core's own machine never reaches the core.
+// TEST:herdr_services[a_machine_is_renamed_by_its_id]
+#[test]
+fn a_machine_is_renamed_by_its_id() {
+    let (conn, core) = connect(|core| {
+        core.handshake();
+        let list = json!({"machines": [
+            {"name": "box", "id": "box-id", "target": "me@box", "state": "connected"}]});
+        // First a good rename, then one the core refuses because another machine has the name.
+        for taken in [false, true] {
+            let (id, listed, _) = core.request();
+            assert_eq!(listed, "machine.list");
+            core.reply(id, list.clone());
+            let (id, called, params) = core.request();
+            assert_eq!(called, "machine.rename");
+            if taken {
+                assert_eq!(params, json!({"machine": "box", "new_name": "other"}));
+                core.reply_error(
+                    id,
+                    json!({"code": -32000, "message": "name taken", "data": {"kind": "name_taken"}}),
+                );
+            } else {
+                assert_eq!(params, json!({"machine": "box", "new_name": "shelf"}));
+                core.reply(
+                    id,
+                    json!({"name": "shelf", "id": "box-id", "target": "me@box", "state": "connected"}),
+                );
+            }
+        }
+        core.drain();
+    });
+    let renamed = conn.rename(&boxed(), "shelf", quick()).unwrap();
+    assert_eq!(renamed.id, boxed());
+    assert_eq!(renamed.name, "shelf");
+    let taken = conn.rename(&boxed(), "other", quick()).unwrap_err();
+    assert_eq!(taken.kind, ErrorKind::Conflict);
+    assert_eq!(taken.action, Some(ActionRequired::NameTaken));
+    // Refused before any call: an empty name and the machine the core runs on.
+    assert_eq!(
+        conn.rename(&boxed(), "   ", quick()).unwrap_err().action,
+        Some(ActionRequired::InvalidInput)
+    );
+    assert_eq!(
+        conn.rename(&host(), "x", quick()).unwrap_err().kind,
+        ErrorKind::Unsupported
+    );
+    finish(conn, core);
+}
+
 /// A program is run on the machine named and its output comes back as bytes with the way it ended.
 // TEST:herdr_services[a_program_is_run_and_its_output_is_read]
 #[test]

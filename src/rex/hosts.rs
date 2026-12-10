@@ -159,6 +159,59 @@ pub(crate) fn put_params(add: &MachineAdd) -> Result<Value, Error> {
     Ok(json!({ "host": { "label": name, "endpoints": add.endpoints } }))
 }
 
+/// Makes the parameters of `hosts.put` that rename a host (design D37).
+///
+/// `hosts.put` with an `id` replaces the whole host, so every field the list gave (`icon`, `added_from`, `host_id`)
+/// is sent back unchanged; only the label differs. `updated_at` is left out because the server sets it.
+///
+/// * `list` - the answer of `hosts.list`, the raw records.
+/// * `id` - the id of the host, as the list shows it.
+/// * `new_name` - the new label.
+///
+/// # Errors
+/// `Protocol` with `InvalidInput` when the name is empty or longer than 64 characters; `NotFound` when the list has no
+/// host with that id; `Protocol` when the record has no id (a put without one would add a host); `Unsupported` when
+/// the configuration file declares the host (the file would undo a rename made here). Nothing is sent then.
+// TEST:rex_hosts[a_host_is_renamed_with_every_field_it_had]
+pub(crate) fn rename_params(list: &Value, id: &str, new_name: &str) -> Result<Value, Error> {
+    let invalid = |text: &str| {
+        Error::new(ErrorKind::Protocol, text).with_action(ActionRequired::InvalidInput)
+    };
+    if new_name.trim().is_empty() {
+        return Err(invalid("the host's new name is empty"));
+    }
+    if new_name.chars().count() > LABEL_MAX {
+        return Err(invalid("a Rex host's name has at most 64 characters"));
+    }
+    let mut host = list
+        .get("hosts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|host| host.get("id").and_then(Value::as_str) == Some(id))
+        .and_then(Value::as_object)
+        .cloned()
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::NotFound,
+                format!("the server's host list has no host with the id {id:?}"),
+            )
+        })?;
+    if let Some(source) = host
+        .get("source")
+        .and_then(Value::as_str)
+        .filter(|source| !source.is_empty())
+    {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            format!("this host is declared in the configuration file ({source}); rename it there"),
+        ));
+    }
+    host.remove("updated_at");
+    host.insert("label".into(), new_name.into());
+    Ok(json!({ "host": host }))
+}
+
 /// Reads the answer of `hosts.put` into the entry that was stored.
 ///
 /// * `reply` - the answer's payload.
@@ -330,5 +383,37 @@ mod tests {
             })
             .is_ok()
         );
+    }
+
+    /// A rename sends back every field of the host with only the label changed (`hosts.put` with an id replaces the
+    /// whole host); a host the file declares, a missing host and a bad name are refused before anything is sent.
+    // TEST:rex_hosts[a_host_is_renamed_with_every_field_it_had]
+    #[test]
+    fn a_host_is_renamed_with_every_field_it_had() {
+        let list = json!({"hosts": [
+            {"id": "host:a", "label": "studio", "host_id": "host-9", "icon": "desktop",
+             "added_from": "dogr", "endpoints": ["studio.example.test"], "updated_at": "2026-01-01T00:00:00Z"},
+            {"id": "host:f", "label": "filed", "source": "/home/x/.config/rex/hosts.toml", "endpoints": []},
+        ], "hash": "h"});
+        let params = rename_params(&list, "host:a", "shelf").unwrap();
+        assert_eq!(
+            params,
+            json!({"host": {"id": "host:a", "label": "shelf", "host_id": "host-9", "icon": "desktop",
+                "added_from": "dogr", "endpoints": ["studio.example.test"]}})
+        );
+        // Only the label differs from what the list said, and the server's own stamp is not sent back.
+        assert!(params["host"].get("updated_at").is_none());
+
+        let source = rename_params(&list, "host:f", "shelf").unwrap_err();
+        assert_eq!(source.kind, ErrorKind::Unsupported);
+        assert!(source.message.contains("configuration file"), "{source}");
+        let missing = rename_params(&list, "host:none", "shelf").unwrap_err();
+        assert_eq!(missing.kind, ErrorKind::NotFound);
+        for name in ["", "   ", &"x".repeat(65)] {
+            let error = rename_params(&list, "host:a", name).unwrap_err();
+            assert_eq!(error.action, Some(ActionRequired::InvalidInput), "{name:?}");
+        }
+        // The length counts characters, not bytes.
+        assert!(rename_params(&list, "host:a", &"é".repeat(64)).is_ok());
     }
 }

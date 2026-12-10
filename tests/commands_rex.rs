@@ -85,9 +85,15 @@ fn start() -> (FakeRex, Blocks, RexLive) {
                 code: "conflict",
                 message: "the label \"studio\" is already used by the host at studio.example.test",
             },
+            // A put that carries an id replaces that host and keeps the id; one with no id makes a new host. The
+            // label `ghost` is a host that went between the list and the put: the server then adds a new one.
             "hosts.put" => Answer::Ok(json!({"host": {
                 "label": payload["host"]["label"], "endpoints": payload["host"]["endpoints"],
-                "id": "host:new"}, "hash": "h2"})),
+                "id": if payload["host"]["label"] == "ghost" {
+                    json!("host:stray")
+                } else {
+                    payload["host"].get("id").cloned().unwrap_or_else(|| json!("host:new"))
+                }}, "hash": "h2"})),
             // Removing a host: one that went in the meantime is `removed: false`, not an error.
             "hosts.remove" => Answer::Ok(json!({
                 "removed": payload["id"] != "host:c", "hash": "h3"})),
@@ -858,6 +864,82 @@ fn layout_refuses_what_cannot_be_arranged_before_any_call() {
     ] {
         assert!(sent(&fake, method).is_empty(), "{method}");
     }
+}
+
+/// A host is renamed by its name or its id: the put carries the id and every field the list gave, so the server
+/// replaces that one host; a taken label is a conflict of the kind `NameTaken`; a host that went in the meantime is
+/// not found and the one the server added by mistake is taken out again; the server itself is refused.
+// TEST:commands_rex[a_host_is_renamed]
+#[test]
+fn a_host_is_renamed() {
+    let (fake, _blocks, live) = start();
+    assert!(live.supports(CommandName::MachineRename));
+    let Reply::MachineRename(renamed) = live
+        .execute(
+            &Command::MachineRename {
+                machine: "studio".into(),
+                name: "shelf".into(),
+            },
+            quick(),
+        )
+        .unwrap()
+    else {
+        panic!("not a rename")
+    };
+    assert_eq!(
+        (renamed.id.as_str(), renamed.name.as_str()),
+        ("host:a", "shelf")
+    );
+    assert_eq!(renamed.origin, Origin::AddressBook);
+    assert_eq!(
+        sent(&fake, "hosts.put"),
+        [json!({"host": {"id": "host:a", "label": "shelf",
+            "endpoints": ["studio.example.test", "unix:///tmp/studio.sock"]}})],
+        "the id goes with it, so the server replaces the host instead of adding one"
+    );
+    // By the id as well.
+    let again = live.machine_rename("host:a", "pier", quick()).unwrap();
+    assert_eq!(again.id, "host:a");
+
+    // A label another host has is refused by the server: a conflict that says which kind.
+    let taken = live
+        .machine_rename("host:a", "studio", quick())
+        .unwrap_err();
+    assert_eq!(taken.kind, ErrorKind::Conflict);
+    assert_eq!(taken.action, Some(dogr_shell::ActionRequired::NameTaken));
+
+    // The server put a new host where the old one was: that one is removed again and the rename is not found.
+    let stray = live.machine_rename("host:a", "ghost", quick()).unwrap_err();
+    assert_eq!(stray.kind, ErrorKind::NotFound);
+    assert_eq!(
+        sent(&fake, "hosts.remove"),
+        [json!({"id": "host:stray"})],
+        "only the host the put made is removed"
+    );
+
+    // Refused before any put: an empty or too long name, the server itself, and a host nobody listed.
+    let before = sent(&fake, "hosts.put").len();
+    for name in ["", "  ", &"x".repeat(65)] {
+        let error = live.machine_rename("studio", name, quick()).unwrap_err();
+        assert_eq!(
+            error.action,
+            Some(dogr_shell::ActionRequired::InvalidInput),
+            "{name:?}"
+        );
+    }
+    assert_eq!(
+        live.machine_rename("host-1", "x", quick())
+            .unwrap_err()
+            .kind,
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        live.machine_rename("nobody", "x", quick())
+            .unwrap_err()
+            .kind,
+        ErrorKind::NotFound
+    );
+    assert_eq!(sent(&fake, "hosts.put").len(), before);
 }
 
 /// A host is added by name and addresses and removed by the name or the id that `machine ls` shows: `hosts.put` never

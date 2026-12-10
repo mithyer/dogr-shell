@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cancel::CallOptions;
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 use crate::model::{ConnectionId, Machine, PaneId, ScopedMachineId, Size};
 use crate::stream::DisplayFacts;
 
@@ -172,6 +172,35 @@ pub trait MachineAdmin {
     /// # Errors
     /// The errors of [`MachineAdmin::remove`].
     fn connect(&self, machine: &ScopedMachineId, options: CallOptions) -> Result<Machine, Error>;
+
+    /// Gives an added machine a new name. Only this backend's name for it changes; addresses that use the old name
+    /// stop working (design D37).
+    ///
+    /// The default answers `Unsupported`, so a backend that cannot rename needs no code for it.
+    ///
+    /// # Parameters
+    /// - `machine`: the machine to rename.
+    /// - `new_name`: its new name; not empty.
+    /// - `options`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// The machine as it is called now.
+    ///
+    /// # Errors
+    /// `Protocol` with `ActionRequired::InvalidInput` for an empty name; `Conflict` with `NameTaken`;
+    /// otherwise the errors of [`MachineAdmin::remove`].
+    fn rename(
+        &self,
+        machine: &ScopedMachineId,
+        new_name: &str,
+        options: CallOptions,
+    ) -> Result<Machine, Error> {
+        let _ = (machine, new_name, options);
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "this backend cannot rename a machine",
+        ))
+    }
 }
 
 /// What a program run on a machine left behind.

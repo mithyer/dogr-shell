@@ -24,7 +24,7 @@ pub fn std_hello() -> Value {
         "core": {"id": "core-1", "name": "fake"},
         "methods": ["hello", "terminal.run", "terminal.list", "terminal.attach", "terminal.put", "terminal.kill",
                     "terminal.label", "doc.get", "doc.set", "events.subscribe", "machine.add", "machine.exec",
-                    "machine.list", "machine.connect", "machine.rm"],
+                    "machine.list", "machine.connect", "machine.rm", "machine.rename"],
         "features": ["automatic_input", "resize_notifications"]
     })
 }

@@ -280,6 +280,28 @@ impl MachineAdmin for Connection {
             )
         })
     }
+
+    // TEST:herdr_services[a_machine_is_renamed_by_its_id]
+    fn rename(
+        &self,
+        machine: &ScopedMachineId,
+        new_name: &str,
+        options: CallOptions,
+    ) -> Result<Machine, Error> {
+        require(self, "machine.rename")?;
+        if new_name.trim().is_empty() {
+            return Err(invalid("the machine's new name is empty"));
+        }
+        // The core takes the machine's name as it is now, so the id is turned into it first.
+        let name = machine_name(self, machine, &options)?;
+        let entry = self.call(
+            "machine.rename",
+            json!({ "machine": name, "new_name": new_name }),
+            options.mutating(),
+        )?;
+        mapping::machine_from_entry(&machine.connection, &entry)
+            .ok_or_else(|| Error::new(ErrorKind::Protocol, "machine.rename: the reply has no name"))
+    }
 }
 
 impl MachineExec for Connection {

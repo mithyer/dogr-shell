@@ -408,7 +408,7 @@ fn machines_files_and_documents_work_on_a_real_core() {
     assert_eq!(core.shutdown(), Vec::<u32>::new(), "processes left behind");
 }
 
-/// A machine is added, connected and removed on a real core by the commands, by the name that `machine ls` shows. The
+/// A machine is added, connected, renamed and removed on a real core by the commands, by the name that `machine ls` shows. The
 /// "other machine" is a second scratch session reached through `sh -c` (`via`), so no network and no real computer
 /// are touched; the core's own host is refused for the removal and the connection.
 // TEST:commands_herdr_live[a_machine_is_added_connected_and_removed_on_a_real_core]
@@ -477,10 +477,49 @@ fn a_machine_is_added_connected_and_removed_on_a_real_core() {
             );
         }
 
+        // A rename by the name and then by the id: the machine keeps its id and its link, the old name is gone, and
+        // the core's own host cannot be renamed.
+        for (text, name) in [("loop", "loop2"), (added.id.as_str(), "loop3")] {
+            let Reply::MachineRename(renamed) = live
+                .execute(
+                    &Command::MachineRename {
+                        machine: text.into(),
+                        name: name.into(),
+                    },
+                    call(),
+                )
+                .unwrap_or_else(|e| panic!("rename {text}: {e}"))
+            else {
+                panic!("not a rename")
+            };
+            assert_eq!(
+                (renamed.id.as_str(), renamed.name.as_str()),
+                (added.id.as_str(), name)
+            );
+            let names: Vec<String> = live
+                .machines(call())
+                .unwrap()
+                .into_iter()
+                .map(|m| m.name)
+                .collect();
+            assert!(names.iter().any(|n| n == name), "{names:?}");
+            assert!(!names.iter().any(|n| n == "loop"), "{names:?}");
+        }
+        assert_eq!(
+            live.machine_rename(&host.name, "x", call())
+                .unwrap_err()
+                .kind,
+            ErrorKind::Unsupported
+        );
+        let old = live
+            .machine_rename("loop", "again", call())
+            .expect_err("the old name is gone");
+        assert_eq!(old.kind, ErrorKind::NotFound);
+
         assert_eq!(
             live.execute(
                 &Command::MachineRm {
-                    machine: "loop".into()
+                    machine: "loop3".into()
                 },
                 call()
             )
@@ -489,7 +528,7 @@ fn a_machine_is_added_connected_and_removed_on_a_real_core() {
         );
         assert_eq!(live.machines(call()).unwrap().len(), 1);
         let gone = live
-            .machine_rm("loop", call())
+            .machine_rm("loop3", call())
             .expect_err("it was removed already");
         assert_eq!(gone.kind, ErrorKind::NotFound);
         live.close();

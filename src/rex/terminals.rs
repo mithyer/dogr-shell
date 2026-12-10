@@ -185,6 +185,49 @@ impl Terminals for RexLive {
         }
     }
 
+    // TEST:commands_rex[a_host_is_renamed]
+    fn machine_rename(
+        &self,
+        machine: &str,
+        name: &str,
+        call: CallOptions,
+    ) -> Result<MachineEntry, Error> {
+        let mut read = call.clone();
+        read.mutating = false;
+        let reply = self.connection().call("hosts.list", json!({}), read)?;
+        let facts = self.connection().facts();
+        let mut list = vec![hosts::own(facts, self.machine_name())];
+        list.extend(hosts::address_book(&reply, &facts.host_id)?);
+        let entry = find_machine(&list, machine)?;
+        let params = hosts::rename_params(&reply, &entry.id, name)?;
+        let stored = self
+            .connection()
+            .call("hosts.put", params, call.clone().mutating())
+            // A label that another host has comes back as a plain conflict; say which kind, as `machine_add` does.
+            .map_err(|error| {
+                if error.kind == ErrorKind::Conflict && error.action.is_none() {
+                    error.with_action(ActionRequired::NameTaken)
+                } else {
+                    error
+                }
+            })?;
+        let renamed = hosts::added(&stored)?;
+        // A put whose id is no longer in the list ADDS a host under a new id (verified on Rex Server 1.0.1). That
+        // happens only when the host was removed between the two calls: take the new one back out and say so.
+        if renamed.id != entry.id {
+            let _ = self.connection().call(
+                "hosts.remove",
+                json!({ "id": renamed.id }),
+                call.mutating(),
+            );
+            return Err(Error::new(
+                ErrorKind::NotFound,
+                format!("the server no longer lists the host {machine:?}"),
+            ));
+        }
+        Ok(renamed)
+    }
+
     // TEST:commands_rex[a_terminal_address_is_read_from_text]
     fn terminal(&self, text: &str) -> Result<Terminal, Error> {
         let rest = text.strip_prefix(PREFIX).unwrap_or(text);

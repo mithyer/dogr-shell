@@ -200,7 +200,7 @@ pub(crate) fn invalid(message: impl Into<String>) -> Error {
 ///
 /// # Errors
 /// `Protocol` with `InvalidInput` for an empty text; `NotFound` when no entry has that id or name; `Unsupported` when
-/// it names the backend's own host, which is not an added machine and cannot be removed or connected.
+/// it names the backend's own host, which is not an added machine and cannot be removed, renamed or connected.
 // TEST:commands_model[a_machine_is_found_by_id_then_by_name]
 pub fn find<'a>(entries: &'a [MachineEntry], text: &str) -> Result<&'a MachineEntry, Error> {
     if text.is_empty() {
@@ -220,7 +220,7 @@ pub fn find<'a>(entries: &'a [MachineEntry], text: &str) -> Result<&'a MachineEn
         return Err(Error::new(
             ErrorKind::Unsupported,
             format!(
-                "{text:?} is the machine this connection runs on, not an added one; it cannot be removed or connected"
+                "{text:?} is the machine this connection runs on, not an added one; it cannot be removed, renamed or connected"
             ),
         ));
     }

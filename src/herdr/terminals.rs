@@ -140,6 +140,7 @@ impl Terminals for HerdrLive {
             CommandName::MachineAdd => "machine.add",
             CommandName::MachineRm => "machine.rm",
             CommandName::MachineConnect => "machine.connect",
+            CommandName::MachineRename => "machine.rename",
             CommandName::FileRead => "file.read",
             CommandName::DocGet => "doc.get",
         };
@@ -194,6 +195,18 @@ impl Terminals for HerdrLive {
         let id = self.added_machine(machine, &call)?;
         let machine = self.connection().connect(&id, call)?;
         Ok(MachineEntry::from_machine(&machine))
+    }
+
+    // TEST:commands_herdr[a_machine_is_renamed]
+    fn machine_rename(
+        &self,
+        machine: &str,
+        name: &str,
+        call: CallOptions,
+    ) -> Result<MachineEntry, Error> {
+        let id = self.added_machine(machine, &call)?;
+        let renamed = self.connection().rename(&id, name, call)?;
+        Ok(MachineEntry::from_machine(&renamed))
     }
 
     // TEST:commands_herdr[machines_files_and_documents_are_read]

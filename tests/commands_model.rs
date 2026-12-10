@@ -120,6 +120,10 @@ fn every_command() -> Vec<Command> {
         Command::MachineConnect {
             machine: "box".into(),
         },
+        Command::MachineRename {
+            machine: "box".into(),
+            name: "shelf".into(),
+        },
         Command::FileRead {
             on: Some("box".into()),
             file: ReadFile {
@@ -171,6 +175,7 @@ fn reply_to(command: &Command) -> Reply {
         Command::MachineAdd { .. } => Reply::MachineAdd(machine_entry()),
         Command::MachineRm { .. } => Reply::MachineRm,
         Command::MachineConnect { .. } => Reply::MachineConnect(machine_entry()),
+        Command::MachineRename { .. } => Reply::MachineRename(machine_entry()),
         Command::FileRead { .. } => Reply::FileRead(FileText {
             text: "a\nb\n".into(),
             first: 2,
@@ -336,6 +341,7 @@ fn every_command_has_a_name_and_one_variant_each() {
             "machine_add",
             "machine_rm",
             "machine_connect",
+            "machine_rename",
             "file_read",
             "doc_get"
         ]
@@ -364,7 +370,8 @@ fn every_command_has_a_name_and_one_variant_each() {
             "layout",
             "machine_add",
             "machine_rm",
-            "machine_connect"
+            "machine_connect",
+            "machine_rename"
         ]
     );
 }

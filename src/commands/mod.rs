@@ -375,6 +375,33 @@ pub trait Terminals: Live {
         Err(self.unsupported("way to connect a machine"))
     }
 
+    /// Gives an added machine a new name (design D37). Only this backend's name for the machine changes, and an
+    /// address that uses the old name (`machine/t7` on herdr-core) stops working.
+    ///
+    /// # Parameters
+    /// - `machine`: the machine's id or name as [`Terminals::machines`] shows it (an id wins over a name).
+    /// - `name`: the new name; not empty (Rex: at most 64 characters).
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// The machine under its new name. Its id is the one it had when the backend keeps ids apart from names.
+    ///
+    /// # Errors
+    /// As [`Terminals::machine_rm`]; `Protocol` with `InvalidInput` for an empty or too long name; `Conflict` with
+    /// `NameTaken` for a name another machine has (Rex compares without case, and the machine's own name in other
+    /// letters is allowed); `Unsupported` for a Rex host that the configuration file declares.
+    // TEST:commands_herdr[a_machine_is_renamed]
+    // TEST:commands_rex[a_host_is_renamed]
+    fn machine_rename(
+        &self,
+        machine: &str,
+        name: &str,
+        call: CallOptions,
+    ) -> Result<MachineEntry, Error> {
+        let _ = (machine, name, call);
+        Err(self.unsupported("way to rename a machine"))
+    }
+
     /// Reads lines of a text file on a machine.
     ///
     /// # Parameters
@@ -497,6 +524,9 @@ pub trait Terminals: Live {
             }
             Command::MachineConnect { machine } => {
                 Reply::MachineConnect(self.machine_connect(machine, call)?)
+            }
+            Command::MachineRename { machine, name } => {
+                Reply::MachineRename(self.machine_rename(machine, name, call)?)
             }
             Command::FileRead { on, file } => {
                 Reply::FileRead(self.read_file(on.as_deref(), file, call)?)

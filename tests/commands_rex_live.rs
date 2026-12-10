@@ -221,11 +221,50 @@ fn every_command_works_on_a_real_server() {
             .execute(&add(&"n".repeat(65), "x.example.test"), call())
             .unwrap_err();
         assert_eq!(long.action, Some(ActionRequired::InvalidInput));
-        // The name works for the removal; the second removal does not find it, and the server itself is not removable.
+        // A rename keeps the id and the addresses (the put replaces the whole host), and a case-only change of its own
+        // name is allowed; another host's name, in any case, is a name-taken conflict; the server is not renamable.
+        let rename = |machine: &str, name: &str| {
+            live.execute(
+                &Command::MachineRename {
+                    machine: machine.into(),
+                    name: name.into(),
+                },
+                call(),
+            )
+        };
+        let Reply::MachineRename(renamed) = rename("dgr-made-up", "dgr-renamed").unwrap() else {
+            panic!("not a rename")
+        };
+        assert_eq!(
+            (renamed.id.as_str(), renamed.name.as_str()),
+            (stored.id.as_str(), "dgr-renamed")
+        );
+        let after = machines(&live);
+        assert_eq!(after.len(), 2, "no host was added by the rename: {after:?}");
+        assert_eq!(after[1].id, stored.id);
+        assert_eq!(after[1].endpoints, ["made-up.example.test"]);
+        rename(&stored.id, "DGR-Renamed").expect("a case-only change of its own name");
+        live.execute(&add("dgr-second", "second.example.test"), call())
+            .unwrap();
+        let taken = rename("dgr-second", "dgr-RENAMED").unwrap_err();
+        assert_eq!(taken.kind, ErrorKind::Conflict, "{taken}");
+        assert_eq!(taken.action, Some(ActionRequired::NameTaken));
+        assert_eq!(
+            rename(alone[0].id.as_str(), "x").unwrap_err().kind,
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            rename("dgr-made-up", "again").unwrap_err().kind,
+            ErrorKind::NotFound,
+            "the old name is gone"
+        );
+        assert_eq!(machines(&live).len(), 3);
+        live.machine_rm("dgr-second", call()).unwrap();
+        // The new name works for the removal; the second removal does not find it, and the server itself is not removable.
         assert_eq!(
             live.execute(
                 &Command::MachineRm {
-                    machine: "dgr-made-up".into()
+                    machine: "DGR-Renamed".into()
                 },
                 call()
             )
@@ -233,7 +272,7 @@ fn every_command_works_on_a_real_server() {
             Reply::MachineRm
         );
         for (text, kind) in [
-            ("dgr-made-up", ErrorKind::NotFound),
+            ("DGR-Renamed", ErrorKind::NotFound),
             (alone[0].id.as_str(), ErrorKind::Unsupported),
         ] {
             let error = live

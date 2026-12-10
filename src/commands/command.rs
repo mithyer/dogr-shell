@@ -65,6 +65,8 @@ pub enum CommandName {
     MachineRm,
     /// Dial an added machine again now (herdr-core only).
     MachineConnect,
+    /// Give an added machine a new name.
+    MachineRename,
     /// Read lines of a text file on a machine (herdr-core only).
     FileRead,
     /// Read a named document of a machine (herdr-core only).
@@ -73,7 +75,7 @@ pub enum CommandName {
 
 impl CommandName {
     /// Every command, in the order the documentation lists them.
-    pub const ALL: [CommandName; 19] = [
+    pub const ALL: [CommandName; 20] = [
         CommandName::Ls,
         CommandName::Get,
         CommandName::Run,
@@ -91,6 +93,7 @@ impl CommandName {
         CommandName::MachineAdd,
         CommandName::MachineRm,
         CommandName::MachineConnect,
+        CommandName::MachineRename,
         CommandName::FileRead,
         CommandName::DocGet,
     ];
@@ -115,6 +118,7 @@ impl CommandName {
             CommandName::MachineAdd => "machine_add",
             CommandName::MachineRm => "machine_rm",
             CommandName::MachineConnect => "machine_connect",
+            CommandName::MachineRename => "machine_rename",
             CommandName::FileRead => "file_read",
             CommandName::DocGet => "doc_get",
         }
@@ -247,6 +251,13 @@ pub enum Command {
         /// The machine, as for `MachineRm`.
         machine: String,
     },
+    /// Give an added machine a new name.
+    MachineRename {
+        /// The machine: its id or name as `machine_ls` shows it.
+        machine: String,
+        /// Its new name. Addresses that use the old one stop working.
+        name: String,
+    },
     /// Read lines of a text file.
     FileRead {
         /// The machine that holds the file: its name or id as `machine_ls` shows it; the backend's own machine when
@@ -292,6 +303,7 @@ impl Command {
             Command::MachineAdd { .. } => CommandName::MachineAdd,
             Command::MachineRm { .. } => CommandName::MachineRm,
             Command::MachineConnect { .. } => CommandName::MachineConnect,
+            Command::MachineRename { .. } => CommandName::MachineRename,
             Command::FileRead { .. } => CommandName::FileRead,
             Command::DocGet { .. } => CommandName::DocGet,
         }
@@ -397,6 +409,8 @@ pub enum Reply {
     MachineRm,
     /// The machine as it is after the attempt to connect it.
     MachineConnect(MachineEntry),
+    /// The machine under its new name.
+    MachineRename(MachineEntry),
     /// The lines of a file.
     FileRead(FileText),
     /// The document and its version.
@@ -424,6 +438,7 @@ impl Reply {
             Reply::MachineAdd(_) => CommandName::MachineAdd,
             Reply::MachineRm => CommandName::MachineRm,
             Reply::MachineConnect(_) => CommandName::MachineConnect,
+            Reply::MachineRename(_) => CommandName::MachineRename,
             Reply::FileRead(_) => CommandName::FileRead,
             Reply::DocGet(_) => CommandName::DocGet,
         }

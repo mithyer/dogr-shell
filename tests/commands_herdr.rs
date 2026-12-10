@@ -22,7 +22,8 @@ use dogr_shell::herdr::HerdrLive;
 use dogr_shell::herdr::frame::{self, kind};
 use dogr_shell::live::{Route, StartOptions, Terminal};
 use dogr_shell::{
-    ActivityState, CallOptions, ConnectionId, ErrorKind, MachineId, PaneId, ScopedMachineId,
+    ActionRequired, ActivityState, CallOptions, ConnectionId, ErrorKind, MachineId, PaneId,
+    ScopedMachineId,
 };
 use dogr_shell::{LinkState, Origin, ReadFile};
 use serde_json::{Value, json};
@@ -145,6 +146,15 @@ fn serve(core: &mut FakeCore, hello: Value, calls: &Mutex<Vec<(String, Value)>>)
             "machine.connect" => json!({"name": "box", "id": "box-id", "target": "me@box",
                 "host": "boxhost", "state": "connected", "version": "1.2.3"}),
             "machine.rm" => json!({"removed": "box"}),
+            // A name the fake core already has is refused as the real one does, with its own kind.
+            "machine.rename" if params["new_name"] == "taken" => {
+                let error = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000,
+                    "message": "name taken", "data": {"kind": "name_taken"}}});
+                write_frame(&writer, 0, kind::DATA, error.to_string().as_bytes());
+                continue;
+            }
+            "machine.rename" => json!({"name": params["new_name"], "id": "box-id",
+                "target": "me@box", "host": "boxhost", "state": "connected", "version": "1.2.3"}),
             "doc.get" if params["name"] == "notes" => json!({"value": {"a": 1}, "version": 3}),
             "doc.get" => json!({"value": null, "version": 1}),
             "file.read" => json!({"text": "a\nb\n", "first": 1, "last": 2, "lines": 5}),
@@ -940,4 +950,72 @@ fn a_core_without_machine_add_is_unsupported_for_it_alone() {
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported);
     assert!(rig.of("machine.add").is_empty());
+}
+
+/// A machine is renamed by the name or the id that `machine ls` shows; the core is asked by the name it has now, the
+/// answer keeps the id, an empty name is refused before the core hears of it, a taken name is a conflict of its own
+/// kind, and the core's own machine and an unknown one are refused without a call.
+// TEST:commands_herdr[a_machine_is_renamed]
+#[test]
+fn a_machine_is_renamed() {
+    let (rig, live) = start(hello(&[]));
+    assert!(live.supports(CommandName::MachineRename));
+    let rename = |machine: &str, name: &str| {
+        live.execute(
+            &Command::MachineRename {
+                machine: machine.into(),
+                name: name.into(),
+            },
+            quick(),
+        )
+    };
+
+    // By the id: the core is asked by the name it has now, and the machine keeps its id under the new name.
+    let Reply::MachineRename(renamed) = rename("box-id", "shelf").unwrap() else {
+        panic!("not a rename")
+    };
+    assert_eq!(
+        (renamed.name.as_str(), renamed.id.as_str()),
+        ("shelf", "box-id")
+    );
+    assert_eq!(
+        rig.of("machine.rename"),
+        [json!({"machine": "box", "new_name": "shelf"})]
+    );
+
+    // Refused before the core hears of it: an empty name, the core's own machine, a machine nobody has.
+    for (machine, name, kind) in [
+        ("box", "  ", ErrorKind::Protocol),
+        ("fake", "x", ErrorKind::Unsupported),
+        ("nobody", "x", ErrorKind::NotFound),
+    ] {
+        let error = rename(machine, name).unwrap_err();
+        assert_eq!(error.kind, kind, "{machine}: {error}");
+    }
+    assert_eq!(rig.of("machine.rename").len(), 1);
+
+    // A name another machine has: the core says so and the kind tells the person what to change.
+    let error = rename("box", "taken").unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Conflict, "{error}");
+    assert_eq!(error.action, Some(ActionRequired::NameTaken), "{error}");
+}
+
+/// A core without `machine.rename` is unsupported for the rename alone, and nothing is sent.
+// TEST:commands_herdr[a_machine_is_renamed]
+#[test]
+fn a_core_without_machine_rename_is_unsupported_for_it_alone() {
+    let (rig, live) = start(hello(&["machine.rename"]));
+    assert!(!live.supports(CommandName::MachineRename));
+    assert!(live.supports(CommandName::MachineRm));
+    let error = live
+        .execute(
+            &Command::MachineRename {
+                machine: "box".into(),
+                name: "shelf".into(),
+            },
+            quick(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error}");
+    assert!(rig.of("machine.rename").is_empty());
 }
