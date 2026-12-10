@@ -25,6 +25,9 @@ pub struct HerdrLive {
     host: ScopedMachineId,
     /// How the connection was reached.
     route: Route,
+    /// What to run when the connection is closed, for whatever the connection runs over (an `ssh` forward): see
+    /// [`HerdrLive::with_cleanup`].
+    cleanup: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl HerdrLive {
@@ -83,7 +86,20 @@ impl HerdrLive {
             id,
             host,
             route,
+            cleanup: None,
         }
+    }
+
+    /// Sets what runs after the connection is closed, and keeps what it captured alive for as long as this value
+    /// lives. A connection that runs over something the caller made (an `ssh` forward) hands that something in, so
+    /// that closing the connection also ends it and dropping this value cannot leave it behind.
+    ///
+    /// # Parameters
+    /// - `cleanup`: called after every [`Live::close`], so it must be safe to call more than once.
+    // TEST:live_start[a_cleanup_runs_when_the_connection_is_closed]
+    pub fn with_cleanup(mut self, cleanup: Box<dyn Fn() + Send + Sync>) -> HerdrLive {
+        self.cleanup = Some(cleanup);
+        self
     }
 
     /// The connection underneath, for the calls that only herdr-core has (machines, documents, files).
@@ -155,5 +171,8 @@ impl Live for HerdrLive {
 
     fn close(&self) {
         self.connection.close();
+        if let Some(cleanup) = &self.cleanup {
+            cleanup();
+        }
     }
 }

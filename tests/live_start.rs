@@ -106,6 +106,37 @@ fn a_herdr_terminal_is_started_and_stopped_through_live() {
     core.join().unwrap();
 }
 
+/// What a caller hands to [`HerdrLive::with_cleanup`] (an `ssh` forward) runs when the connection is closed, and
+/// the connection stays usable for its own close: the cleanup runs after it, once for every close.
+// TEST:live_start[a_cleanup_runs_when_the_connection_is_closed]
+#[test]
+fn a_cleanup_runs_when_the_connection_is_closed() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let (conn, core) = connect(|core| {
+        core.handshake();
+        core.drain();
+    });
+    let runs = Arc::new(AtomicU32::new(0));
+    let counted = runs.clone();
+    let live = HerdrLive::with_host(conn, connection_id(), host(), Route::SSH_FORWARD)
+        .with_cleanup(Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+    assert_eq!(live.route(), Route::SSH_FORWARD);
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "nothing runs before a close"
+    );
+    live.close();
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    // A second close is allowed: the cleanup is called again and must cope with that.
+    live.close();
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    core.join().unwrap();
+}
+
 /// A Rex start makes a session that holds one shell and keeps the ids of both; a stop destroys the session, and a
 /// herdr-core terminal is refused without a call.
 // TEST:live_start[a_terminal_started_by_a_live_connection_is_attached_and_stopped]
