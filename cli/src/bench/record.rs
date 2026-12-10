@@ -444,12 +444,11 @@ fn cpu_name() -> String {
     }
     #[cfg(target_os = "linux")]
     {
-        if let Ok(text) = std::fs::read_to_string("/proc/cpuinfo") {
-            if let Some(line) = text.lines().find(|l| l.starts_with("model name")) {
-                if let Some((_, name)) = line.split_once(':') {
-                    return name.trim().to_owned();
-                }
-            }
+        if let Ok(text) = std::fs::read_to_string("/proc/cpuinfo")
+            && let Some(line) = text.lines().find(|l| l.starts_with("model name"))
+            && let Some((_, name)) = line.split_once(':')
+        {
+            return name.trim().to_owned();
         }
     }
     "unknown".to_owned()
