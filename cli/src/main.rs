@@ -463,6 +463,15 @@ impl Command {
                 },
                 aim.force,
             ),
+            Command::Machine {
+                command: MachineCommand::Rename(args),
+            } => (
+                R::MachineRename {
+                    machine: args.machine.clone(),
+                    name: args.name.clone(),
+                },
+                args.force,
+            ),
             Command::File {
                 command:
                     FileCommand::Read {
@@ -510,6 +519,21 @@ enum MachineCommand {
     /// Dial a machine this tool added again now and print how it ended up. herdr-core only (a Rex client dials a
     /// host by itself, so this ends with exit status 3).
     Connect(MachineAim),
+    /// Give a machine this tool added a new name; it keeps its id and its terminals. Another machine needs
+    /// `--force`. Addresses that use the old name stop working. Prints the machine as saved.
+    Rename(MachineRenameArgs),
+}
+
+/// The arguments of `machine rename`.
+#[derive(clap::Args, Debug)]
+struct MachineRenameArgs {
+    /// The machine: an id or a name from `machine ls`.
+    machine: String,
+    /// The new name. herdr-core refuses one another machine has; Rex compares without case and allows 64 characters.
+    name: String,
+    /// Rename a machine that this tool did not add.
+    #[arg(long)]
+    force: bool,
 }
 
 /// The arguments of `machine add`. Which of them count depends on the backend; the library refuses the others before
@@ -1229,8 +1253,10 @@ fn run_terminal(
                         *entry = first;
                     }
                 }
-                // The machine an add or a connect gives back has the same personal names as one of the list.
-                Reply::MachineAdd(entry) | Reply::MachineConnect(entry) => {
+                // The machine an add, a connect or a rename gives back has the same personal names as one of the list.
+                Reply::MachineAdd(entry)
+                | Reply::MachineConnect(entry)
+                | Reply::MachineRename(entry) => {
                     if let Some(first) = MachineEntry::redact_all(std::slice::from_ref(entry))
                         .into_iter()
                         .next()

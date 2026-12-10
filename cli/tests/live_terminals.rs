@@ -567,7 +567,7 @@ fn a_saved_connection_is_read_only_until_it_is_allowed_to_write_on_rex() {
 /// Adds, lists, refuses and removes machines through the binary on a scratch Rex server, where a machine is a host
 /// address (no network is used): what the tool added is its own, a second configuration folder is a stranger that
 /// needs `--force`, a taken label and a request with a field of the other backend are refused with the right status,
-/// and `connect` is a command Rex does not have.
+/// a rename keeps the id and the addresses, and `connect` is a command Rex does not have.
 // TEST:live_terminals[machines_are_added_and_removed_through_the_tool_on_rex]
 #[test]
 #[ignore = "needs a Rex server program: set DOGR_SHELL_REX"]
@@ -664,6 +664,52 @@ fn machines_are_added_and_removed_through_the_tool_on_rex() {
     ])
     .ok("rex", "machine_add");
     let second = list(&rig.config)[1]["id"].as_str().unwrap().to_owned();
+
+    // A rename keeps the id and the addresses and leaves no second host; a name another host has (in any case) is a
+    // conflict; the empty name, the server itself and a name nobody has are refused; another configuration folder
+    // needs `--force`.
+    let reply = rig
+        .cmd(&["machine", "rename", "second", "third"])
+        .ok("rex", "machine_rename")["result"]
+        .clone();
+    assert_eq!(reply["name"], "third");
+    assert_eq!(reply["id"], second.as_str());
+    let after = list(&rig.config);
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert_eq!(after[1]["endpoints"][0], "second.example.test");
+    rig.cmd(&[
+        "machine",
+        "add",
+        "fourth",
+        "--endpoint",
+        "fourth.example.test",
+    ])
+    .ok("rex", "machine_add");
+    rig.cmd(&["machine", "rename", "third", "FOURTH"])
+        .failed(1, "conflict");
+    rig.cmd(&["machine", "rename", "third", " "])
+        .failed(2, "protocol");
+    rig.cmd(&["machine", "rename", &own_id, "x"])
+        .failed(3, "unsupported");
+    rig.cmd(&["machine", "rename", "second", "x"])
+        .failed(1, "not_found");
+    let refused = rig.go(
+        &stranger,
+        None,
+        &["machine", "rename", "third", "fifth"],
+        true,
+    );
+    refused.failed(2, "unsupported");
+    assert!(refused.stderr.contains("--force"), "{}", refused.stderr);
+    rig.go(
+        &stranger,
+        None,
+        &["machine", "rename", &second, "fifth", "--force"],
+        true,
+    )
+    .ok("rex", "machine_rename");
+    rig.cmd(&["machine", "rm", "fourth"])
+        .ok("rex", "machine_rm");
     rig.go(
         &stranger,
         None,
@@ -703,6 +749,14 @@ fn machine_commands_are_refused_through_the_tool_on_herdr() {
     rig.cmd(&["machine", "connect", &own_id])
         .failed(3, "unsupported");
     rig.cmd(&["machine", "rm", "nobody"]).failed(1, "not_found");
+    // A rename follows the same rules: the core's own machine is refused (before its new name is looked at), and a
+    // name nobody has is not found.
+    rig.cmd(&["machine", "rename", &own_name, "x"])
+        .failed(3, "unsupported");
+    rig.cmd(&["machine", "rename", &own_id, " "])
+        .failed(3, "unsupported");
+    rig.cmd(&["machine", "rename", "nobody", "x"])
+        .failed(1, "not_found");
     // Rex's addresses and neither way are the person's to change.
     rig.cmd(&["machine", "add", "lab", "--endpoint", "x.example.test"])
         .failed(2, "protocol");

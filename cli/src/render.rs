@@ -372,10 +372,10 @@ pub fn reply_table(reply: &Reply) -> String {
         }
         Reply::Wait(outcome) => wait_line(outcome),
         Reply::MachineLs(machines) => machines_table(machines),
-        // The machine an add or a connect gives back is shown as the one line `machine ls` would show for it.
-        Reply::MachineAdd(machine) | Reply::MachineConnect(machine) => {
-            machines_table(std::slice::from_ref(machine))
-        }
+        // The machine an add, a connect or a rename gives back is shown as the one line `machine ls` would show for it.
+        Reply::MachineAdd(machine)
+        | Reply::MachineConnect(machine)
+        | Reply::MachineRename(machine) => machines_table(std::slice::from_ref(machine)),
         Reply::FileRead(file) => file_text(file),
         Reply::DocGet(document) => document_text(document),
         // A split prints the new terminal like `run` does; a new window prints its id first, then the terminal.
@@ -521,6 +521,7 @@ mod tests {
         let line = machines_table(std::slice::from_ref(&listed_copy()));
         assert_eq!(reply_table(&Reply::MachineAdd(listed_copy())), line);
         assert_eq!(reply_table(&Reply::MachineConnect(listed_copy())), line);
+        assert_eq!(reply_table(&Reply::MachineRename(listed_copy())), line);
         assert_eq!(reply_table(&Reply::MachineRm), "done\n");
     }
 

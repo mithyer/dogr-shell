@@ -241,6 +241,13 @@ pub enum Request {
         /// The machine's id or name as `machine ls` shows it.
         machine: String,
     },
+    /// Give a machine this tool added a new name.
+    MachineRename {
+        /// The machine's id or name as `machine ls` shows it.
+        machine: String,
+        /// The new name.
+        name: String,
+    },
     /// Read lines of a text file on a machine.
     FileRead {
         /// The machine's name or id as `machine ls` shows it; the backend's own host when not given.
@@ -560,6 +567,10 @@ impl Request {
             Request::MachineConnect { machine } => Command::MachineConnect {
                 machine: machine.clone(),
             },
+            Request::MachineRename { machine, name } => Command::MachineRename {
+                machine: machine.clone(),
+                name: name.clone(),
+            },
             Request::FileRead {
                 on,
                 path,
@@ -678,7 +689,10 @@ pub fn allow(
     }
     // A machine is ours when this tool added it. `run` has already turned the typed name into the machine's id, so
     // an id this tool never recorded is somebody else's machine, even when a name looks the same.
-    if let Command::MachineRm { machine } | Command::MachineConnect { machine } = command {
+    if let Command::MachineRm { machine }
+    | Command::MachineConnect { machine }
+    | Command::MachineRename { machine, .. } = command
+    {
         return if force || made.contains_machine(&chosen.key, machine) {
             Ok(())
         } else {
@@ -782,6 +796,7 @@ pub fn run(
         Request::MachineAdd { .. } => CommandName::MachineAdd,
         Request::MachineRm { .. } => CommandName::MachineRm,
         Request::MachineConnect { .. } => CommandName::MachineConnect,
+        Request::MachineRename { .. } => CommandName::MachineRename,
         Request::FileRead { .. } => CommandName::FileRead,
         Request::DocGet { .. } => CommandName::DocGet,
     };
@@ -833,7 +848,8 @@ pub fn run(
 
 /// Puts the id of the machine a command names in place of the text the person typed.
 ///
-/// Only `machine rm` and `machine connect` name an existing machine; any other command is left alone. The library finds
+/// Only `machine rm`, `machine connect` and `machine rename` name an existing machine; any other command is left
+/// alone. The library finds
 /// a machine by id before name, so the command still means the same machine when it is run.
 ///
 /// * `command` - the command; its machine text is replaced.
@@ -843,7 +859,10 @@ pub fn run(
 /// What [`find_machine`] says (not found, the backend's own host, an empty text) and the errors of the list.
 // TEST:live_terminals[machines_are_added_connected_and_removed_through_the_tool]
 fn resolve_machine(command: &mut Command, terminals: &dyn Terminals) -> Result<(), Error> {
-    let (Command::MachineRm { machine } | Command::MachineConnect { machine }) = command else {
+    let (Command::MachineRm { machine }
+    | Command::MachineConnect { machine }
+    | Command::MachineRename { machine, .. }) = command
+    else {
         return Ok(());
     };
     let list = terminals.machines(call())?;
@@ -880,6 +899,18 @@ fn note(chosen: &Chosen, command: &Command, reply: &Reply, dir: &Path) -> Result
             let mut made = Made::load(dir)?;
             made.forget_machine(&chosen.key, machine);
             made.store(dir, now)
+        }
+        // A rename keeps the machine ours. When a backend gave it another id with the new name, the record follows it;
+        // a machine that was renamed with `--force` was never ours and stays somebody else's.
+        (Command::MachineRename { machine, .. }, Reply::MachineRename(renamed)) => {
+            let mut made = Made::load(dir)?;
+            if renamed.id != *machine && made.contains_machine(&chosen.key, machine) {
+                made.forget_machine(&chosen.key, machine);
+                made.record_machine(&chosen.key, &renamed.id, now);
+                made.store(dir, now)
+            } else {
+                Ok(())
+            }
         }
         // A split or a new window starts a terminal; it is ours as much as one `run` starts.
         (Command::Layout { .. }, Reply::Layout(result)) => match result.started() {
@@ -928,7 +959,8 @@ pub const EXIT_TIMEOUT: u8 = 4;
 mod tests {
     use super::*;
     use crate::saved::{SavedConnection, SavedKind};
-    use dogr_shell::commands::WaitOutcome;
+    use dogr_shell::Origin;
+    use dogr_shell::commands::{MachineEntry, WaitOutcome};
 
     /// A Rex terminal address in the text form `<session>/<block>`, read the way the backend reads it.
     fn parse(text: &str) -> Result<Terminal, Error> {
@@ -1068,7 +1100,7 @@ mod tests {
         assert_eq!(keys.len(), 2);
     }
 
-    /// The three machine requests keep what was typed, and each is a change that no terminal is named in.
+    /// The four machine requests keep what was typed, and each is a change that no terminal is named in.
     // TEST:term[machine_requests_keep_what_was_typed]
     #[test]
     fn machine_requests_keep_what_was_typed() {
@@ -1111,15 +1143,26 @@ mod tests {
                 machine: "lab".into()
             }
         );
-        for request in [add, rm, connect] {
+        let rename = Request::MachineRename {
+            machine: "lab".into(),
+            name: "shelf".into(),
+        };
+        assert_eq!(
+            rename.to_command(&parse).unwrap(),
+            Command::MachineRename {
+                machine: "lab".into(),
+                name: "shelf".into()
+            }
+        );
+        for request in [add, rm, connect, rename] {
             let command = request.to_command(&parse).unwrap();
             assert!(command.name().changes(), "{command:?}");
             assert!(targets(&command).is_empty(), "{command:?}");
         }
     }
 
-    /// An added machine is ours at once; a machine this tool did not add needs `--force` to be removed or connected,
-    /// whatever its name; a read-only connection allows none of the three.
+    /// An added machine is ours at once; a machine this tool did not add needs `--force` to be removed, connected or
+    /// renamed, whatever its name; a read-only connection allows none of the four.
     // TEST:term[a_machine_change_needs_a_machine_this_tool_added]
     #[test]
     fn a_machine_change_needs_a_machine_this_tool_added() {
@@ -1129,10 +1172,14 @@ mod tests {
         };
         let rm = |id: &str| Command::MachineRm { machine: id.into() };
         let connect = |id: &str| Command::MachineConnect { machine: id.into() };
+        let rename = |id: &str| Command::MachineRename {
+            machine: id.into(),
+            name: "shelf".into(),
+        };
         let mut made = Made::default();
         assert!(allow(&ours, None, &add, false, &made).is_ok());
 
-        for command in [rm("box-id"), connect("box-id")] {
+        for command in [rm("box-id"), connect("box-id"), rename("box-id")] {
             let error = allow(&ours, None, &command, false, &made).unwrap_err();
             assert_eq!(exit_code(&error), 2);
             assert!(error.message.contains("--force"), "{error}");
@@ -1143,15 +1190,79 @@ mod tests {
         made.record_machine(&ours.key, "box-id", 1);
         assert!(allow(&ours, None, &rm("box-id"), false, &made).is_ok());
         assert!(allow(&ours, None, &connect("box-id"), false, &made).is_ok());
+        assert!(allow(&ours, None, &rename("box-id"), false, &made).is_ok());
         assert!(allow(&ours, None, &rm("other-id"), false, &made).is_err());
+        assert!(allow(&ours, None, &rename("other-id"), false, &made).is_err());
         made.forget_machine(&ours.key, "box-id");
         assert!(allow(&ours, None, &rm("box-id"), false, &made).is_err());
 
         let read_only = chosen(false);
-        for command in [add, rm("box-id"), connect("box-id")] {
+        for command in [add, rm("box-id"), connect("box-id"), rename("box-id")] {
             let error = allow(&read_only, None, &command, true, &made).unwrap_err();
             assert!(error.message.contains("--write"), "{error}");
         }
+    }
+
+    /// A rename keeps a machine of this tool's ours: the record follows an id the backend changed, stays when the id
+    /// is the same, and a machine renamed with `--force` is not taken as ours.
+    // TEST:term[a_rename_keeps_the_record_of_a_machine_ours]
+    #[test]
+    fn a_rename_keeps_the_record_of_a_machine_ours() {
+        let dir = std::env::temp_dir().join(format!("dgr-term-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ours = chosen(true);
+        let entry = |id: &str, name: &str| MachineEntry {
+            id: id.into(),
+            name: name.into(),
+            host: None,
+            origin: Origin::Proxied,
+            route: None,
+            endpoints: Vec::new(),
+            link: None,
+            link_detail: None,
+            version: None,
+            temporary: false,
+        };
+        let rename = |id: &str| Command::MachineRename {
+            machine: id.into(),
+            name: "shelf".into(),
+        };
+        let mut made = Made::default();
+        made.record_machine(&ours.key, "box-id", 1);
+        made.store(&dir, 1).unwrap();
+
+        // The same id: nothing moves. Another id: the record follows it.
+        note(
+            &ours,
+            &rename("box-id"),
+            &Reply::MachineRename(entry("box-id", "shelf")),
+            &dir,
+        )
+        .unwrap();
+        let kept = Made::load(&dir).unwrap();
+        assert!(kept.contains_machine(&ours.key, "box-id"));
+        note(
+            &ours,
+            &rename("box-id"),
+            &Reply::MachineRename(entry("shelf-id", "shelf")),
+            &dir,
+        )
+        .unwrap();
+        let moved = Made::load(&dir).unwrap();
+        assert!(!moved.contains_machine(&ours.key, "box-id"));
+        assert!(moved.contains_machine(&ours.key, "shelf-id"));
+        // A machine this tool never added, renamed by force, does not become ours.
+        note(
+            &ours,
+            &rename("theirs"),
+            &Reply::MachineRename(entry("theirs-2", "shelf")),
+            &dir,
+        )
+        .unwrap();
+        let theirs = Made::load(&dir).unwrap();
+        assert!(!theirs.contains_machine(&ours.key, "theirs-2"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The machine list, a file read and a document read keep what was typed, name no terminal, and change nothing:

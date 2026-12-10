@@ -57,6 +57,7 @@ fn a_terminal_command_with_no_backend_is_refused() {
         &["machine", "add", "box", "--ssh", "me@box"],
         &["machine", "rm", "box"],
         &["machine", "connect", "box", "--force"],
+        &["machine", "rename", "box", "shelf"],
         &["file", "read", "/etc/motd"],
         &["file", "read", "log.txt", "--on", "box", "--offset", "3"],
         &["doc", "get", "notes"],
@@ -135,6 +136,8 @@ fn bad_arguments_exit_with_2() {
         &["machine"],
         &["machine", "rm"],
         &["machine", "connect"],
+        &["machine", "rename"],
+        &["machine", "rename", "box"],
         // An ssh destination and a command are two ways to reach one machine, never both.
         &["machine", "add", "box", "--ssh", "me@box", "--via", "sh -c"],
         &["machine", "add", "box", "--endpoint"],
