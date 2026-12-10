@@ -1,7 +1,7 @@
 //! The Rex adapter (design section 3): a WebSocket client for Rex's control stream and its data streams.
 //!
 //! Rex has no herdr-style framing: the control stream is JSON text over WebSocket, and every terminal has its own
-//! binary data stream. The wire layer ([`ws`]) is shared by both.
+//! binary data stream. The wire layer (the private `ws` module) is shared by both.
 
 mod apc;
 mod attachment;

@@ -245,7 +245,7 @@ impl ChannelHandle {
     /// - `bytes`: the bytes; an empty slice sends nothing, but still fails when the channel is over.
     ///
     /// # Errors
-    /// See [`ChannelHandle::send`]'s rules: `Closed` or `LimitExceeded`.
+    /// `Closed` when the channel has ended, `LimitExceeded` when the frame is larger than the wire allows.
     pub fn send_data(&self, bytes: &[u8]) -> Result<(), Error> {
         if bytes.is_empty() {
             return self.ensure_open();

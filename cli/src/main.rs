@@ -1045,7 +1045,7 @@ struct UseArgs {
 /// The commands of `scratch`.
 #[derive(Subcommand, Debug)]
 enum ScratchCommand {
-    /// Start a scratch backend of its own that stays until `scratch stop` (its folder is /tmp/dgr-s<pid>-<kind>).
+    /// Start a scratch backend of its own that stays until `scratch stop` (its folder is `/tmp/dgr-s<pid>-<kind>`).
     Start(ScratchStart),
     /// Stop a kept scratch backend and remove its folder. Names the instance when more than one is kept.
     Stop {

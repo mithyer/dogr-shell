@@ -1397,7 +1397,7 @@ impl RexConnection {
     /// `Protocol` with `ActionRequired::InvalidInput` when `size` has no columns or no rows (nothing is sent);
     /// `NotFound` for an unknown session or block; `Conflict` when this client already has a data connection to the
     /// block; `Transport`, `Timeout`, `Cancelled` and `Closed` while connecting; the other kinds as the REJECT reasons
-    /// of [`handshake::reject_error`] and the control calls map them.
+    /// of the handshake (its REJECT frame) and the control calls map them.
     // TEST:rex_data[the_handshake_sends_hello_and_reads_the_welcome, an_observer_changes_nothing,
     // attach_sends_the_size_before_asking_for_the_stream, a_reject_is_an_error]
     pub fn attach_block(

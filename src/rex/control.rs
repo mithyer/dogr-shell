@@ -938,7 +938,7 @@ impl RexConnection {
     ///   reply is lost fails with `OutcomeUnknown` and is never repeated.
     ///
     /// # Errors
-    /// The server's own refusal as [`rex_error`] maps it, `LimitExceeded` when the request is larger than the server
+    /// The server's own refusal, mapped to an error kind by the connection, `LimitExceeded` when the request is larger than the server
     /// accepts or too many calls wait, `Timeout`, `Cancelled`, `OutcomeUnknown`, or `Closed` when the connection
     /// ended.
     // TEST:rex_wire[calls_time_out_cancel_and_report_unknown_outcomes, a_server_error_reaches_the_caller]

@@ -14,7 +14,7 @@
 //! | `reconnect` | What a cut connection costs the caller and loses, through a relay that cuts it on purpose (module `reconnect`). |
 //! | `transport` | What the system `ssh` adds: opening the forward, the first use through it, and rebuilding it after its login is killed (module `transport`). |
 //!
-//! A sample that waits longer than [`SAMPLE_TIMEOUT`](super::harness::SAMPLE_TIMEOUT) is written as censored at the time
+//! A sample that waits longer than [`SAMPLE_TIMEOUT`] is written as censored at the time
 //! it waited, so a slow backend cannot look faster by timing out.
 
 use std::io::Write;
