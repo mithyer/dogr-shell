@@ -243,6 +243,39 @@ fn a_flood_says_how_many_it_printed() {
     probe.finish();
 }
 
+/// In `burst` mode the probe is quiet until a request names a size, then prints that flood and its end line, and
+/// sends no reply; a second request starts a second flood that is numbered from 0 again.
+// TEST:probe[burst_mode_floods_when_asked]
+#[test]
+fn burst_mode_floods_when_asked() {
+    use dogr_shell_cli::probe::FloodCounter;
+
+    let mut probe = Probe::start(&["burst", "--nonce", "u"]);
+    probe.until("dgr-probe/1 READY u");
+    let quiet = String::from_utf8_lossy(&probe.seen).into_owned();
+    assert!(
+        !quiet.contains("FLOOD-END") && !quiet.contains("F0000"),
+        "{quiet}"
+    );
+    // 6400 bytes of 64-byte records are 100 records.
+    probe.type_in(b"u 6400\r");
+    probe.until("dgr-probe/1 FLOOD-END 100\r\n");
+    let mut counter = FloodCounter::default();
+    counter.feed(&probe.seen);
+    assert_eq!(counter.count().seen, 100);
+    assert_eq!(counter.count().breaks, 0);
+    let text = String::from_utf8_lossy(&probe.seen).into_owned();
+    assert!(
+        !text.contains("dgr-probe/1 R "),
+        "a burst has no reply: {text}"
+    );
+    // Another request, another flood, from record 0.
+    probe.type_in(b"u 128\r");
+    probe.until("dgr-probe/1 FLOOD-END 2\r\n");
+    probe.type_in(b"quit\r");
+    probe.finish();
+}
+
 /// In `bytes` mode the probe reports every byte it is typed, exactly and in order, whatever the bytes are, and the
 /// word `quit` is data there, not a command.
 // TEST:probe[bytes_mode_reports_every_byte_and_ignores_quit]

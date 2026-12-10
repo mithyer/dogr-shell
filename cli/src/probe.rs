@@ -14,6 +14,7 @@
 //! | probe to client | `H <8 digits> <fill>` | One line of `history N`; the digits count from 0. |
 //! | probe to client | `F<8 digits><dots>` | One 62-byte record of `flood N`, then `\r\n`; the digits count from 0. |
 //! | probe to client | `dgr-probe/1 FLOOD-END <count>` | The flood printed `<count>` records. |
+//! | client to probe | `<request nonce> <bytes>\r` | `burst` mode only: the number is a size, not a sequence. The probe prints that many bytes (at most 1 GiB) of flood records, as `flood N` does, then the `FLOOD-END` line, and sends no `R` reply. |
 //! | client to probe | `<request nonce> <sequence>\r` | A request: 1 to 32 letters or digits, a space, a decimal number. Other lines are ignored. |
 //! | probe to client | `dgr-probe/1 R <request nonce> <sequence>` | The reply to a request, written at once. |
 //! | probe to client | `dgr-probe/1 SIZE <columns> <rows>` | Written after every window size change the probe notices (`SIGWINCH`). |
@@ -40,10 +41,32 @@ pub enum Mode {
     /// Nothing first; then every read of the input is reported as hex, so a benchmark can compare what arrived with
     /// what it sent (the `input_integrity` scenario).
     Bytes,
+    /// Nothing first; then a request prints a flood of the size the request names, so a benchmark can attach first
+    /// and start the flood afterwards (the `flood` scenario).
+    Burst,
 }
+
+/// The most bytes one `burst` request may ask for, so a stray line cannot start a flood that never ends.
+pub const BURST_LIMIT: u64 = 1 << 30;
 
 /// The size of one flood record in bytes, without its line end.
 pub const FLOOD_RECORD: usize = 62;
+
+/// How many records a flood of the given size has (the probe prints whole records only).
+///
+/// * `bytes` - the size asked for.
+// TEST:probe[a_flood_says_how_many_it_printed]
+pub fn flood_records(bytes: usize) -> usize {
+    bytes / (FLOOD_RECORD + 2)
+}
+
+/// The text of the line that ends a flood of `records` records, without its line end.
+///
+/// * `records` - how many records the flood had.
+// TEST:probe[a_flood_says_how_many_it_printed]
+pub fn flood_end_marker(records: usize) -> String {
+    format!("{VERSION} FLOOD-END {records}")
+}
 
 /// Builds the line the probe prints when it is ready.
 ///
@@ -206,11 +229,24 @@ pub fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// What the flood reported and what a reader of its output counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FloodCount {
-    /// Distinct records seen.
+    /// Records seen (one that comes twice counts twice, and also counts as a break).
     pub seen: u64,
     /// Records whose number was not the one after the previous record's (a gap or a repeat).
     pub breaks: u64,
+    /// How many records the probe says it printed, once its end line has been read as a whole line.
+    pub end: Option<u64>,
+    /// The number of the first record seen (not 0 when the start of the burst never came).
+    pub first: Option<u64>,
+    /// The number of the last record seen (not the last one printed when the tail of the burst never came).
+    pub last: Option<u64>,
+    /// The first break as `(the record before it, the record after it)`.
+    pub first_break: Option<(u64, u64)>,
+    /// The latest break, in the same form; it equals `first_break` when there was one break.
+    pub last_break: Option<(u64, u64)>,
 }
+
+/// The start of the line that ends a flood; the number of records follows.
+const FLOOD_END_PREFIX: &str = "dgr-probe/1 FLOOD-END ";
 
 /// Counts flood records in a stream of output, so a benchmark can tell what was delivered from what was generated.
 ///
@@ -250,6 +286,13 @@ impl FloodCounter {
     fn take(&mut self, start: usize, end: usize) {
         let line = &self.partial[start..end];
         let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(number) = line.strip_prefix(FLOOD_END_PREFIX.as_bytes()) {
+            // Read as a whole line, so a cut or repainted end line is not taken for it.
+            self.count.end = std::str::from_utf8(number)
+                .ok()
+                .and_then(|digits| digits.parse::<u64>().ok());
+            return;
+        }
         if line.len() != FLOOD_RECORD || line[0] != b'F' {
             return;
         }
@@ -259,10 +302,14 @@ impl FloodCounter {
         else {
             return;
         };
-        if self.last.is_some_and(|last| last + 1 != number) {
+        if let Some(last) = self.last.filter(|last| last + 1 != number) {
             self.count.breaks += 1;
+            self.count.first_break.get_or_insert((last, number));
+            self.count.last_break = Some((last, number));
         }
         self.last = Some(number);
+        self.count.first.get_or_insert(number);
+        self.count.last = Some(number);
         self.count.seen += 1;
     }
 
@@ -457,8 +504,8 @@ mod run {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::{
-        FLOOD_RECORD, Mode, Request, bytes_line, flood_record, history_line, parse_request,
-        ready_line, reply_line, size_line, take_lines,
+        BURST_LIMIT, Mode, Request, bytes_line, flood_end_marker, flood_record, flood_records,
+        history_line, parse_request, ready_line, reply_line, size_line, take_lines,
     };
 
     /// Set by the `SIGWINCH` handler; read by the main loop.
@@ -541,6 +588,26 @@ mod run {
         out.flush()
     }
 
+    /// Prints a flood: whole records numbered from 0, then the line that says how many there were.
+    ///
+    /// * `out` - where to write.
+    /// * `bytes` - the size asked for; the flood has `flood_records(bytes)` records of 64 bytes each.
+    // TEST:probe[a_flood_says_how_many_it_printed]
+    fn write_flood(out: &mut std::io::Stdout, bytes: usize) -> std::io::Result<()> {
+        let records = flood_records(bytes);
+        // Written in chunks so a large flood does not build one huge string.
+        let mut chunk = String::new();
+        for i in 0..records {
+            chunk.push_str(&flood_record(i));
+            if chunk.len() > 32 * 1024 {
+                emit(out, &chunk)?;
+                chunk.clear();
+            }
+        }
+        chunk.push_str(&format!("{}\r\n", flood_end_marker(records)));
+        emit(out, &chunk)
+    }
+
     /// Runs the probe until its input ends or it is told to quit.
     ///
     /// * `mode` - what to print before serving requests.
@@ -554,7 +621,7 @@ mod run {
         let mut out = std::io::stdout();
         let io = |e: std::io::Error| format!("cannot write: {}", e.kind());
         match mode {
-            Mode::Echo | Mode::Bytes => {}
+            Mode::Echo | Mode::Bytes | Mode::Burst => {}
             Mode::History(lines) => {
                 // Written in chunks so a large history does not build one huge string.
                 let mut chunk = String::new();
@@ -567,19 +634,7 @@ mod run {
                 }
                 emit(&mut out, &chunk).map_err(io)?;
             }
-            Mode::Flood(bytes) => {
-                let records = bytes / (FLOOD_RECORD + 2);
-                let mut chunk = String::new();
-                for i in 0..records {
-                    chunk.push_str(&flood_record(i));
-                    if chunk.len() > 32 * 1024 {
-                        emit(&mut out, &chunk).map_err(io)?;
-                        chunk.clear();
-                    }
-                }
-                chunk.push_str(&format!("{} FLOOD-END {records}\r\n", super::VERSION));
-                emit(&mut out, &chunk).map_err(io)?;
-            }
+            Mode::Flood(bytes) => write_flood(&mut out, bytes).map_err(io)?,
         }
         emit(&mut out, &ready_line(nonce)).map_err(io)?;
         let mut pending = Vec::new();
@@ -612,6 +667,12 @@ mod run {
             }
             for line in take_lines(&mut pending, &buf[..n as usize]) {
                 match parse_request(&line) {
+                    // In `burst` mode the number of a request is a size, and the answer is the flood itself.
+                    Request::Echo { sequence, .. } if mode == Mode::Burst => {
+                        let bytes =
+                            usize::try_from(sequence.min(BURST_LIMIT)).unwrap_or(usize::MAX);
+                        write_flood(&mut out, bytes).map_err(io)?;
+                    }
                     Request::Echo { nonce, sequence } => {
                         emit(&mut out, &reply_line(&nonce, sequence)).map_err(io)?;
                     }
@@ -677,6 +738,10 @@ mod tests {
         // scanner adds the line end when it matters.
         assert_eq!(size_marker(80, 2), "dgr-probe/1 SIZE 80 2");
         assert_eq!(request_bytes("ab", 3), b"ab 3\r");
+        // A flood has whole records only, and its end line is found by the marker the benchmark builds.
+        assert_eq!(flood_records(1280), 20);
+        assert_eq!(flood_records(63), 0);
+        assert_eq!(flood_end_marker(20), "dgr-probe/1 FLOOD-END 20");
         assert_eq!(find(b"xxabcxx", b"abc"), Some(2));
         assert_eq!(find(b"xx", b"abc"), None);
         assert_eq!(find(b"xx", b""), None);
@@ -695,12 +760,48 @@ mod tests {
         for chunk in whole.as_bytes().chunks(7) {
             counter.feed(chunk);
         }
-        assert_eq!(counter.count(), FloodCount { seen: 5, breaks: 0 });
+        assert_eq!(
+            counter.count(),
+            FloodCount {
+                seen: 5,
+                first: Some(0),
+                last: Some(4),
+                ..FloodCount::default()
+            }
+        );
         let mut gappy = FloodCounter::default();
         for i in [0, 1, 3, 4] {
             gappy.feed(flood_record(i).as_bytes());
         }
-        assert_eq!(gappy.count(), FloodCount { seen: 4, breaks: 1 });
+        assert_eq!(
+            gappy.count(),
+            FloodCount {
+                seen: 4,
+                breaks: 1,
+                first: Some(0),
+                last: Some(4),
+                first_break: Some((1, 3)),
+                last_break: Some((1, 3)),
+                ..FloodCount::default()
+            }
+        );
+        // A second break is kept as the latest one, the first stays; a record that comes again is a break too.
+        for i in [9, 9] {
+            gappy.feed(flood_record(i).as_bytes());
+        }
+        let count = gappy.count();
+        assert_eq!(count.breaks, 3);
+        assert_eq!(count.first_break, Some((1, 3)));
+        assert_eq!(count.last_break, Some((9, 9)));
+        // The end line counts only as a whole line, however it is cut.
+        let mut ended = FloodCounter::default();
+        let end = format!("{}\r\n", flood_end_marker(5));
+        ended.feed(whole.as_bytes());
+        ended.feed(&end.as_bytes()[..10]);
+        assert_eq!(ended.count().end, None);
+        ended.feed(&end.as_bytes()[10..]);
+        assert_eq!(ended.count().end, Some(5));
+        assert!(FLOOD_END_PREFIX.starts_with(VERSION));
     }
 
     /// A report line holds the running total and the bytes as hex, and the reader gets the same bytes back.

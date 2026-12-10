@@ -1168,6 +1168,8 @@ enum ProbeMode {
     Flood,
     /// Print nothing first, then report every read of the input as hex.
     Bytes,
+    /// Print nothing first, then print a flood of the size a request names.
+    Burst,
 }
 
 /// What a source opened into.
@@ -1260,6 +1262,7 @@ fn run_probe(args: &ProbeArgs) -> Result<(), Error> {
         ProbeMode::History => probe::Mode::History(args.count.unwrap_or(0)),
         ProbeMode::Flood => probe::Mode::Flood(args.count.unwrap_or(0)),
         ProbeMode::Bytes => probe::Mode::Bytes,
+        ProbeMode::Burst => probe::Mode::Burst,
     };
     #[cfg(unix)]
     {

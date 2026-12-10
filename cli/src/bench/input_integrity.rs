@@ -240,7 +240,7 @@ fn step(expected: &[u8], reports: &mut ByteReports, output: &[u8]) -> Step {
 ///
 /// * `error` - the library's error.
 // TEST:bench_scenarios[a_refusal_has_a_word]
-fn refusal_word(error: &InputError) -> &'static str {
+pub(super) fn refusal_word(error: &InputError) -> &'static str {
     match error {
         InputError::Full => "full",
         InputError::Unsupported(_) => "unsupported",

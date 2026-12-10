@@ -9,6 +9,7 @@
 //! | `resize_settle` | From asking for a new size to the `Resize` item, and to the probe's size line. |
 //! | `world_latency` | From starting or ending a terminal to a world of a steady watch that shows the change (module `world_latency`). |
 //! | `input_integrity` | Whether bytes sent as input reach the program unchanged, one series per kind of input (module `input_integrity`). |
+//! | `flood` | How much of a burst of output arrives and how fast, with a fast and a stalled caller (module `flood`). |
 //!
 //! A sample that waits longer than [`SAMPLE_TIMEOUT`](super::harness::SAMPLE_TIMEOUT) is written as censored at the time
 //! it waited, so a slow backend cannot look faster by timing out.
@@ -25,6 +26,7 @@ use dogr_shell::{
 };
 use serde_json::json;
 
+use super::flood;
 use super::harness::{
     Attached, Case, End, Flow, SAMPLE_TIMEOUT, SETTLE, Scanner, pump, send_request, settle, usage,
 };
@@ -62,6 +64,9 @@ pub enum Scenario {
     /// Whether input reaches the program unchanged.
     #[value(name = "input_integrity", alias = "input-integrity")]
     InputIntegrity,
+    /// How much of a burst of output reaches the caller, and how fast.
+    #[value(name = "flood")]
+    Flood,
 }
 
 impl Scenario {
@@ -75,6 +80,7 @@ impl Scenario {
             Scenario::ResizeSettle => "resize_settle",
             Scenario::WorldLatency => world_latency::NAME,
             Scenario::InputIntegrity => input_integrity::NAME,
+            Scenario::Flood => flood::NAME,
         }
     }
 
@@ -84,6 +90,8 @@ impl Scenario {
             Scenario::EchoLatency => 200,
             // Eight cases, each in a terminal of its own: ten samples show whether a result is steady.
             Scenario::InputIntegrity => 10,
+            // Three cases that move up to 16 MiB each, in a terminal of their own every time.
+            Scenario::Flood => 5,
             _ => 30,
         }
     }
@@ -93,6 +101,7 @@ impl Scenario {
         match self {
             Scenario::EchoLatency => 20,
             Scenario::InputIntegrity => 1,
+            Scenario::Flood => 1,
             _ => 3,
         }
     }
@@ -106,7 +115,8 @@ impl Scenario {
             Scenario::EchoLatency
             | Scenario::ResizeSettle
             | Scenario::WorldLatency
-            | Scenario::InputIntegrity => vec![0],
+            | Scenario::InputIntegrity
+            | Scenario::Flood => vec![0],
         }
     }
 }
@@ -186,8 +196,8 @@ pub fn run(
             format!("cannot write output: {}", e.kind()),
         )
     };
-    // Two scenarios do not run once per history size: `world_latency` starts no probe terminal at all, and
-    // `input_integrity` starts its own, with the probe in `bytes` mode, for every case.
+    // Three scenarios do not run once per history size: `world_latency` starts no probe terminal at all, and
+    // `input_integrity` and `flood` start their own, with the probe in `bytes` or `burst` mode, for every case.
     if plan.scenario == Scenario::WorldLatency {
         let mut series = Vec::new();
         let result = world_latency::run(live, plan, SAMPLE_TIMEOUT, &mut series);
@@ -197,6 +207,12 @@ pub fn run(
     if plan.scenario == Scenario::InputIntegrity {
         let mut series = Vec::new();
         let result = input_integrity::run(live, plan, input_integrity::LIMIT, &mut series);
+        flush(&mut recorder, &series, notes)?;
+        return result;
+    }
+    if plan.scenario == Scenario::Flood {
+        let mut series = Vec::new();
+        let result = flood::run(live, plan, flood::LIMIT, &mut series);
         flush(&mut recorder, &series, notes)?;
         return result;
     }
@@ -275,6 +291,8 @@ fn run_case(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> Resul
         Scenario::InputIntegrity => Err(usage(
             "input_integrity starts a terminal of its own for every case",
         )),
+        // Run by `run` itself: its terminals have the probe in burst mode.
+        Scenario::Flood => Err(usage("flood starts a terminal of its own for every sample")),
     }
 }
 
@@ -757,9 +775,7 @@ pub fn human_line(series: &Series) -> String {
             series
                 .samples
                 .iter()
-                .filter(|x| {
-                    !x.warmup && matches!(x.outcome, Outcome::Ended | Outcome::Missing(_))
-                })
+                .filter(|x| !x.warmup && matches!(x.outcome, Outcome::Ended | Outcome::Missing(_)))
                 .count(),
         ),
     ] {

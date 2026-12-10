@@ -32,7 +32,7 @@ pub const SETTLE: Duration = Duration::from_millis(100);
 pub const SETTLE_LIMIT: Duration = Duration::from_secs(5);
 
 /// The credit the benchmark gives at attach, so a burst of output waits in the client and not in the backend.
-const EXTRA_CREDIT: usize = 32 << 20;
+pub const EXTRA_CREDIT: usize = 32 << 20;
 
 /// How long to wait between two attempts to attach when the backend says this client still has a connection to the
 /// terminal (Rex releases the old data connection a moment after it was closed).
@@ -269,6 +269,27 @@ impl<'a> Case<'a> {
         Case::open_mode(live, grid, 0, probe_exe, "bytes")
     }
 
+    /// Starts a shell and runs the probe in `burst` mode (it prints a flood when a request names a size).
+    ///
+    /// * `live` - the connection.
+    /// * `grid` - the size of the terminal.
+    /// * `probe_exe` - the program that answers `probe`.
+    ///
+    /// Returns the case, or an error when the shell or the probe did not come up in time.
+    // TEST:live_bench[flood_runs_on_both_backends]
+    pub fn open_burst(live: &'a dyn Live, grid: Size, probe_exe: &Path) -> Result<Case<'a>, Error> {
+        Case::open_mode(live, grid, 0, probe_exe, "burst")
+    }
+
+    /// What to type to make a `burst` probe print a flood.
+    ///
+    /// * `bytes` - the size of the flood.
+    ///
+    /// Returns the bytes of the request.
+    pub fn burst_request(&self, bytes: u64) -> Vec<u8> {
+        probe::request_bytes(&self.nonce, bytes)
+    }
+
     /// Starts a shell, runs the probe in the given mode and waits until the probe is ready.
     ///
     /// * `live` - the connection.
@@ -329,13 +350,28 @@ impl<'a> Case<'a> {
     /// * `mode` - control or observe.
     /// * `history_lines` - the history lines of the first paint.
     pub fn attach(&self, mode: AttachMode, history_lines: usize) -> Result<Attachment, Error> {
+        self.attach_with_credit(mode, history_lines, EXTRA_CREDIT)
+    }
+
+    /// Attaches with a credit of the caller's choosing.
+    ///
+    /// * `mode` - control or observe.
+    /// * `history_lines` - the history lines of the first paint.
+    /// * `extra_credit` - bytes of credit on top of the backend's own window (0 leaves the backend's own flow control
+    ///   as the only limit).
+    pub fn attach_with_credit(
+        &self,
+        mode: AttachMode,
+        history_lines: usize,
+        extra_credit: usize,
+    ) -> Result<Attachment, Error> {
         self.live.attach(
             &self.terminal,
             self.grid,
             &AttachOptions {
                 mode,
                 history_lines,
-                extra_credit: EXTRA_CREDIT,
+                extra_credit,
                 ack: AckMode::OnTake,
                 ..AttachOptions::default()
             },
@@ -360,11 +396,19 @@ impl<'a> Case<'a> {
     /// the conflict lasted past the limit.
     // TEST:live_bench[first_byte_and_echo_run_on_both_backends]
     pub fn attach_timed(&self) -> Result<Attached, Error> {
+        self.attach_timed_with_credit(EXTRA_CREDIT)
+    }
+
+    /// [`Case::attach_timed`] with a credit of the caller's choosing.
+    ///
+    /// * `extra_credit` - bytes of credit on top of the backend's own window.
+    // TEST:live_bench[flood_runs_on_both_backends]
+    pub fn attach_timed_with_credit(&self, extra_credit: usize) -> Result<Attached, Error> {
         let began = Instant::now();
         let mut conflicts = 0u32;
         loop {
             let start = Instant::now();
-            match self.attach_control() {
+            match self.attach_with_credit(AttachMode::Control, self.history, extra_credit) {
                 Ok(attachment) => {
                     return Ok(Attached {
                         attachment,

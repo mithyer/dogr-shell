@@ -5,6 +5,7 @@
 //! trait, so a difference between two runs is a difference between backends and not between two ways of calling them.
 
 pub mod compare;
+pub mod flood;
 pub mod harness;
 pub mod input_integrity;
 pub mod launch;

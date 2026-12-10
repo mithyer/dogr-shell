@@ -279,6 +279,66 @@ fn input_integrity_runs_on_both_backends() {
     }
 }
 
+/// Flood runs on both backends: every case has its own series, every counted sample ends in the end line, and a
+/// caller that reads at once loses nothing. What a caller that does not read loses is a finding of the run (herdr-core
+/// repaints the screen instead of keeping a backlog more than 4 MiB behind, design section 6), so the test does not
+/// fix it, but the record must say what was generated, what came and where the numbers jump.
+// TEST:live_bench[flood_runs_on_both_backends]
+#[test]
+#[ignore = "needs hc and a Rex server: set DOGR_SHELL_HC and DOGR_SHELL_REX"]
+fn flood_runs_on_both_backends() {
+    for backend in ["herdr", "rex"] {
+        let run = bench(backend, "flood", &[]);
+        for (case, records) in [
+            ("fast_1mib", 16_384u64),
+            ("fast_16mib", 262_144),
+            ("stalled_16mib", 262_144),
+        ] {
+            let summary = run.summary(case);
+            assert_eq!(summary["unit"], "us", "{backend} {case}");
+            // The end line arrived in every sample: none was censored, refused or ended early.
+            assert_eq!(summary["count"], 3, "{backend} {case}: {summary}");
+            assert_eq!(summary["censored"], 0, "{backend} {case}: {summary}");
+            assert_eq!(summary["failed"], 0, "{backend} {case}: {summary}");
+            assert_eq!(summary["refused"], 0, "{backend} {case}: {summary}");
+            let samples = run.of("sample", case);
+            assert_eq!(samples.len(), 4, "{backend} {case}");
+            for sample in &samples {
+                // Every sample says what was generated and what came, whatever happened to the records.
+                assert_eq!(sample["loss"]["sent"], records, "{backend} {case}");
+                let seen = sample["loss"]["received"].as_u64().unwrap();
+                assert!(seen > 0 && seen <= records, "{backend} {case}: {sample}");
+                assert_eq!(sample["extra"]["end_reported"], records, "{backend} {case}");
+                assert_eq!(sample["extra"]["records_generated"], records);
+                assert_eq!(sample["extra"]["records_seen"], seen);
+                // A loss shows as a jump in the numbers, and a clean run has none.
+                assert_eq!(
+                    sample["extra"]["first_break"].is_array(),
+                    sample["extra"]["breaks"].as_u64().unwrap() > 0,
+                    "{backend} {case}: {sample}"
+                );
+            }
+            if case != "stalled_16mib" {
+                // A caller that reads at once loses nothing, on either backend.
+                assert_eq!(
+                    summary["loss"]["sent"], summary["loss"]["received"],
+                    "{backend} {case}: {summary}"
+                );
+                assert!(samples.iter().all(|s| s["extra"]["breaks"] == 0));
+            } else {
+                // The stalled caller waited, so the time is at least the stall and no rate is given.
+                assert!(
+                    samples
+                        .iter()
+                        .all(|s| s["value"].as_u64().unwrap() >= 2_000_000
+                            && s["extra"]["bytes_per_s"].is_null()),
+                    "{backend} {case}"
+                );
+            }
+        }
+    }
+}
+
 /// A run on a backend that is already running is refused without `--allow-attach`, before anything is attached to,
 /// and the refusal is the person's mistake (exit status 2). Uses a scratch instance only to have a real socket.
 // TEST:live_bench[a_running_backend_needs_allow_attach]
