@@ -182,6 +182,24 @@ fn a_silent_peer_times_out() {
 }
 
 #[test]
+fn a_peer_that_closes_during_the_upgrade_is_closed_not_protocol() {
+    // A peer that accepts the connection and closes it before it answers the upgrade (a relay or tunnel that cuts
+    // the line, a server going away). A resume dials again only for `Closed`, `Transport` and `Timeout`, so this
+    // must not be reported as a protocol fault.
+    let dialer = || -> io::Result<Box<dyn dogr_shell::transport::Transport>> {
+        let (client, server) = std::os::unix::net::UnixStream::pair()?;
+        drop(server);
+        Ok(Box::new(dogr_shell::transport::UnixTransport::from_stream(
+            client,
+        )))
+    };
+    let error = RexConnection::open(std::sync::Arc::new(dialer), OpenOptions::default())
+        .err()
+        .expect("closed");
+    assert_eq!(error.kind, ErrorKind::Closed, "{}", error.message);
+}
+
+#[test]
 fn an_upgrade_can_be_cancelled() {
     let token = CancelToken::new();
     let later = token.clone();

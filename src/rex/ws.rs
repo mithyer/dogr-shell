@@ -262,7 +262,7 @@ impl Link {
     /// # Errors
     /// `Transport` when the transport cannot be opened or the upgrade is refused (with `AuthFailed` for a 401 or
     /// 403 answer), `Timeout` and `Cancelled` while waiting, `Closed` when the line ended during the upgrade.
-    // TEST:rex_wire[the_upgrade_needs_the_subprotocol, a_silent_peer_times_out, an_upgrade_can_be_cancelled]
+    // TEST:rex_wire[the_upgrade_needs_the_subprotocol, a_silent_peer_times_out, an_upgrade_can_be_cancelled, a_peer_that_closes_during_the_upgrade_is_closed_not_protocol]
     pub(crate) fn connect<F>(
         transport: Box<dyn Transport>,
         config: LinkConfig,
@@ -531,6 +531,15 @@ fn upgrade_error(error: HandshakeError<tungstenite::ClientHandshake<Duplex>>) ->
             ErrorKind::Closed,
             format!("the line ended during the WebSocket upgrade: {}", e.kind()),
         ),
+        // The peer closed the line before it answered the upgrade (a server that is going away, a relay or a tunnel
+        // that cut the connection, a reset in the middle of the handshake). That is the same as an I/O end of the
+        // line: it says nothing wrong about the protocol, and a resume that dials again must keep trying.
+        HandshakeError::Failure(WsError::Protocol(ProtocolError::HandshakeIncomplete)) => {
+            Error::new(
+                ErrorKind::Closed,
+                "the line ended during the WebSocket upgrade: the peer closed it before it answered",
+            )
+        }
         HandshakeError::Failure(other) => Error::new(
             ErrorKind::Protocol,
             format!("the WebSocket upgrade failed: {other}"),
