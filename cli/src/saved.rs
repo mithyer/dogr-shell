@@ -32,6 +32,10 @@ pub const BACKEND_VARIABLE: &str = "DGR_BACKEND";
 /// How long a made terminal is remembered, in seconds (30 days).
 const MADE_KEEP: u64 = 30 * 24 * 60 * 60;
 
+/// How long an added machine is remembered, in seconds (180 days). A machine stays added much longer than a terminal
+/// lives, and forgetting it would make `machine rm` ask for `--force` for a machine this tool did add.
+const MADE_MACHINE_KEEP: u64 = 180 * 24 * 60 * 60;
+
 /// The longest name of a saved connection.
 const NAME_LIMIT: usize = 40;
 
@@ -352,12 +356,16 @@ pub fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// The terminals this tool started, by backend.
+/// The terminals and the machines this tool started, by backend.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Made {
     /// For each backend key, the text of each terminal's address and the second it was made.
     #[serde(default)]
     terminals: BTreeMap<String, BTreeMap<String, u64>>,
+    /// For each backend key, the id of each machine this tool added and the second it was added. An id the backend
+    /// gave to another machine later would count as ours: the backends do not reuse ids in practice (D36).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    machines: BTreeMap<String, BTreeMap<String, u64>>,
 }
 
 impl Made {
@@ -393,6 +401,10 @@ impl Made {
             list.retain(|_, made| now.saturating_sub(*made) < MADE_KEEP);
         }
         self.terminals.retain(|_, list| !list.is_empty());
+        for list in self.machines.values_mut() {
+            list.retain(|_, made| now.saturating_sub(*made) < MADE_MACHINE_KEEP);
+        }
+        self.machines.retain(|_, list| !list.is_empty());
     }
 
     /// Notes that this tool made a terminal.
@@ -425,6 +437,41 @@ impl Made {
         self.terminals
             .get(backend)
             .is_some_and(|list| list.contains_key(terminal))
+    }
+
+    /// Notes that this tool added a machine.
+    ///
+    /// * `backend` - the key of the backend.
+    /// * `machine` - the machine's id as `machine ls` shows it.
+    /// * `now` - the current second.
+    // TEST:saved[added_machines_are_remembered_for_a_long_time]
+    pub fn record_machine(&mut self, backend: &str, machine: &str, now: u64) {
+        self.machines
+            .entry(backend.to_owned())
+            .or_default()
+            .insert(machine.to_owned(), now);
+    }
+
+    /// Forgets a machine (it was removed).
+    ///
+    /// * `backend` - the key of the backend.
+    /// * `machine` - the machine's id.
+    // TEST:saved[added_machines_are_remembered_for_a_long_time]
+    pub fn forget_machine(&mut self, backend: &str, machine: &str) {
+        if let Some(list) = self.machines.get_mut(backend) {
+            list.remove(machine);
+        }
+    }
+
+    /// Whether this tool added the machine.
+    ///
+    /// * `backend` - the key of the backend.
+    /// * `machine` - the machine's id.
+    // TEST:saved[added_machines_are_remembered_for_a_long_time]
+    pub fn contains_machine(&self, backend: &str, machine: &str) -> bool {
+        self.machines
+            .get(backend)
+            .is_some_and(|list| list.contains_key(machine))
     }
 }
 
@@ -553,6 +600,44 @@ mod tests {
         // The old one is gone after 30 days, the new one stays.
         assert!(!after.contains("rex:unix:/b", "rex:s/b"));
         assert!(after.contains("socket:/a", "herdr:t2"));
+    }
+
+    /// An added machine is noted per backend, forgotten on removal, and kept for 180 days (a terminal for 30); a file
+    /// without any machine reads back as before.
+    // TEST:saved[added_machines_are_remembered_for_a_long_time]
+    #[test]
+    fn added_machines_are_remembered_for_a_long_time() {
+        let dir = Dir::new("machines");
+        let mut made = Made::load(&dir.0).unwrap();
+        made.record_machine("socket:/a", "box-id", 1_000);
+        made.record_machine("rex:unix:/b", "host:1", 1_000);
+        made.record("socket:/a", "herdr:t1", 1_000);
+        assert!(made.contains_machine("socket:/a", "box-id"));
+        assert!(
+            !made.contains_machine("socket:/a", "host:1"),
+            "another backend's machine is not ours"
+        );
+        assert!(
+            !made.contains("socket:/a", "box-id"),
+            "a machine is not a terminal"
+        );
+        // 31 days on: the terminal is gone, both machines stay; 181 days on: the machines go too.
+        made.store(&dir.0, 1_000 + MADE_KEEP + 1).unwrap();
+        let after = Made::load(&dir.0).unwrap();
+        assert!(!after.contains("socket:/a", "herdr:t1"));
+        assert!(after.contains_machine("socket:/a", "box-id"));
+        let mut later = after.clone();
+        later.forget_machine("rex:unix:/b", "host:1");
+        assert!(!later.contains_machine("rex:unix:/b", "host:1"));
+        later.store(&dir.0, 1_000 + MADE_MACHINE_KEEP + 1).unwrap();
+        assert!(
+            !Made::load(&dir.0)
+                .unwrap()
+                .contains_machine("socket:/a", "box-id")
+        );
+        // An older file, which has no `machines`, still reads.
+        std::fs::write(dir.0.join("made.json"), r#"{"terminals": {}}"#).unwrap();
+        assert!(Made::load(&dir.0).is_ok());
     }
 
     /// The same backend has the same key whatever form its address was typed in.

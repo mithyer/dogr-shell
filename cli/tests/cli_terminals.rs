@@ -54,6 +54,9 @@ fn a_terminal_command_with_no_backend_is_refused() {
         &["layout", "swap", "t1", "t2"],
         &["layout", "new-window", "t1"],
         &["machine", "ls"],
+        &["machine", "add", "box", "--ssh", "me@box"],
+        &["machine", "rm", "box"],
+        &["machine", "connect", "box", "--force"],
         &["file", "read", "/etc/motd"],
         &["file", "read", "log.txt", "--on", "box", "--offset", "3"],
         &["doc", "get", "notes"],
@@ -131,6 +134,10 @@ fn bad_arguments_exit_with_2() {
         // `machine`, `file` and `doc` need their verb; a file read needs a path, and a line count is a positive number.
         &["machine"],
         &["machine", "rm"],
+        &["machine", "connect"],
+        // An ssh destination and a command are two ways to reach one machine, never both.
+        &["machine", "add", "box", "--ssh", "me@box", "--via", "sh -c"],
+        &["machine", "add", "box", "--endpoint"],
         &["file"],
         &["file", "read"],
         &["file", "read", "x", "--offset", "0"],

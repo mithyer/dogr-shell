@@ -563,3 +563,180 @@ fn a_saved_connection_is_read_only_until_it_is_allowed_to_write_on_herdr() {
 fn a_saved_connection_is_read_only_until_it_is_allowed_to_write_on_rex() {
     saved("rex", "saved-rex");
 }
+
+/// Adds, lists, refuses and removes machines through the binary on a scratch Rex server, where a machine is a host
+/// address (no network is used): what the tool added is its own, a second configuration folder is a stranger that
+/// needs `--force`, a taken label and a request with a field of the other backend are refused with the right status,
+/// and `connect` is a command Rex does not have.
+// TEST:live_terminals[machines_are_added_and_removed_through_the_tool_on_rex]
+#[test]
+#[ignore = "needs a Rex server program: set DOGR_SHELL_REX"]
+fn machines_are_added_and_removed_through_the_tool_on_rex() {
+    let mut rig = Rig::start("rex", "machines-rex");
+    let stranger = rig.config.join("stranger");
+    std::fs::create_dir_all(&stranger).unwrap();
+    let list = |who: &Path| {
+        rig.go(who, None, &["machine", "ls"], true)
+            .ok("rex", "machine_ls")["result"]
+            .as_array()
+            .expect("a list")
+            .clone()
+    };
+    let own_id = list(&rig.config)[0]["id"].as_str().unwrap().to_owned();
+
+    // Adding stores the name and the address; the answer is the stored entry with the id the server made.
+    let added = rig.cmd(&[
+        "machine",
+        "add",
+        "dgr-made-up",
+        "--endpoint",
+        "made-up.example.test",
+    ]);
+    let entry = added.ok("rex", "machine_add")["result"].clone();
+    assert_eq!(entry["name"], "dgr-made-up", "{entry}");
+    assert_eq!(entry["origin"], "address_book", "{entry}");
+    assert_eq!(entry["endpoints"][0], "made-up.example.test", "{entry}");
+    assert!(
+        entry["id"].as_str().unwrap().starts_with("host:"),
+        "{entry}"
+    );
+    assert_eq!(list(&rig.config).len(), 2);
+
+    // The label compares without case, so the second add is refused and the first stays as it was.
+    rig.cmd(&[
+        "machine",
+        "add",
+        "DGR-MADE-UP",
+        "--endpoint",
+        "other.example.test",
+    ])
+    .failed(1, "conflict");
+    assert_eq!(list(&rig.config)[1]["endpoints"][0], "made-up.example.test");
+    // A field of the other backend or a missing address is the person's to change (status 2), and nothing is stored.
+    rig.cmd(&[
+        "machine",
+        "add",
+        "lab",
+        "--ssh",
+        "me@lab",
+        "--endpoint",
+        "x.example.test",
+    ])
+    .failed(2, "protocol");
+    rig.cmd(&["machine", "add", "lab"]).failed(2, "protocol");
+    rig.cmd(&[
+        "machine",
+        "add",
+        "lab",
+        "--endpoint",
+        "x.example.test",
+        "--temporary",
+    ])
+    .failed(2, "protocol");
+    assert_eq!(list(&rig.config).len(), 2);
+
+    // Another configuration folder did not add the host: it needs `--force`, which is the person's decision.
+    let refused = rig.go(&stranger, None, &["machine", "rm", "dgr-made-up"], true);
+    refused.failed(2, "unsupported");
+    assert!(refused.stderr.contains("--force"), "{}", refused.stderr);
+    assert_eq!(list(&rig.config).len(), 2);
+
+    // The server itself and a name nobody has are not removable; `connect` is not a Rex command.
+    rig.cmd(&["machine", "rm", &own_id])
+        .failed(3, "unsupported");
+    rig.cmd(&["machine", "rm", "nobody"]).failed(1, "not_found");
+    rig.cmd(&["machine", "connect", "dgr-made-up"])
+        .failed(3, "unsupported");
+
+    // The tool that added it removes it by name; a second removal does not find it. The stranger can remove one
+    // with `--force`, by the id the list showed.
+    rig.cmd(&["machine", "rm", "dgr-made-up"])
+        .ok("rex", "machine_rm");
+    assert_eq!(list(&rig.config).len(), 1);
+    rig.cmd(&["machine", "rm", "dgr-made-up"])
+        .failed(1, "not_found");
+    rig.cmd(&[
+        "machine",
+        "add",
+        "second",
+        "--endpoint",
+        "second.example.test",
+    ])
+    .ok("rex", "machine_add");
+    let second = list(&rig.config)[1]["id"].as_str().unwrap().to_owned();
+    rig.go(
+        &stranger,
+        None,
+        &["machine", "rm", &second, "--force"],
+        true,
+    )
+    .ok("rex", "machine_rm");
+    assert_eq!(list(&rig.config).len(), 1);
+
+    assert_eq!(
+        rig.scratch.shutdown(),
+        Vec::<u32>::new(),
+        "processes left behind"
+    );
+}
+
+/// The machine commands on a scratch herdr-core that need no second computer: a target nothing listens on is refused
+/// with words that say what happened and stores nothing, the core's own machine cannot be removed or connected, and a
+/// request with an address of Rex is the person's to change. The success path (a machine reached through `sh -c`) is
+/// run against the library in `tests/commands_herdr_live.rs`, which also stops the second session it starts.
+// TEST:live_terminals[machine_commands_are_refused_through_the_tool_on_herdr]
+#[test]
+#[ignore = "needs an hc program: set DOGR_SHELL_HC"]
+fn machine_commands_are_refused_through_the_tool_on_herdr() {
+    let mut rig = Rig::start("herdr", "machines-herdr");
+    let list = rig.cmd(&["machine", "ls"]).ok("herdr", "machine_ls")["result"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(list.len(), 1, "{list:?}");
+    let own_name = list[0]["name"].as_str().unwrap().to_owned();
+    let own_id = list[0]["id"].as_str().unwrap().to_owned();
+
+    // The core's own machine is not an added one: by name and by id.
+    rig.cmd(&["machine", "rm", &own_name])
+        .failed(3, "unsupported");
+    rig.cmd(&["machine", "connect", &own_id])
+        .failed(3, "unsupported");
+    rig.cmd(&["machine", "rm", "nobody"]).failed(1, "not_found");
+    // Rex's addresses and neither way are the person's to change.
+    rig.cmd(&["machine", "add", "lab", "--endpoint", "x.example.test"])
+        .failed(2, "protocol");
+    rig.cmd(&["machine", "add", "lab"]).failed(2, "protocol");
+    // Both ways at once is caught by the argument parser before any backend is chosen: status 2, no envelope.
+    let both = rig.cmd(&["machine", "add", "lab", "--ssh", "me@lab", "--via", "sh -c"]);
+    assert_eq!(
+        (both.code, both.envelope.is_none()),
+        (2, true),
+        "{}",
+        both.stderr
+    );
+    // A computer nothing listens on: the core says why, and no machine is left in the list.
+    let nowhere = rig.cmd(&["machine", "add", "nowhere", "--ssh", "dogr@127.0.0.1:1"]);
+    assert_ne!(nowhere.code, 0, "{}", nowhere.stderr);
+    assert_eq!(
+        nowhere.envelope.as_ref().unwrap()["ok"],
+        false,
+        "{:?}",
+        nowhere.envelope
+    );
+    let after = rig.cmd(&["machine", "ls"]).ok("herdr", "machine_ls")["result"].clone();
+    assert!(
+        after
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["name"] != "nowhere"),
+        "a refused machine stays in the list: {after}"
+    );
+
+    assert_eq!(
+        rig.scratch.shutdown(),
+        Vec::<u32>::new(),
+        "processes left behind"
+    );
+}

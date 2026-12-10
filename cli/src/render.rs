@@ -372,6 +372,10 @@ pub fn reply_table(reply: &Reply) -> String {
         }
         Reply::Wait(outcome) => wait_line(outcome),
         Reply::MachineLs(machines) => machines_table(machines),
+        // The machine an add or a connect gives back is shown as the one line `machine ls` would show for it.
+        Reply::MachineAdd(machine) | Reply::MachineConnect(machine) => {
+            machines_table(std::slice::from_ref(machine))
+        }
         Reply::FileRead(file) => file_text(file),
         Reply::DocGet(document) => document_text(document),
         // A split prints the new terminal like `run` does; a new window prints its id first, then the terminal.
@@ -513,6 +517,27 @@ mod tests {
              box (id box-id, proxied, unreachable, via ssh me@box.example.test, no route, version 1.2.3)\n\
              studio (id host:a, address book, at studio.example.test, unix:///tmp/x.sock)\n"
         );
+        // The machine that an add or a connect answers is one such line, and a removal says only that it is done.
+        let line = machines_table(std::slice::from_ref(&listed_copy()));
+        assert_eq!(reply_table(&Reply::MachineAdd(listed_copy())), line);
+        assert_eq!(reply_table(&Reply::MachineConnect(listed_copy())), line);
+        assert_eq!(reply_table(&Reply::MachineRm), "done\n");
+    }
+
+    /// The address-book machine of the tests above, made again for the replies of an add and a connect.
+    fn listed_copy() -> MachineEntry {
+        MachineEntry {
+            id: "host:a".into(),
+            name: "studio".into(),
+            host: None,
+            origin: Origin::AddressBook,
+            route: None,
+            endpoints: vec!["studio.example.test".into()],
+            link: None,
+            link_detail: None,
+            version: None,
+            temporary: false,
+        }
     }
 
     /// A file is printed as it is, with one newline at the end and nothing at all for an empty one; a document shows

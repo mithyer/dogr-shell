@@ -268,7 +268,7 @@ enum Command {
         #[command(subcommand)]
         command: LayoutCommand,
     },
-    /// The machines a backend reaches. herdr-core lists its machines; Rex lists its own server and its host list (addresses only, no link state).
+    /// The machines a backend reaches: list them, add one, remove one, dial one again. herdr-core connects its machines; Rex only keeps the addresses of its host list (no link state).
     Machine {
         /// What to do.
         #[command(subcommand)]
@@ -433,6 +433,36 @@ impl Command {
             Command::Machine {
                 command: MachineCommand::Ls,
             } => (R::MachineLs, false),
+            // A machine added by this tool is ours; the rest is `allow`'s to refuse without `--force`.
+            Command::Machine {
+                command: MachineCommand::Add(args),
+            } => (
+                R::MachineAdd {
+                    name: args.name.clone(),
+                    ssh: args.ssh.clone(),
+                    via: args.via.clone(),
+                    session: args.session.clone(),
+                    temporary: args.temporary,
+                    endpoints: args.endpoints.clone(),
+                },
+                false,
+            ),
+            Command::Machine {
+                command: MachineCommand::Rm(aim),
+            } => (
+                R::MachineRm {
+                    machine: aim.machine.clone(),
+                },
+                aim.force,
+            ),
+            Command::Machine {
+                command: MachineCommand::Connect(aim),
+            } => (
+                R::MachineConnect {
+                    machine: aim.machine.clone(),
+                },
+                aim.force,
+            ),
             Command::File {
                 command:
                     FileCommand::Read {
@@ -472,6 +502,52 @@ enum MachineCommand {
     /// List the machines the backend reaches: its own host first, then the ones added to it. `--on` of `file read`
     /// and `doc get` takes a name or an id from this list.
     Ls,
+    /// Add a machine. herdr-core needs `--ssh` or `--via` and connects the machine itself; Rex needs a name and
+    /// `--endpoint` and only stores the addresses (it does not connect a listed host). Prints the machine as saved.
+    Add(MachineAddArgs),
+    /// Remove a machine this tool added; its terminals there keep running. Another machine needs `--force`.
+    Rm(MachineAim),
+    /// Dial a machine this tool added again now and print how it ended up. herdr-core only (a Rex client dials a
+    /// host by itself, so this ends with exit status 3).
+    Connect(MachineAim),
+}
+
+/// The arguments of `machine add`. Which of them count depends on the backend; the library refuses the others before
+/// it sends anything (exit status 2).
+#[derive(clap::Args, Debug)]
+struct MachineAddArgs {
+    /// The name to show. Rex needs it; herdr-core makes one from the destination when it is left out.
+    name: Option<String>,
+
+    /// herdr-core: an ssh destination (`user@host`, `user@host:port`, or a name from the ssh configuration).
+    #[arg(long, value_name = "DESTINATION", conflicts_with = "via")]
+    ssh: Option<String>,
+
+    /// herdr-core: a command that runs a shell line on the machine, given to it as the last argument (needs a name).
+    #[arg(long, value_name = "COMMAND")]
+    via: Option<String>,
+
+    /// herdr-core: the session on that machine (its default one when left out).
+    #[arg(long, value_name = "SESSION")]
+    session: Option<String>,
+
+    /// herdr-core: a short-lived machine.
+    #[arg(long)]
+    temporary: bool,
+
+    /// Rex: an address that reaches the host; repeat it for more, in the order to try them.
+    #[arg(long = "endpoint", value_name = "ADDRESS")]
+    endpoints: Vec<String>,
+}
+
+/// The machine a command acts on.
+#[derive(clap::Args, Debug)]
+struct MachineAim {
+    /// The machine: an id or a name from `machine ls`.
+    machine: String,
+    /// Change a machine that this tool did not add.
+    #[arg(long)]
+    force: bool,
 }
 
 /// The commands of `file`.
@@ -1147,6 +1223,15 @@ fn run_terminal(
                 Reply::MachineLs(machines) => *machines = MachineEntry::redact_all(machines),
                 Reply::Get(entry) => {
                     if let Some(first) = TerminalEntry::redact_all(std::slice::from_ref(entry))
+                        .into_iter()
+                        .next()
+                    {
+                        *entry = first;
+                    }
+                }
+                // The machine an add or a connect gives back has the same personal names as one of the list.
+                Reply::MachineAdd(entry) | Reply::MachineConnect(entry) => {
+                    if let Some(first) = MachineEntry::redact_all(std::slice::from_ref(entry))
                         .into_iter()
                         .next()
                     {

@@ -9,7 +9,8 @@
 //! * A saved connection is read-only until it was saved with `--write`. A command that changes a terminal acts only on a
 //!   terminal this tool made, unless `--force` is given ([`allow`]); on herdr-core that is also checked on the terminal's
 //!   own label, because its short ids can be used again after a restart. A change of the arrangement (`layout`) names
-//!   several terminals and every one of them must be ours.
+//!   several terminals and every one of them must be ours. A machine is the same: one this tool added may be removed or
+//!   connected, any other needs `--force` (D36).
 //! * The exit status of a failed command follows the kind of the error ([`exit_code`]).
 
 use std::path::Path;
@@ -17,7 +18,7 @@ use std::str::FromStr;
 
 use dogr_shell::commands::{
     BackendRef, Command, CommandName, Envelope, Key, LayoutAction, LayoutPlacement, LayoutSide,
-    ReadScope, Reply, Terminals, WaitReason, WaitSpec,
+    MachineAdd, ReadScope, Reply, Terminals, WaitReason, WaitSpec, find_machine,
 };
 use dogr_shell::live::Terminal;
 use dogr_shell::{ActionRequired, ActivityState, Axis, Error, ErrorKind, ReadFile};
@@ -215,6 +216,31 @@ pub enum Request {
     Layout(LayoutRequest),
     /// List the machines the backend reaches.
     MachineLs,
+    /// Add a machine.
+    MachineAdd {
+        /// The name to show.
+        name: Option<String>,
+        /// herdr-core: an ssh destination.
+        ssh: Option<String>,
+        /// herdr-core: a command that runs a shell line on the machine.
+        via: Option<String>,
+        /// herdr-core: the session on that machine.
+        session: Option<String>,
+        /// herdr-core: a short-lived machine.
+        temporary: bool,
+        /// Rex: the addresses to try, in order.
+        endpoints: Vec<String>,
+    },
+    /// Remove a machine this tool added.
+    MachineRm {
+        /// The machine's id or name as `machine ls` shows it.
+        machine: String,
+    },
+    /// Dial a machine this tool added again now.
+    MachineConnect {
+        /// The machine's id or name as `machine ls` shows it.
+        machine: String,
+    },
     /// Read lines of a text file on a machine.
     FileRead {
         /// The machine's name or id as `machine ls` shows it; the backend's own host when not given.
@@ -511,6 +537,29 @@ impl Request {
                 spec: wait_spec(*idle, *done, *blocked, output.as_deref(), *timeout_secs)?,
             },
             Request::MachineLs => Command::MachineLs,
+            Request::MachineAdd {
+                name,
+                ssh,
+                via,
+                session,
+                temporary,
+                endpoints,
+            } => Command::MachineAdd {
+                add: MachineAdd {
+                    name: name.clone(),
+                    target: ssh.clone(),
+                    via: via.clone(),
+                    session: session.clone(),
+                    temporary: *temporary,
+                    endpoints: endpoints.clone(),
+                },
+            },
+            Request::MachineRm { machine } => Command::MachineRm {
+                machine: machine.clone(),
+            },
+            Request::MachineConnect { machine } => Command::MachineConnect {
+                machine: machine.clone(),
+            },
             Request::FileRead {
                 on,
                 path,
@@ -602,11 +651,11 @@ fn targets(command: &Command) -> Vec<&Terminal> {
 /// * `chosen` - the backend and how it was chosen.
 /// * `mark` - reads the `dgr.made` label of a terminal, or `None` for a backend without labels (Rex).
 /// * `command` - the command.
-/// * `force` - the person allowed a change to a terminal this tool did not make.
-/// * `made` - the terminals this tool made.
+/// * `force` - the person allowed a change to a terminal or machine this tool did not make.
+/// * `made` - the terminals and machines this tool made.
 ///
 /// Returns `Ok` when it may, otherwise an error that asks the person to change the request and says how.
-// TEST:term[a_saved_connection_is_read_only_until_it_is_saved_with_write, a_change_needs_a_terminal_this_tool_made, a_reused_id_is_not_taken_for_ours]
+// TEST:term[a_saved_connection_is_read_only_until_it_is_saved_with_write, a_change_needs_a_terminal_this_tool_made, a_reused_id_is_not_taken_for_ours, a_machine_change_needs_a_machine_this_tool_added]
 pub fn allow(
     chosen: &Chosen,
     mark: Option<MadeMark>,
@@ -623,9 +672,20 @@ pub fn allow(
             "the saved connection `{name}` is read-only; save it again with `dgr use {name} --write`"
         )));
     }
-    // A new terminal is ours by definition.
-    if command.name() == CommandName::Run {
+    // A new terminal and a new machine are ours by definition.
+    if matches!(command.name(), CommandName::Run | CommandName::MachineAdd) {
         return Ok(());
+    }
+    // A machine is ours when this tool added it. `run` has already turned the typed name into the machine's id, so
+    // an id this tool never recorded is somebody else's machine, even when a name looks the same.
+    if let Command::MachineRm { machine } | Command::MachineConnect { machine } = command {
+        return if force || made.contains_machine(&chosen.key, machine) {
+            Ok(())
+        } else {
+            Err(invalid(format!(
+                "the machine {machine} was not added by this tool; add --force to change it anyway"
+            )))
+        };
     }
     let terminals = targets(command);
     if terminals.is_empty() {
@@ -719,6 +779,9 @@ pub fn run(
         Request::Wait { .. } => CommandName::Wait,
         Request::Layout(_) => CommandName::Layout,
         Request::MachineLs => CommandName::MachineLs,
+        Request::MachineAdd { .. } => CommandName::MachineAdd,
+        Request::MachineRm { .. } => CommandName::MachineRm,
+        Request::MachineConnect { .. } => CommandName::MachineConnect,
         Request::FileRead { .. } => CommandName::FileRead,
         Request::DocGet { .. } => CommandName::DocGet,
     };
@@ -738,6 +801,12 @@ pub fn run(
         // A command the backend cannot do is reported as that: asking for `--force` first would send the person to a
         // second failure. The backend's own refusal (`Unsupported`, exit status 3) comes from `execute` below.
         if terminals.supports(name) {
+            // A machine is named by what the person typed; the safety check needs its id. A read-only connection is
+            // refused by `allow` before anything is looked up, and a machine nobody has fails here, as the command
+            // itself would.
+            if chosen.writable {
+                resolve_machine(&mut command, terminals)?;
+            }
             allow(chosen, mark, &command, force, &made)?;
         }
         // On a backend that has labels, a terminal this tool starts is marked, so the mark can be checked later.
@@ -751,7 +820,7 @@ pub fn run(
         let reply = terminals.execute(&command, call())?;
         if let Err(error) = note(chosen, &command, &reply, dir) {
             warnings.push(format!(
-                "the command worked, but the list of terminals made by this tool could not be updated: {error}"
+                "the command worked, but the list of terminals and machines made by this tool could not be updated: {error}"
             ));
         }
         Ok(reply)
@@ -762,7 +831,27 @@ pub fn run(
     }
 }
 
-/// Keeps the list of made terminals in step with a command that worked.
+/// Puts the id of the machine a command names in place of the text the person typed.
+///
+/// Only `machine rm` and `machine connect` name an existing machine; any other command is left alone. The library finds
+/// a machine by id before name, so the command still means the same machine when it is run.
+///
+/// * `command` - the command; its machine text is replaced.
+/// * `terminals` - the open connection, whose list is read.
+///
+/// # Errors
+/// What [`find_machine`] says (not found, the backend's own host, an empty text) and the errors of the list.
+// TEST:live_terminals[machines_are_added_connected_and_removed_through_the_tool]
+fn resolve_machine(command: &mut Command, terminals: &dyn Terminals) -> Result<(), Error> {
+    let (Command::MachineRm { machine } | Command::MachineConnect { machine }) = command else {
+        return Ok(());
+    };
+    let list = terminals.machines(call())?;
+    *machine = find_machine(&list, machine)?.id.clone();
+    Ok(())
+}
+
+/// Keeps the list of made terminals and machines in step with a command that worked.
 ///
 /// * `chosen` - the backend.
 /// * `command` - the command that ran.
@@ -779,6 +868,17 @@ fn note(chosen: &Chosen, command: &Command, reply: &Reply, dir: &Path) -> Result
         (Command::Rm { terminal }, Reply::Rm) => {
             let mut made = Made::load(dir)?;
             made.forget(&chosen.key, &terminal.to_string());
+            made.store(dir, now)
+        }
+        // A machine this tool added is ours to remove and to connect; a removed one is forgotten.
+        (Command::MachineAdd { .. }, Reply::MachineAdd(machine)) => {
+            let mut made = Made::load(dir)?;
+            made.record_machine(&chosen.key, &machine.id, now);
+            made.store(dir, now)
+        }
+        (Command::MachineRm { machine }, Reply::MachineRm) => {
+            let mut made = Made::load(dir)?;
+            made.forget_machine(&chosen.key, machine);
             made.store(dir, now)
         }
         // A split or a new window starts a terminal; it is ours as much as one `run` starts.
@@ -966,6 +1066,92 @@ mod tests {
             panic!("a keys request is a keys command");
         };
         assert_eq!(keys.len(), 2);
+    }
+
+    /// The three machine requests keep what was typed, and each is a change that no terminal is named in.
+    // TEST:term[machine_requests_keep_what_was_typed]
+    #[test]
+    fn machine_requests_keep_what_was_typed() {
+        let add = Request::MachineAdd {
+            name: Some("lab".into()),
+            ssh: Some("me@lab".into()),
+            via: None,
+            session: Some("work".into()),
+            temporary: true,
+            endpoints: vec!["lab.example.test".into()],
+        };
+        assert_eq!(
+            add.to_command(&parse).unwrap(),
+            Command::MachineAdd {
+                add: MachineAdd {
+                    name: Some("lab".into()),
+                    target: Some("me@lab".into()),
+                    via: None,
+                    session: Some("work".into()),
+                    temporary: true,
+                    endpoints: vec!["lab.example.test".into()],
+                }
+            }
+        );
+        let rm = Request::MachineRm {
+            machine: "lab".into(),
+        };
+        let connect = Request::MachineConnect {
+            machine: "lab".into(),
+        };
+        assert_eq!(
+            rm.to_command(&parse).unwrap(),
+            Command::MachineRm {
+                machine: "lab".into()
+            }
+        );
+        assert_eq!(
+            connect.to_command(&parse).unwrap(),
+            Command::MachineConnect {
+                machine: "lab".into()
+            }
+        );
+        for request in [add, rm, connect] {
+            let command = request.to_command(&parse).unwrap();
+            assert!(command.name().changes(), "{command:?}");
+            assert!(targets(&command).is_empty(), "{command:?}");
+        }
+    }
+
+    /// An added machine is ours at once; a machine this tool did not add needs `--force` to be removed or connected,
+    /// whatever its name; a read-only connection allows none of the three.
+    // TEST:term[a_machine_change_needs_a_machine_this_tool_added]
+    #[test]
+    fn a_machine_change_needs_a_machine_this_tool_added() {
+        let ours = chosen(true);
+        let add = Command::MachineAdd {
+            add: MachineAdd::default(),
+        };
+        let rm = |id: &str| Command::MachineRm { machine: id.into() };
+        let connect = |id: &str| Command::MachineConnect { machine: id.into() };
+        let mut made = Made::default();
+        assert!(allow(&ours, None, &add, false, &made).is_ok());
+
+        for command in [rm("box-id"), connect("box-id")] {
+            let error = allow(&ours, None, &command, false, &made).unwrap_err();
+            assert_eq!(exit_code(&error), 2);
+            assert!(error.message.contains("--force"), "{error}");
+            assert!(allow(&ours, None, &command, true, &made).is_ok());
+        }
+        // Once this tool added it, no force is needed, but another id is still somebody else's, and so is the same id
+        // on another backend.
+        made.record_machine(&ours.key, "box-id", 1);
+        assert!(allow(&ours, None, &rm("box-id"), false, &made).is_ok());
+        assert!(allow(&ours, None, &connect("box-id"), false, &made).is_ok());
+        assert!(allow(&ours, None, &rm("other-id"), false, &made).is_err());
+        made.forget_machine(&ours.key, "box-id");
+        assert!(allow(&ours, None, &rm("box-id"), false, &made).is_err());
+
+        let read_only = chosen(false);
+        for command in [add, rm("box-id"), connect("box-id")] {
+            let error = allow(&read_only, None, &command, true, &made).unwrap_err();
+            assert!(error.message.contains("--write"), "{error}");
+        }
     }
 
     /// The machine list, a file read and a document read keep what was typed, name no terminal, and change nothing:
