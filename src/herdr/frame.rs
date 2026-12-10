@@ -41,7 +41,10 @@ pub struct Frame {
 }
 
 /// Why a frame could not be read or written.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum FrameError {
     /// The stream failed.
     Io(io::Error),

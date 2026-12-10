@@ -48,6 +48,8 @@ pub fn info_table(info: &BackendInfo) -> String {
             CapabilityScope::Connection => "connection".to_string(),
             CapabilityScope::Machine(id) => format!("machine {}", id.machine.as_str()),
             CapabilityScope::Attachment => "attachment".to_string(),
+            // A scope the library adds later is shown as it is, never hidden.
+            _ => "other".to_string(),
         };
         let _ = writeln!(out, "  {:<22} {scope}", capability_name(c.capability));
     }
@@ -75,6 +77,8 @@ fn origin_word(origin: Origin) -> &'static str {
         Origin::Host => "host",
         Origin::Proxied => "proxied",
         Origin::AddressBook => "address book",
+        // The enums of the library grow (`non_exhaustive`); a new member reads as "other" until it has a word.
+        _ => "other",
     }
 }
 
@@ -86,6 +90,7 @@ fn link_word(link: &LinkState) -> String {
         LinkState::NeedsLogin => "needs login".to_string(),
         LinkState::Unreachable => "unreachable".to_string(),
         LinkState::Other(text) => format!("other: {text}"),
+        _ => "other".to_string(),
     }
 }
 
@@ -95,6 +100,7 @@ fn route_words(route: &Route) -> String {
         RouteKind::Ssh => "ssh",
         RouteKind::Command => "command",
         RouteKind::Other(text) => text.as_str(),
+        _ => "other",
     };
     format!("via {kind} {}", route.target)
 }
@@ -160,7 +166,8 @@ fn state_word(state: ActivityState) -> &'static str {
         ActivityState::Working => "working",
         ActivityState::Blocked => "blocked",
         ActivityState::Done => "done",
-        ActivityState::Unknown => "unknown",
+        // A state the library adds later has no word here yet; the JSON and the tables say "unknown".
+        _ => "unknown",
     }
 }
 
@@ -178,7 +185,8 @@ fn pane_summary(p: &Pane) -> String {
         SizeOwner::Me => " size:me",
         SizeOwner::Other => " size:other",
         SizeOwner::Nobody => " size:nobody",
-        SizeOwner::Unknown => "",
+        // Unknown, or an owner the library adds later: nothing is said about it.
+        _ => "",
     };
     let program = p
         .program

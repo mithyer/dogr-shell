@@ -782,6 +782,9 @@ fn resize_settle(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> 
             Ok(ResizeOutcome::Accepted) => None,
             Ok(ResizeOutcome::NotOwner) => Some("not_owner"),
             Ok(ResizeOutcome::Unsupported) => Some("unsupported"),
+            // An answer the library adds later: the sample is refused with a word of its own, never counted as a
+            // measurement.
+            Ok(_) => Some("other_outcome"),
             Err(_) => {
                 loss.inputs_rejected += 1;
                 Some("input_rejected")

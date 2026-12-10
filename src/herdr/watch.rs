@@ -73,7 +73,10 @@ impl WatchConfig {
 pub use crate::watch::WatchState;
 
 /// A thing the world is read from.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SourceKind {
     /// The list of machines.
     MachineList,

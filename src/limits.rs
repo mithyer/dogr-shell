@@ -7,8 +7,11 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 /// Which limit was exceeded. Carried by errors and by the end of a stream.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum LimitKind {
     /// One frame's payload (herdr: the protocol's own maximum is 16 MiB).
     FramePayload,

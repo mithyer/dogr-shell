@@ -10,8 +10,11 @@ use super::ids::{PaneId, ScopedMachineId, TabId, WorkspaceId};
 use super::world::{Layout, LayoutNode, Machine, Tab, WORLD_SCHEMA, World};
 
 /// One way in which a world breaks the rules. The text of a problem names native ids only, never user text.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 // TEST:model_fixtures[validate_rejects_broken_worlds]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ValidationProblem {
     /// The document names a schema this version does not write.
     UnknownSchema(String),

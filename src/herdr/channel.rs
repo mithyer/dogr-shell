@@ -46,7 +46,10 @@ impl ChannelConfig {
 }
 
 /// Why a channel ended.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum ChannelEnd {
     /// The core closed the channel; the payload is its reason (a program that exited, a removed terminal).
     Closed(Value),
@@ -61,7 +64,10 @@ pub enum ChannelEnd {
 }
 
 /// One ordered item of a channel.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum ChannelItem {
     /// Stream bytes. Counted against the budget until acknowledged.
     Data(Vec<u8>),

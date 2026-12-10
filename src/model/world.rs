@@ -104,8 +104,11 @@ pub struct Machine {
 }
 
 /// Where a machine sits relative to the connection that reported it.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Origin {
     /// The machine the connection itself runs on.
     Host,
@@ -127,8 +130,11 @@ pub struct Route {
 }
 
 /// The kinds of route a machine can have.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum RouteKind {
     /// The system `ssh`.
     Ssh,
@@ -139,8 +145,11 @@ pub enum RouteKind {
 }
 
 /// The state of the link to a machine.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum LinkState {
     /// The link works.
     Connected,
@@ -275,8 +284,11 @@ pub struct Activity {
 }
 
 /// The states of [`Activity`].
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ActivityState {
     /// Waiting for input.
     Idle,
@@ -300,8 +312,11 @@ pub struct Size {
 }
 
 /// Who controls a terminal's size, relative to this library's attachment.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum SizeOwner {
     /// This attachment controls it.
     Me,
@@ -350,8 +365,11 @@ pub struct Layer {
 }
 
 /// The kinds of layer.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum LayerKind {
     /// Panes share the tab area by splits.
     Tiled,

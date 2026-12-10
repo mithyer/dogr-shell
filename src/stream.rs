@@ -175,8 +175,11 @@ pub enum RestoreFormat {
 }
 
 /// Input a client sends to an attached terminal.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 // TEST:herdr_attach[paste_follows_the_terminals_bracketed_mode]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Input {
     /// Bytes as the terminal would receive them from a keyboard or a mouse.
     Bytes(Vec<u8>),
@@ -194,8 +197,11 @@ pub enum Input {
 pub struct Ticket(pub u64);
 
 /// Why an input call failed. Nothing was sent unless the variant says it may have been.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 // TEST:herdr_attach[a_full_queue_is_an_error_and_nothing_is_split, input_after_the_end_says_why]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum InputError {
     /// The queue is full; nothing was queued.
     Full,
@@ -208,7 +214,10 @@ pub enum InputError {
 }
 
 /// What happened to terminal-generated reply bytes (design section 6.3).
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AutomaticOutcome {
     /// The bytes were queued for the program.
     Queued,
@@ -218,7 +227,10 @@ pub enum AutomaticOutcome {
 
 /// What a resize request led to. It never promises a change of the effective size: that arrives as
 /// `StreamItem::Resize` and in the pane's size.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ResizeOutcome {
     /// The request was sent.
     Accepted,
@@ -242,8 +254,11 @@ pub enum SizeClaim {
 
 /// What a call about the ownership of the size led to. It never says who owns the size afterwards: that arrives as
 /// `Pane.size_owner` in the world and as a `Resize` item.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 // TEST:rex_data[a_size_claim_is_an_ordered_call, an_observer_cannot_claim_the_size]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OwnershipOutcome {
     /// The call was queued, in order with the input and resizes before it.
     Accepted,

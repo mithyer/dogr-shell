@@ -57,8 +57,11 @@ impl From<ActivityChange<'_>> for OwnedActivityChange {
 }
 
 /// An item of the change channel.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Change {
     /// A pane's activity changed.
     Activity(OwnedActivityChange),

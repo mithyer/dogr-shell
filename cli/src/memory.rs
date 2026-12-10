@@ -135,6 +135,8 @@ pub fn backend_pids(kind: BackendKind, rows: &[Row]) -> Vec<u32> {
         .filter(|row| match kind {
             BackendKind::Herdr => is_core_command(&row.command),
             BackendKind::Rex => is_rex_command(&row.command),
+            // A backend added later has no command line known here, so no process is claimed for it.
+            _ => false,
         })
         .map(|row| row.pid)
         .collect()

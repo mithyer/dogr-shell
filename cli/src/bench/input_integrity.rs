@@ -247,6 +247,8 @@ pub(super) fn refusal_word(error: &InputError) -> &'static str {
         InputError::OutcomeUnknown => "outcome_unknown",
         // Not a refusal: the caller turns it into the `ended` outcome before asking for a word.
         InputError::Ended(_) => "ended",
+        // A kind the library adds later: the sample is still refused, and the word says so.
+        _ => "other",
     }
 }
 

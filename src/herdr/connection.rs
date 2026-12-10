@@ -38,7 +38,10 @@ const HELLO_LINE: &[u8] =
 const SLICE: Duration = Duration::from_millis(25);
 
 /// Why a connection ended.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CloseReason {
     /// The caller closed it (or dropped the last handle).
     Local,

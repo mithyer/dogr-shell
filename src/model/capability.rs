@@ -7,8 +7,11 @@ use serde::{Deserialize, Serialize};
 use super::ids::ScopedMachineId;
 
 /// Which kind of backend a connection talks to.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum BackendKind {
     /// herdr-core.
     Herdr,
@@ -27,8 +30,11 @@ impl BackendKind {
 }
 
 /// Something a backend can do. A client reads these instead of branching on the backend's name.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Capability {
     /// Live terminal stream with input and resize.
     TerminalAttach,
@@ -61,8 +67,11 @@ pub enum Capability {
 }
 
 /// Where a capability was confirmed: the whole connection, one machine, or one attachment.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum CapabilityScope {
     /// Confirmed for the whole connection.
     Connection,

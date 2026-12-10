@@ -5,9 +5,12 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// The stable kind of a failure. A caller branches on this, never on the message text.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 // TEST:model_fixtures[fixture_backend_reports_bad_json]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ErrorKind {
     /// The connection or attachment is closed.
     Closed,
@@ -32,8 +35,11 @@ pub enum ErrorKind {
 }
 
 /// What a person has to do about a machine-admin failure. herdr-core's own reason kinds map onto these.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ActionRequired {
     /// A machine with this name already exists.
     NameTaken,

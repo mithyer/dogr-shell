@@ -238,6 +238,8 @@ impl Header {
         let kind = match self.backend.kind {
             BackendKind::Herdr => "herdr",
             BackendKind::Rex => "rex",
+            // A backend the library adds later: `compare` still reads the file, the kind just has no name yet.
+            _ => "other",
         };
         json!({
             "kind": kind,

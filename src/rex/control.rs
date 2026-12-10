@@ -109,7 +109,10 @@ impl Default for OpenOptions {
 }
 
 /// Why a connection ended.
+///
+/// The enum is `non_exhaustive`: more members may join, so a consumer keeps a catch-all arm.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CloseReason {
     /// The caller closed it (or dropped the last handle).
     Local,
