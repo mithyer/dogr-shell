@@ -173,6 +173,7 @@ The library also has calls that `dgr` does not use. They are for Dogr Desktop.
 | `world_latency` | Time for a started or an ended terminal to show in the world of one steady watch (four series: `start_call`, `create_visible`, `stop_call`, `close_visible`; `extra.at_return` says when the world was already ahead of the call's answer, as herdr-core's always is) | yes | yes |
 | `input_integrity` | Whether input reaches the program unchanged, one series per kind of input: plain text, UTF-8, a character split over two calls, control keys, a mouse report with high bytes, the bytes 0x80 to 0xff, 32 KiB, a paste. A refused input is counted as `refused`, a changed one as `wrong`, apart from the time | yes, all eight kinds | yes for what is valid UTF-8 in one call; the split character, the mouse report and the high bytes are `refused:unsupported` and nothing is sent |
 | `flood` | How much of a burst of numbered output reaches the caller and how fast: 1 MiB and 16 MiB for a caller that reads at once, and 16 MiB for a caller that reads nothing for 2 s, with and without the desktop's 32 MiB of extra credit. Every record is numbered, so the counts say what was generated, what came and where the numbers jump | yes; a caller that falls behind with no extra credit gets a quarter of the records (a repaint replaces the middle), with the extra credit all of them | yes; all records in every case, and about 2.4 to 4.4 times quicker when the caller keeps up |
+| `scale` | What many attached terminals cost: for each count in `--panes` (default 1, 8 and 32; 1 to 64) the time to start them, the sum of the times to attach to all of them, a typed request answered on one terminal while the others are quiet and while each of the others prints 1 MiB, and the resident memory of the client and of the backend's own processes. Series names end in the count (`echo_busy_n32`) | yes | yes; on a backend that was already running there is no `rss_server` series, because its processes cannot be told from other people's |
 
 Every record says how many bytes were sent and received and how many inputs the backend refused, so a number never hides a
 loss. The first numbers are in `docs/design.md`, section 12.4.
@@ -181,7 +182,7 @@ loss. The first numbers are in `docs/design.md`, section 12.4.
 
 | Gap | Why, and what is planned |
 |---|---|
-| Three scenarios are not built: `reconnect`, `scale`, `transport` | They are Milestone 6. Until then nothing measures SSH latency, reconnection, many panes, memory, or a stall longer than 2 s or a burst larger than 16 MiB, and the first numbers are one run each on one computer over a local socket. |
+| Two scenarios are not built: `reconnect` and `transport` | They are Milestone 6. Until then nothing measures SSH latency or reconnection, or a stall longer than 2 s, a burst larger than 16 MiB, or more than 64 terminals, and the first numbers are one run each on one computer over a local socket. Memory is a resident size read from `ps`, so it includes what a backend keeps back. |
 | `wait` on Rex has no exit code, and `--idle`, `--done` and `--blocked` do nothing for a plain shell | Rex does not say how a program ended, and a shell reports no activity on either backend (checked on scratch instances: the wait runs to its limit). `wait --output` on Rex reads the whole scrollback every 0.25 to 2 s, so its cost grows with the scrollback, and a text that appears in the moment an older one leaves a full buffer is missed. See D32. |
 | `attach`, `resize` (of a terminal's size) and a command that shows the arrangement are not commands | The rest of phase 3 of D30. A command that changes something needs its own safety rules. There is no `layout show`: the arrangement is in the tabs of `dgr world` and `dgr watch`. |
 | `file read` has no streaming and no size of its own | What the core does with a file larger than its size limit was not tried. A machine that was added to the core needs a core with `file.read` there. See D34. |
@@ -257,8 +258,8 @@ cargo run --release -p dogr-shell-cli -- bench run echo-latency --backend rex   
 cargo run --release -p dogr-shell-cli -- bench compare herdr.jsonl rex.jsonl
 ```
 
-The scenarios are `first-byte`, `live-ready`, `ready-offset`, `echo-latency`, `resize-settle` and `world-latency` (the last needs no probe and ignores `--history`); `--samples`, `--warmup`,
-`--history N[,N...]` and `--grid COLSxROWS` change them. Running on a backend that is already running (`--socket`, `--rex`)
+The scenarios are `first-byte`, `live-ready`, `ready-offset`, `echo-latency`, `resize-settle`, `world-latency` (it needs no probe and ignores `--history`), `input-integrity`, `flood` and `scale`; `--samples`, `--warmup`,
+`--history N[,N...]`, `--panes N[,N...]` (only `scale`: how many terminals are attached at once) and `--grid COLSxROWS` change them. Running on a backend that is already running (`--socket`, `--rex`)
 adds and removes one terminal there and therefore needs `--allow-attach`. `compare` exits with status 2 and says why when
 the two files were measured differently (grid, credit policy, probe, transport); `--force` compares anyway and lists the
 differences as warnings. Use a release build for numbers you want to quote: a debug build is several times slower.
