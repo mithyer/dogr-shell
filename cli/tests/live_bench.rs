@@ -634,9 +634,12 @@ fn transport_on_a_running_backend_is_skipped_with_the_reason() {
         panic!("a herdr scratch has a socket");
     };
     let path = path.to_string_lossy().into_owned();
+    // The scratch core is at an exact path, so it is named the way `hc` is: with `HC_SOCKET`.
     let output = Command::new(env!("CARGO_BIN_EXE_dgr"))
-        .args(["bench", "run", "transport", "--socket", &path])
+        .args(["bench", "run", "transport", "--herdr"])
         .args(["--allow-attach", "--samples", "1", "--warmup", "0"])
+        .env("HC_SOCKET", &path)
+        .env_remove("HC_SESSION")
         .output()
         .unwrap();
     let leftover = scratch.shutdown();
@@ -677,14 +680,18 @@ fn a_running_backend_needs_allow_attach() {
     };
     let path = path.to_string_lossy().into_owned();
     let refused = Command::new(env!("CARGO_BIN_EXE_dgr"))
-        .args(["bench", "run", "echo-latency", "--socket", &path])
+        .args(["bench", "run", "echo-latency", "--herdr"])
+        .env("HC_SOCKET", &path)
+        .env_remove("HC_SESSION")
         .output()
         .unwrap();
     assert_eq!(refused.status.code(), Some(2));
     // With the agreement it runs, on the instance that is not the owner's.
     let agreed = Command::new(env!("CARGO_BIN_EXE_dgr"))
-        .args(["bench", "run", "echo-latency", "--socket", &path])
+        .args(["bench", "run", "echo-latency", "--herdr"])
         .args(["--allow-attach", "--samples", "3", "--warmup", "1"])
+        .env("HC_SOCKET", &path)
+        .env_remove("HC_SESSION")
         .output()
         .unwrap();
     let leftover = scratch.shutdown();

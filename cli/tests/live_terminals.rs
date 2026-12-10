@@ -79,11 +79,21 @@ impl Rig {
         }
     }
 
-    /// The flag that names the instance.
-    fn flag(&self) -> &'static str {
+    /// The flag that names the instance: `--herdr` for a core (its socket goes in `HC_SOCKET`, see
+    /// [`Rig::hc_socket`]), `--rex=PATH` for a Rex server.
+    fn flag(&self) -> String {
         match self.scratch.source() {
-            Source::Socket(_) => "--socket",
-            _ => "--rex",
+            Source::Socket(_) => "--herdr".to_owned(),
+            _ => format!("--rex={}", self.path()),
+        }
+    }
+
+    /// The value of `HC_SOCKET` for a run on this instance: the scratch core's exact socket (a core at an unusual path
+    /// is reached the way `hc` reaches it). Rex has none.
+    fn hc_socket(&self) -> Option<String> {
+        match self.scratch.source() {
+            Source::Socket(_) => Some(self.path()),
+            _ => None,
         }
     }
 
@@ -98,9 +108,9 @@ impl Rig {
         // The flag goes first: after `--` everything is the program that `run` starts. The whole line goes behind
         // `shell`, except a command of the tool's own such as `use`.
         let mut line: Vec<&str> = Vec::new();
-        let (flag, path) = (self.flag(), self.path());
+        let flag = self.flag();
         if flagged {
-            line.extend([flag, path.as_str()]);
+            line.push(flag.as_str());
         }
         line.extend(args);
         command
@@ -110,6 +120,10 @@ impl Rig {
             .env_remove("HC_SESSION")
             .env_remove("HC_SOCKET")
             .env_remove("DGR_BACKEND");
+        // A saved herdr-core connection finds the scratch core through the same variable, so it is set on every run.
+        if let Some(socket) = self.hc_socket() {
+            command.env("HC_SOCKET", socket);
+        }
         if let Some(name) = backend {
             command.env("DGR_BACKEND", name);
         }
@@ -128,10 +142,11 @@ impl Rig {
     fn cmd_with_input(&self, args: &[&str], input: &[u8]) -> Answer {
         use std::io::Write;
         use std::process::Stdio;
-        let path = self.path();
-        let mut line = vec![self.flag(), path.as_str()];
+        let flag = self.flag();
+        let mut line = vec![flag.as_str()];
         line.extend(args);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_dgr"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dgr"));
+        command
             .args(common::behind_shell(&line))
             .env("DGR_CONFIG_DIR", &self.config)
             .env_remove("HC_SESSION")
@@ -139,9 +154,11 @@ impl Rig {
             .env_remove("DGR_BACKEND")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("the tool starts");
+            .stderr(Stdio::piped());
+        if let Some(socket) = self.hc_socket() {
+            command.env("HC_SOCKET", socket);
+        }
+        let mut child = command.spawn().expect("the tool starts");
         // The input is small, so it fits the pipe and no thread is needed.
         child.stdin.take().unwrap().write_all(input).unwrap();
         answer(child.wait_with_output().expect("the tool ends"))
@@ -902,8 +919,7 @@ fn saved(kind: &str, name: &str) {
     let config = rig.config.clone();
     // Save it (read-only) and make it current: no flag is needed from now on.
     let flag = rig.flag();
-    let path = rig.path();
-    let saved = rig.go(&config, None, &["use", "lab", flag, &path], false);
+    let saved = rig.go(&config, None, &["use", "lab", &flag], false);
     assert_eq!(saved.code, 0, "{}", saved.stderr);
     assert_eq!(saved.envelope.unwrap()["current"], "lab");
     rig.go(&config, None, &["ls"], false).ok(kind, "ls");

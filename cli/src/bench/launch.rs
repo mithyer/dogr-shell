@@ -107,12 +107,12 @@ pub fn run_target(
             if !target.allow_attach {
                 return Err(usage(
                     "this runs on a backend that is already running: it adds a terminal there and removes it \
-                     again; add --allow-attach to agree, or omit --socket/--rex to use a scratch instance",
+                     again; add --allow-attach to agree, or omit --herdr/--rex to use a scratch instance",
                 ));
             }
             if target.backend.is_some() {
                 return Err(usage(
-                    "--backend chooses what to start; leave it out with --socket or --rex",
+                    "--backend chooses what to start; leave it out with --herdr or --rex",
                 ));
             }
             let live = live::open(source, &target.ssh)?;
@@ -124,7 +124,7 @@ pub fn run_target(
             result
         }
         Some(_) => Err(usage(
-            "a benchmark needs a running backend: use --backend, --socket or --rex",
+            "a benchmark needs a running backend: use --backend, --herdr or --rex",
         )),
         None => run_on_scratch(target, plan, out, notes),
     }
@@ -148,7 +148,7 @@ fn run_on_scratch(
 
     let Some(choice) = target.backend else {
         return Err(usage(
-            "choose --backend herdr or rex (a scratch instance is started), or --socket/--rex with --allow-attach",
+            "choose --backend herdr or rex (a scratch instance is started), or --herdr/--rex with --allow-attach",
         ));
     };
     let mut scratch = match choice {

@@ -94,20 +94,36 @@ struct ShellArgs {
     command: ShellCommand,
 }
 
-/// The address of a running backend, as `--socket` or `--rex` and the `ssh` settings that go with a Rex address.
+/// The address of a running backend, as `--herdr` or `--rex` and the `ssh` settings that go with a Rex address.
 ///
-/// The options are global, so they may stand before or after the command (`dgr shell --socket S ls` and
-/// `dgr shell ls --socket S`). They are flattened into `shell`, `use` and `bench run`: the places where an address means
-/// something.
+/// The options are global, so they may stand before or after the command (`dgr shell --herdr ls` and
+/// `dgr shell ls --herdr`). They are flattened into `shell`, `use` and `bench run`: the places where an address means
+/// something. A value needs an equals sign (`--herdr=work`), so `--herdr ls` is the default session and the command
+/// `ls`.
 #[derive(clap::Args, Debug, Default)]
 struct AddressArgs {
-    /// A running herdr-core, through its own socket (an absolute path).
-    #[arg(long, global = true, value_name = "PATH")]
-    socket: Option<PathBuf>,
+    /// The running herdr-core of this computer. The socket is found by herdr-core's own rules (`HC_SOCKET`, its
+    /// configuration file, the runtime and state folders); `=SESSION` names another session (default: `HC_SESSION`,
+    /// else `default`).
+    #[arg(
+        long,
+        global = true,
+        value_name = "SESSION",
+        num_args = 0..=1,
+        require_equals = true
+    )]
+    herdr: Option<Option<String>>,
 
-    /// A running Rex server: `unix:///path`, an absolute path, or `ssh://[user@]host[:port]`.
-    #[arg(long, global = true, value_name = "ADDRESS")]
-    rex: Option<String>,
+    /// A running Rex server. Without a value, the one of this computer (asked of the `rex` program); or
+    /// `=unix:///path`, `=/path`, or `=ssh://[user@]host[:port]`.
+    #[arg(
+        long,
+        global = true,
+        value_name = "ADDRESS",
+        num_args = 0..=1,
+        require_equals = true
+    )]
+    rex: Option<Option<String>>,
 
     /// For an `ssh://` address: the `ssh -F` configuration file.
     #[arg(long, global = true, value_name = "FILE")]
@@ -119,22 +135,27 @@ struct AddressArgs {
 }
 
 impl AddressArgs {
-    /// The address the flags name, when they name one.
+    /// Whether `--herdr` or `--rex` is given.
+    fn is_named(&self) -> bool {
+        self.herdr.is_some() || self.rex.is_some()
+    }
+
+    /// The address the flags name, when they name one. The socket of `--herdr` and the server of a bare `--rex` are
+    /// looked for now, so a backend that is not running is reported here.
     ///
-    /// Returns `None` when neither `--socket` nor `--rex` is given, and an error when both are, or when the address is
-    /// not usable.
+    /// Returns `None` when neither `--herdr` nor `--rex` is given, and an error when both are, when the address is not
+    /// usable, or when nothing is running there.
     // TEST:cli[two_sources_are_refused]
     fn named(&self) -> Result<Option<Source>, Error> {
-        if self.socket.is_some() && self.rex.is_some() {
-            return Err(source_error("choose one address: --socket or --rex"));
+        match (&self.herdr, &self.rex) {
+            (Some(_), Some(_)) => Err(source_error("choose one address: --herdr or --rex")),
+            (Some(session), None) => Ok(Some(Source::Socket(source::herdr_socket(
+                session.as_deref(),
+            )?))),
+            (None, Some(None)) => Ok(Some(Source::Rex(source::rex_local()?))),
+            (None, Some(Some(text))) => Ok(Some(Source::Rex(source::parse_rex(text)?))),
+            (None, None) => Ok(None),
         }
-        if let Some(path) = &self.socket {
-            return Ok(Some(Source::Socket(source::check_socket(path.clone())?)));
-        }
-        if let Some(text) = &self.rex {
-            return Ok(Some(Source::Rex(source::parse_rex(text)?)));
-        }
-        Ok(None)
     }
 
     /// The settings of the system `ssh` the flags name.
@@ -157,29 +178,35 @@ struct SourceArgs {
     #[arg(long, global = true, value_enum)]
     stub: Option<Stub>,
 
+    /// Source: a connection saved with `dgr use`, by its name (it beats `DGR_BACKEND` and the current connection).
+    #[arg(short = 'c', long = "conn", global = true, value_name = "NAME")]
+    conn: Option<String>,
+
     /// Source: the address of a running backend.
     #[command(flatten)]
     address: AddressArgs,
 }
 
 impl SourceArgs {
-    /// The source the flags name, when they name one.
+    /// The source the flags name, when they name one. `-c NAME` is not one of them: it names a saved connection, which
+    /// [`saved_choice`](Self::saved_choice) reads.
     ///
-    /// Returns `None` when no flag names a source, and an error when more than one does.
+    /// Returns `None` when no flag names a source, and an error when more than one (`-c` included) does.
     // TEST:cli[two_sources_are_refused]
     fn named_source(&self) -> Result<Option<Source>, Error> {
         let named = [
             self.fixture.is_some(),
             self.stub.is_some(),
-            self.address.socket.is_some(),
+            self.address.herdr.is_some(),
             self.address.rex.is_some(),
+            self.conn.is_some(),
         ]
         .into_iter()
         .filter(|named| *named)
         .count();
         if named > 1 {
             return Err(source_error(
-                "choose one source: --stub, --fixture, --socket or --rex",
+                "choose one source: --stub, --fixture, --herdr, --rex or -c NAME",
             ));
         }
         if let Some(path) = &self.fixture {
@@ -193,7 +220,8 @@ impl SourceArgs {
 
     /// The source and the `ssh` settings a showing command (`info`, `world`, `watch`) uses.
     ///
-    /// The order is: a source flag, the connection named by `DGR_BACKEND`, and the connection `dgr use` made current.
+    /// The order is: a source flag, `-c NAME`, the connection named by `DGR_BACKEND`, and the connection `dgr use` made
+    /// current.
     /// There is no fallback: sample data has to be asked for with `--stub`, so it is never mistaken for a backend.
     ///
     /// Returns an error when more than one source is named, an address is not usable, a named connection does not
@@ -217,15 +245,17 @@ impl SourceArgs {
     /// Returns `None` when nothing is chosen. A configuration folder that cannot be found is an error only when
     /// `DGR_BACKEND` names a connection: a stub needs no folder.
     fn saved_choice(&self, named: Option<Source>) -> Result<Option<Chosen>, Error> {
+        // `-c NAME` is the same choice as `DGR_BACKEND=NAME`, and the one made on this very command line wins.
         let env_name = std::env::var(saved::BACKEND_VARIABLE).ok();
+        let name = self.conn.clone().or(env_name);
         let saved = match saved::config_dir() {
             Ok(dir) => Saved::load(&dir)?,
-            Err(error) if env_name.as_deref().is_some_and(|name| !name.is_empty()) => {
+            Err(error) if name.as_deref().is_some_and(|name| !name.is_empty()) => {
                 return Err(error);
             }
             Err(_) => Saved::default(),
         };
-        term::choose(named, self.ssh(), env_name.as_deref(), &saved)
+        term::choose(named, self.ssh(), name.as_deref(), &saved)
     }
 
     /// The settings of the system `ssh` the flags name.
@@ -1122,7 +1152,7 @@ struct RunArgs {
 #[derive(clap::Args, Debug)]
 struct UseArgs {
     /// The name of the connection (letters, digits, `-` and `_`). Alone it makes a saved connection current; with
-    /// `--socket` or `--rex` it saves one; without it the current one is shown.
+    /// `--herdr` or `--rex` it saves one; without it the current one is shown.
     name: Option<String>,
 
     /// Allow commands that change terminals on this connection. Without an address it changes a saved connection.
@@ -1137,7 +1167,7 @@ struct UseArgs {
     #[arg(long)]
     forget: bool,
 
-    /// The address to save: `--socket` or `--rex`, and the `ssh` settings of a Rex address.
+    /// The address to save: `--herdr` or `--rex`, and the `ssh` settings of a Rex address.
     #[command(flatten)]
     address: AddressArgs,
 }
@@ -1214,7 +1244,7 @@ struct BenchRun {
     #[arg(long, value_name = "COLSxROWS", default_value = "100x30")]
     grid: String,
 
-    /// Start a scratch instance of this backend and run on it. Without `--socket` and `--rex` this is required.
+    /// Start a scratch instance of this backend and run on it. Without `--herdr` and `--rex` this is required.
     #[arg(long, value_enum)]
     backend: Option<BackendChoice>,
 
@@ -1230,7 +1260,7 @@ struct BenchRun {
     #[arg(long, value_name = "PATH")]
     probe_path: Option<PathBuf>,
 
-    /// Agree to run on a backend that is already running (`--socket` or `--rex`): the run adds and removes a terminal.
+    /// Agree to run on a backend that is already running (`--herdr` or `--rex`): the run adds and removes a terminal.
     #[arg(long)]
     allow_attach: bool,
 
@@ -1816,7 +1846,7 @@ fn run_terminal(
 /// Runs `use`: saves, selects, forgets or lists the saved connections, then shows how they stand.
 ///
 /// * `cli` - the parsed command line (the way to print).
-/// * `args` - the arguments of `use` (`--socket`, `--rex` and the `ssh` flags name the address to save).
+/// * `args` - the arguments of `use` (`--herdr`, `--rex` and the `ssh` flags name the address to save).
 /// * `out` - where to write.
 /// * `is_terminal` - whether `out` is a terminal; decides between a table and JSON.
 ///
@@ -1829,8 +1859,8 @@ fn run_use(
     out: &mut impl Write,
     is_terminal: bool,
 ) -> Result<(), Error> {
-    // `use` has no --stub or --fixture of its own, so the only addresses it can be given are a socket and a Rex.
-    let address = args.address.socket.is_some() || args.address.rex.is_some();
+    // `use` has no --stub or --fixture of its own, so the only addresses it can be given are a herdr-core and a Rex.
+    let address = args.address.is_named();
     let dir = saved::config_dir()?;
     let mut saved = Saved::load(&dir)?;
     let name = args.name.as_deref();
@@ -1842,8 +1872,11 @@ fn run_use(
         }
         (Some(name), true, false, false) => {
             let connection = SavedConnection::from_flags(
-                args.address.socket.as_ref(),
-                args.address.rex.as_deref(),
+                args.address
+                    .herdr
+                    .as_ref()
+                    .map(|session| session.as_deref()),
+                args.address.rex.as_ref().map(|address| address.as_deref()),
                 &args.address.ssh(),
                 args.write,
             )?;
@@ -1864,7 +1897,7 @@ fn run_use(
         (None, false, false, false) if !args.write => false,
         _ => {
             return Err(source_error(
-                "use: `dgr use NAME --socket|--rex ADDRESS [--write]` saves, `dgr use NAME` selects, \
+                "use: `dgr use NAME --herdr[=SESSION]|--rex[=ADDRESS] [--write]` saves, `dgr use NAME` selects, \
                  `dgr use NAME --write` allows changes, `dgr use NAME --forget` forgets, `dgr use --list` lists",
             ));
         }

@@ -20,15 +20,27 @@ mod common;
 use dogr_shell_cli::instance::{HC_VARIABLE, REX_VARIABLE, Scratch, resolve_program};
 use dogr_shell_cli::source::{RexAddress, Source};
 
+/// One run of the tool: the arguments, and the herdr-core socket to put in `HC_SOCKET` (there is no flag for a socket
+/// path: a core at an exact path is reached the way `hc` reaches it).
+struct Call {
+    /// The arguments after the program name.
+    args: Vec<String>,
+    /// The value of `HC_SOCKET`, when the run is meant for a herdr-core at that path.
+    hc_socket: Option<String>,
+}
+
 /// Runs the tool with arguments and returns what it did.
-fn run(args: &[String]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_dgr"))
-        .args(common::behind_shell(args))
+fn run(call: &Call) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dgr"));
+    command
+        .args(common::behind_shell(&call.args))
         // The tool must not depend on the caller's environment.
         .env_remove("HC_SESSION")
-        .env_remove("HC_SOCKET")
-        .output()
-        .expect("the tool starts")
+        .env_remove("HC_SOCKET");
+    if let Some(socket) = &call.hc_socket {
+        command.env("HC_SOCKET", socket);
+    }
+    command.output().expect("the tool starts")
 }
 
 /// The path a source points at.
@@ -43,14 +55,26 @@ fn path_of(scratch: &Scratch) -> PathBuf {
 ///
 /// * `scratch` - the instance.
 /// * `command` - the command and its own arguments.
-fn args_for(scratch: &Scratch, command: &[&str]) -> Vec<String> {
+fn args_for(scratch: &Scratch, command: &[&str]) -> Call {
     let path = path_of(scratch).to_string_lossy().into_owned();
     let mut args: Vec<String> = command.iter().map(|s| (*s).to_owned()).collect();
     match scratch.source() {
-        Source::Socket(_) => args.extend(["--socket".to_owned(), path]),
-        _ => args.extend(["--rex".to_owned(), path]),
+        // The scratch core is at an exact path, so it is named as `hc` is: with `HC_SOCKET`.
+        Source::Socket(_) => {
+            args.push("--herdr".to_owned());
+            Call {
+                args,
+                hc_socket: Some(path),
+            }
+        }
+        _ => {
+            args.push(format!("--rex={path}"));
+            Call {
+                args,
+                hc_socket: None,
+            }
+        }
     }
-    args
 }
 
 /// Parses a run's standard output as lines of JSON.
@@ -121,11 +145,10 @@ fn a_scratch_rex_is_shown_and_watched() {
 // TEST:live_cli[a_dead_socket_is_a_clean_failure]
 #[test]
 fn a_dead_socket_is_a_clean_failure() {
-    let output = run(&[
-        "world".into(),
-        "--socket".into(),
-        "/tmp/dgr-no-such-socket.sock".into(),
-    ]);
+    let output = run(&Call {
+        args: vec!["world".into(), "--herdr".into()],
+        hc_socket: Some("/tmp/dgr-no-such-socket.sock".into()),
+    });
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).starts_with("error: "));

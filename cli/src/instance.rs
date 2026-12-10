@@ -402,7 +402,7 @@ impl Scratch {
         self.before.clone()
     }
 
-    /// Where the backend is reached: a `--socket` or `--rex` source on a path inside the scratch folder.
+    /// Where the backend is reached: a herdr-core socket or a Rex source on a path inside the scratch folder.
     pub fn source(&self) -> &Source {
         &self.source
     }

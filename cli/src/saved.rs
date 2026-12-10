@@ -151,9 +151,15 @@ fn read_or_default<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> Resul
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SavedKind {
-    /// A herdr-core socket path.
+    /// An exact herdr-core socket path. Only a scratch instance saves one (`dgr scratch start --save`); the address is
+    /// the path.
     Socket,
-    /// A Rex address: `unix:///path`, a path, or `ssh://[user@]host[:port]`.
+    /// The running herdr-core of this computer. The address is the session name, or empty for "whatever `hc` would
+    /// use here" (`HC_SESSION`, else `default`). The socket is found again at every use, so a restart or a moved
+    /// runtime folder does not make the connection stale.
+    Herdr,
+    /// A Rex server. The address is empty for the server of this computer (asked of the `rex` program at every use),
+    /// or `unix:///path`, a path, or `ssh://[user@]host[:port]`.
     Rex,
 }
 
@@ -178,32 +184,39 @@ pub struct SavedConnection {
 impl SavedConnection {
     /// Makes a connection from what the command line named, checking the address.
     ///
-    /// * `socket` - the `--socket` value.
-    /// * `rex` - the `--rex` value.
+    /// Nothing is looked for here: a connection can be saved before its backend is started.
+    ///
+    /// * `herdr` - `--herdr`: `None` when the flag is absent, `Some(None)` for a bare flag, `Some(Some(session))`.
+    /// * `rex` - `--rex`, in the same shape (a value is an address).
     /// * `ssh` - the `--ssh-config` and `--ssh-identity` values.
     /// * `write` - whether changes are allowed.
     ///
-    /// Returns the connection, or an error when not exactly one of `socket` and `rex` is given or the address is not
-    /// usable.
+    /// Returns the connection, or an error when not exactly one of `herdr` and `rex` is given or the session or address
+    /// is not usable.
     // TEST:saved[a_connection_is_made_from_the_flags]
     pub fn from_flags(
-        socket: Option<&PathBuf>,
-        rex: Option<&str>,
+        herdr: Option<Option<&str>>,
+        rex: Option<Option<&str>>,
         ssh: &SshFlags,
         write: bool,
     ) -> Result<SavedConnection, Error> {
-        let (kind, address) = match (socket, rex) {
-            (Some(path), None) => {
-                source::check_socket(path.clone())?;
-                (SavedKind::Socket, path.to_string_lossy().into_owned())
+        let (kind, address) = match (herdr, rex) {
+            (Some(session), None) => {
+                // A blank session stays blank: it means "as `hc` would pick", decided at every use.
+                let address = match session.filter(|name| !name.trim().is_empty()) {
+                    Some(name) => source::herdr_session(Some(name), None)?,
+                    None => String::new(),
+                };
+                (SavedKind::Herdr, address)
             }
-            (None, Some(text)) => {
+            (None, Some(Some(text))) => {
                 source::parse_rex(text)?;
                 (SavedKind::Rex, text.to_owned())
             }
+            (None, Some(None)) => (SavedKind::Rex, String::new()),
             _ => {
                 return Err(invalid(
-                    "name the connection to save with exactly one of --socket and --rex",
+                    "name the connection to save with exactly one of --herdr and --rex",
                 ));
             }
         };
@@ -216,14 +229,38 @@ impl SavedConnection {
         })
     }
 
-    /// The source this connection names.
+    /// Makes a connection to an exact herdr-core socket, as a scratch instance has one.
     ///
-    /// Returns an error when the saved address is no longer usable (the file was edited by hand).
+    /// * `path` - the socket path (absolute).
+    /// * `write` - whether changes are allowed.
+    ///
+    /// Returns the connection, or an error when the path is not absolute.
+    // TEST:saved[a_connection_is_made_from_the_flags]
+    pub fn to_socket(path: &Path, write: bool) -> Result<SavedConnection, Error> {
+        source::check_socket(path.to_path_buf())?;
+        Ok(SavedConnection {
+            kind: SavedKind::Socket,
+            address: path.to_string_lossy().into_owned(),
+            ssh_config: None,
+            ssh_identity: None,
+            write,
+        })
+    }
+
+    /// The source this connection names. A herdr-core session and the Rex server of this computer are looked for now.
+    ///
+    /// Returns an error when the saved address is no longer usable (the file was edited by hand), or when nothing is
+    /// running where it points.
+    // TEST:cli_terminals[a_saved_herdr_connection_follows_its_session]
     pub fn source(&self) -> Result<Source, Error> {
         match self.kind {
             SavedKind::Socket => Ok(Source::Socket(source::check_socket(PathBuf::from(
                 &self.address,
             ))?)),
+            SavedKind::Herdr => Ok(Source::Socket(source::herdr_socket(
+                Some(self.address.as_str()).filter(|name| !name.is_empty()),
+            )?)),
+            SavedKind::Rex if self.address.is_empty() => Ok(Source::Rex(source::rex_local()?)),
             SavedKind::Rex => Ok(Source::Rex(source::parse_rex(&self.address)?)),
         }
     }
@@ -332,7 +369,7 @@ impl Saved {
 /// The key under which the terminals made on one backend are kept: the same backend gives the same key however its
 /// address was typed.
 ///
-/// * `source` - a `--socket` or `--rex` source.
+/// * `source` - a herdr-core socket or a Rex address source.
 ///
 /// Returns the key, or `None` for a source that is data.
 // TEST:saved[a_backend_has_one_key_however_it_is_typed]
@@ -515,28 +552,37 @@ mod tests {
     #[test]
     fn a_connection_is_made_from_the_flags() {
         let ssh = SshFlags::default();
-        let socket = PathBuf::from("/tmp/x.sock");
-        let saved = SavedConnection::from_flags(Some(&socket), None, &ssh, true).unwrap();
-        assert_eq!(saved.kind, SavedKind::Socket);
-        assert!(saved.write);
+        // A herdr-core session is kept by name; a bare flag keeps none, so `hc`'s own rules decide at every use.
+        let named = SavedConnection::from_flags(Some(Some("work")), None, &ssh, true).unwrap();
+        assert_eq!(named.kind, SavedKind::Herdr);
+        assert_eq!(named.address, "work");
+        assert!(named.write);
+        let bare = SavedConnection::from_flags(Some(None), None, &ssh, false).unwrap();
+        assert_eq!((bare.kind, bare.address.as_str()), (SavedKind::Herdr, ""));
+        let blank = SavedConnection::from_flags(Some(Some(" ")), None, &ssh, false).unwrap();
+        assert_eq!(blank.address, "");
+        assert!(SavedConnection::from_flags(Some(Some("a/b")), None, &ssh, false).is_err());
+        // An exact socket is only made by code (a scratch instance), and has to be absolute.
+        let socket = SavedConnection::to_socket(Path::new("/tmp/x.sock"), true).unwrap();
+        assert_eq!(socket.kind, SavedKind::Socket);
         assert_eq!(
-            saved.source().unwrap(),
+            socket.source().unwrap(),
             Source::Socket(PathBuf::from("/tmp/x.sock"))
         );
-        let rex =
-            SavedConnection::from_flags(None, Some("ssh://me@box:2222"), &ssh, false).unwrap();
+        assert!(SavedConnection::to_socket(Path::new("rel.sock"), false).is_err());
+        // A Rex server: this computer's (no address kept), or an address that is checked.
+        let local = SavedConnection::from_flags(None, Some(None), &ssh, false).unwrap();
+        assert_eq!((local.kind, local.address.as_str()), (SavedKind::Rex, ""));
+        let rex = SavedConnection::from_flags(None, Some(Some("ssh://me@box:2222")), &ssh, false)
+            .unwrap();
         assert_eq!(rex.kind, SavedKind::Rex);
         assert!(matches!(
             rex.source().unwrap(),
             Source::Rex(RexAddress::Ssh(_))
         ));
         assert!(SavedConnection::from_flags(None, None, &ssh, false).is_err());
-        assert!(SavedConnection::from_flags(Some(&socket), Some("/a"), &ssh, false).is_err());
-        assert!(SavedConnection::from_flags(None, Some("nonsense"), &ssh, false).is_err());
-        assert!(
-            SavedConnection::from_flags(Some(&PathBuf::from("rel.sock")), None, &ssh, false)
-                .is_err()
-        );
+        assert!(SavedConnection::from_flags(Some(None), Some(Some("/a")), &ssh, false).is_err());
+        assert!(SavedConnection::from_flags(None, Some(Some("nonsense")), &ssh, false).is_err());
     }
 
     /// Saving makes a connection current, the file reads back the same, and forgetting the current one clears it.
@@ -550,10 +596,8 @@ mod tests {
             config: Some("/c".into()),
             identity: None,
         };
-        let one =
-            SavedConnection::from_flags(Some(&"/a.sock".into()), None, &SshFlags::default(), false)
-                .unwrap();
-        let two = SavedConnection::from_flags(None, Some("ssh://box"), &ssh, true).unwrap();
+        let one = SavedConnection::to_socket(Path::new("/a.sock"), false).unwrap();
+        let two = SavedConnection::from_flags(None, Some(Some("ssh://box")), &ssh, true).unwrap();
         saved.save("one", one.clone()).unwrap();
         saved.save("two", two.clone()).unwrap();
         assert_eq!(saved.current.as_deref(), Some("two"));

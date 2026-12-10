@@ -1,18 +1,33 @@
 //! Where the tool gets its world from (design section 11, "sources").
 //!
-//! Four kinds, chosen by one flag each, and never two at once:
+//! Five ways to name one, chosen by one flag each, and never two at once:
 //!
 //! | Flag | Source |
 //! |---|---|
 //! | `--stub herdr\|rex` | a built-in synthetic world; nothing is started or contacted |
 //! | `--fixture FILE` | a world written by `world --json` |
-//! | `--socket PATH` | a running herdr-core, through its own socket (no `hc` process in between) |
-//! | `--rex ADDRESS` | a running Rex server: `unix:///path`, an absolute path, or `ssh://[user@]host[:port]` |
+//! | `--herdr[=SESSION]` | the running herdr-core of this computer, through its own socket (no `hc` process in between); the socket is found by herdr-core's own rules, never asked of the core |
+//! | `--rex[=ADDRESS]` | a running Rex server: the one of this computer (asked of the `rex` program), or `unix:///path`, an absolute path, or `ssh://[user@]host[:port]` |
+//! | `-c NAME` | a connection saved with `dgr use` |
+//!
+//! There is no flag for a socket path: a herdr-core on an unusual path is reached the way `hc` reaches it, with
+//! `HC_SOCKET` (or the `socket` key of its configuration file), and a Rex server on an unusual path with
+//! `--rex=/path`.
 
-use std::path::PathBuf;
+use std::os::unix::fs::FileTypeExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use dogr_shell::herdr::endpoint::{self, EndpointContext};
+use dogr_shell::rex::local;
 use dogr_shell::ssh::SshTarget;
 use dogr_shell::{ActionRequired, Error, ErrorKind};
+
+/// The environment variable that names the `rex` program to ask (the same one the scratch instances start).
+const REX_PROGRAM_VARIABLE: &str = "DOGR_SHELL_REX";
+
+/// How long the question "where does the Rex server listen" may take.
+const REX_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The built-in synthetic worlds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -78,9 +93,115 @@ pub fn parse_rex(text: &str) -> Result<RexAddress, Error> {
     ))
 }
 
+/// The session a `--herdr` flag names: the value given, else `HC_SESSION` as `hc` reads it, else the default.
+///
+/// * `given` - the value of `--herdr=SESSION` (or of a saved connection), if any.
+/// * `env` - the value of `HC_SESSION`, if set.
+///
+/// Returns the checked session name, or an error when it cannot be a folder name.
+// TEST:source[the_session_comes_from_the_flag_then_the_environment_then_the_default]
+pub fn herdr_session(given: Option<&str>, env: Option<&str>) -> Result<String, Error> {
+    let given = given.filter(|name| !name.trim().is_empty());
+    endpoint::session_name(given.or(env))
+}
+
+/// Where the herdr-core session would listen in a given environment, by herdr-core's own rules.
+///
+/// Nothing is looked at on the disk except the configuration file's `socket` key and `/run/user/<uid>`.
+///
+/// * `context` - the environment facts (`HC_SOCKET`, the XDG folders, `HOME`, the user id).
+/// * `given` - the value of `--herdr=SESSION`, if any.
+/// * `env` - the value of `HC_SESSION`, if set.
+///
+/// Returns the socket path and the session's name.
+// TEST:source[the_socket_follows_herdr_cores_rules]
+pub fn herdr_socket_in(
+    context: &EndpointContext,
+    given: Option<&str>,
+    env: Option<&str>,
+) -> Result<(PathBuf, String), Error> {
+    let session = herdr_session(given, env)?;
+    let socket = context.socket(&session)?;
+    Ok((socket, session))
+}
+
+/// The socket of the running herdr-core a `--herdr` flag (or a saved connection) names.
+///
+/// The path is worked out the way `hc` works it out (`HC_SOCKET`, the configuration file, the runtime folders, the
+/// state folder; see `dogr_shell::herdr::endpoint`) and checked to be a socket. The core is never asked, because
+/// `hc server status` would start one that is not running.
+///
+/// * `given` - the value of `--herdr=SESSION`, if any.
+///
+/// Returns the socket path, or an error: `NotFound` when nothing listens there (the message names the session and the
+/// path that was looked at, and what to do), or an invalid-input error for a bad session name.
+// TEST:cli_terminals[a_herdr_flag_finds_the_core_by_its_session]
+pub fn herdr_socket(given: Option<&str>) -> Result<PathBuf, Error> {
+    // SAFETY: `getuid` has no arguments, cannot fail and touches no memory.
+    let uid = unsafe { libc::getuid() };
+    let context = EndpointContext::from_env(uid);
+    let env = std::env::var("HC_SESSION").ok();
+    let (socket, session) = herdr_socket_in(&context, given, env.as_deref())?;
+    if is_socket(&socket) {
+        return Ok(socket);
+    }
+    Err(Error::new(
+        ErrorKind::NotFound,
+        format!(
+            "no herdr-core is listening for session `{session}` (looked at {}); start one with `hc server start`, \
+             or name another session with --herdr=SESSION",
+            socket.display()
+        ),
+    )
+    .with_action(ActionRequired::Unreachable))
+}
+
+/// Whether `path` is a socket (a link is not followed, so a planted link is not taken for one).
+fn is_socket(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+}
+
+/// Finds the `rex` program to ask: `DOGR_SHELL_REX` when it is set, else `PATH`, else `~/.local/bin`.
+///
+/// Returns the absolute path of the program, or `NotFound` with what to do.
+// TEST:rex_local[the_program_is_looked_for_in_path_and_in_local_bin]
+pub fn rex_program() -> Result<PathBuf, Error> {
+    if let Some(program) = std::env::var_os(REX_PROGRAM_VARIABLE).filter(|v| !v.is_empty()) {
+        let program = PathBuf::from(program);
+        return if program.is_absolute() && program.is_file() {
+            Ok(program)
+        } else {
+            Err(bad_address(&format!(
+                "{REX_PROGRAM_VARIABLE} must be the absolute path of the `rex` program"
+            )))
+        };
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    local::find_program(std::env::var_os("PATH").as_deref(), home.as_deref()).ok_or_else(|| {
+        Error::new(
+            ErrorKind::NotFound,
+            format!(
+                "the `rex` program was not found: put it on PATH, or set {REX_PROGRAM_VARIABLE} to its path"
+            ),
+        )
+        .with_action(ActionRequired::BackendMissing)
+    })
+}
+
+/// The Unix socket of the Rex server of this computer, asked of the `rex` program (which never starts a server for
+/// the question).
+///
+/// Returns the address, or an error: the program is missing, no server is running (`NotFound`), or the answer is not
+/// usable.
+// TEST:cli_terminals[a_rex_flag_with_no_value_asks_the_rex_program]
+pub fn rex_local() -> Result<RexAddress, Error> {
+    let program = rex_program()?;
+    local::local_socket(&program, REX_STATUS_TIMEOUT, None).map(RexAddress::Unix)
+}
+
 /// Checks that a socket path is one this tool will connect to.
 ///
-/// * `path` - the path given to `--socket`.
+/// * `path` - an explicit herdr-core socket path (a saved scratch connection holds one).
 ///
 /// Returns the path when it is absolute (a relative one could mean a different socket in another folder).
 // TEST:source[a_socket_path_must_be_absolute]
@@ -131,5 +252,67 @@ mod tests {
     fn a_socket_path_must_be_absolute() {
         assert!(check_socket("/tmp/a.sock".into()).is_ok());
         assert!(check_socket("a.sock".into()).is_err());
+    }
+
+    /// The session is the flag's value, else `HC_SESSION`, else the default; a blank value counts as none.
+    // TEST:source[the_session_comes_from_the_flag_then_the_environment_then_the_default]
+    #[test]
+    fn the_session_comes_from_the_flag_then_the_environment_then_the_default() {
+        assert_eq!(herdr_session(Some("work"), Some("env")).unwrap(), "work");
+        assert_eq!(herdr_session(None, Some("env")).unwrap(), "env");
+        assert_eq!(herdr_session(Some(" "), Some("env")).unwrap(), "env");
+        assert_eq!(herdr_session(None, None).unwrap(), "default");
+        assert_eq!(herdr_session(Some(""), None).unwrap(), "default");
+        assert!(herdr_session(Some("a/b"), None).is_err());
+        assert!(herdr_session(None, Some("..")).is_err());
+    }
+
+    /// The socket follows herdr-core's rules for the environment it is given, and the session is reported with it.
+    // TEST:source[the_socket_follows_herdr_cores_rules]
+    #[test]
+    fn the_socket_follows_herdr_cores_rules() {
+        let mut context = EndpointContext {
+            home: Some("/Users/ray".into()),
+            uid: 501,
+            ..EndpointContext::default()
+        };
+        let (socket, session) = herdr_socket_in(&context, None, None).unwrap();
+        assert_eq!(
+            socket,
+            PathBuf::from("/Users/ray/.local/state/herdr-core/default/default.sock")
+        );
+        assert_eq!(session, "default");
+        let (socket, session) = herdr_socket_in(&context, Some("work"), Some("env")).unwrap();
+        assert_eq!(
+            socket,
+            PathBuf::from("/Users/ray/.local/state/herdr-core/work/work.sock")
+        );
+        assert_eq!(session, "work");
+        // HC_SOCKET wins over the session, as it does for `hc`.
+        context.hc_socket = Some("/tmp/x.sock".into());
+        assert_eq!(
+            herdr_socket_in(&context, Some("work"), None).unwrap().0,
+            PathBuf::from("/tmp/x.sock")
+        );
+    }
+
+    /// Only a real socket counts: a plain file, a missing path and a link to a socket do not.
+    // TEST:source[a_socket_is_told_from_a_file_and_a_link]
+    #[test]
+    fn a_socket_is_told_from_a_file_and_a_link() {
+        let dir = PathBuf::from(format!("/tmp/dgr-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("s.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let file = dir.join("f");
+        std::fs::write(&file, "x").unwrap();
+        let link = dir.join("l.sock");
+        std::os::unix::fs::symlink(&socket, &link).unwrap();
+        assert!(is_socket(&socket));
+        assert!(!is_socket(&file));
+        assert!(!is_socket(&link));
+        assert!(!is_socket(&dir.join("missing")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

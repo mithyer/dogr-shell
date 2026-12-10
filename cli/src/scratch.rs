@@ -108,13 +108,13 @@ fn save_connection(kept: &Kept, name: &str, config_dir: Option<&Path>) -> Result
         .with_action(dogr_shell::ActionRequired::InvalidInput)
     })?;
     let mut saved = Saved::load(dir)?;
-    let (socket, rex) = if kept.kind == "herdr" {
-        (Some(kept.socket.clone()), None)
+    // A scratch instance is reached by its exact path: no session name or runtime folder finds it.
+    let connection = if kept.kind == "herdr" {
+        SavedConnection::to_socket(&kept.socket, true)?
     } else {
-        (None, Some(kept.socket.to_string_lossy().into_owned()))
+        let path = kept.socket.to_string_lossy().into_owned();
+        SavedConnection::from_flags(None, Some(Some(path.as_str())), &SshFlags::default(), true)?
     };
-    let connection =
-        SavedConnection::from_flags(socket.as_ref(), rex.as_deref(), &SshFlags::default(), true)?;
     saved.save(name, connection)?;
     saved.store(dir)
 }
@@ -201,10 +201,12 @@ pub fn started_value(started: &Started) -> Value {
 /// Returns text that ends with a newline.
 pub fn started_table(started: &Started) -> String {
     let kept = &started.kept;
-    let flag = if kept.kind == "herdr" {
-        "--socket"
+    // herdr-core finds its socket by its own rules, so a scratch core at an exact path is named the way `hc` is: with
+    // `HC_SOCKET`. A Rex server takes its path in the flag.
+    let how = if kept.kind == "herdr" {
+        format!("HC_SOCKET={} dgr shell --herdr", kept.socket.display())
     } else {
-        "--rex"
+        format!("dgr shell --rex={}", kept.socket.display())
     };
     let name = if kept.kind == "herdr" {
         "herdr-core"
@@ -220,10 +222,7 @@ pub fn started_table(started: &Started) -> String {
         Some(connection) => text.push_str(&format!(
             "  saved as `{connection}` (current, changes allowed): `dgr shell ls`, `dgr shell run`, ...\n"
         )),
-        None => text.push_str(&format!(
-            "  use it    dgr shell {flag} {} ls\n",
-            kept.socket.display()
-        )),
+        None => text.push_str(&format!("  use it    {how} ls\n")),
     }
     text.push_str(&format!("  stop it   dgr scratch stop {}\n", kept.id));
     text
@@ -329,7 +328,7 @@ mod tests {
             connection: None,
         };
         let text = started_table(&started);
-        assert!(text.contains("dgr shell --socket /tmp/dgr-s7-hc/state/x.sock ls"));
+        assert!(text.contains("HC_SOCKET=/tmp/dgr-s7-hc/state/x.sock dgr shell --herdr ls"));
         assert!(text.contains("dgr scratch stop s7-hc"));
         assert_eq!(started_value(&started)["connection"], Value::Null);
 

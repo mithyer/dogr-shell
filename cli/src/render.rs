@@ -606,6 +606,7 @@ pub fn connections_table(saved: &Saved, redact: bool) -> String {
         };
         let kind = match connection.kind {
             SavedKind::Socket => "socket",
+            SavedKind::Herdr => "herdr",
             SavedKind::Rex => "rex",
         };
         let write = if connection.write {
@@ -613,8 +614,11 @@ pub fn connections_table(saved: &Saved, redact: bool) -> String {
         } else {
             "read-only"
         };
+        // No address kept means "this computer's, found again at every use" (a session name or a path is kept as is).
         let address = if redact {
             ""
+        } else if connection.address.is_empty() {
+            "(this computer)"
         } else {
             connection.address.as_str()
         };
@@ -1043,6 +1047,13 @@ mod tests {
             text.contains("  lab  rex    write     ssh://me@box"),
             "{text}"
         );
+        // A connection that keeps no address is the one of this computer.
+        let mut here = make("", false);
+        here.kind = SavedKind::Herdr;
+        saved.save("hc", here).unwrap();
+        saved.select("a").unwrap();
+        let text = connections_table(&saved, false);
+        assert!(text.contains("herdr  read-only (this computer)"), "{text}");
         let redacted = connections_table(&saved, true);
         assert!(!redacted.contains("box") && !redacted.contains("a.sock"));
         let value = connections_value(&saved, true);

@@ -4,8 +4,8 @@
 //! The library does the work (`dogr_shell::commands::Terminals`). This module only decides *where* a command goes and
 //! *whether* it may go, and turns what the person typed into a [`Command`]:
 //!
-//! * A command takes its backend from, in this order, a `--socket` or `--rex` flag, the environment variable
-//!   `DGR_BACKEND` (the name of a saved connection), and the connection `dgr use` made current ([`choose`]).
+//! * A command takes its backend from, in this order, a `--herdr` or `--rex` flag, `-c NAME`, the environment
+//!   variable `DGR_BACKEND` (the name of a saved connection), and the connection `dgr use` made current ([`choose`]).
 //! * A saved connection is read-only until it was saved with `--write`. A command that changes a terminal acts only on a
 //!   terminal this tool made, unless `--force` is given ([`allow`]); on herdr-core that is also checked on the terminal's
 //!   own label, because its short ids can be used again after a restart. A change of the arrangement (`layout`) names
@@ -84,9 +84,9 @@ impl Chosen {
 
 /// Chooses the backend of a command.
 ///
-/// * `named` - the source the command line named (`--socket`, `--rex`, `--stub` or `--fixture`), if any.
+/// * `named` - the source the command line named (`--herdr`, `--rex`, `--stub` or `--fixture`), if any.
 /// * `ssh` - the `--ssh-config` and `--ssh-identity` of the command line.
-/// * `env_name` - the value of `DGR_BACKEND`, if set.
+/// * `env_name` - the name of the saved connection to use: `-c NAME`, else the value of `DGR_BACKEND`, if set.
 /// * `saved` - the saved connections.
 ///
 /// Returns the backend, or `None` when nothing names one. An error when the command line names a stub or a world file
@@ -100,7 +100,7 @@ pub fn choose(
 ) -> Result<Option<Chosen>, Error> {
     if let Some(source) = named {
         return Chosen::named(source, ssh).map(Some).ok_or_else(|| {
-            invalid("a stub or a world file has no terminals; use --socket or --rex")
+            invalid("a stub or a world file has no terminals; use --herdr or --rex")
         });
     }
     if let Some(name) = env_name.filter(|name| !name.is_empty()) {
@@ -135,7 +135,7 @@ pub fn check_edit_pairs(old: &[String], new: &[String]) -> Result<(), Error> {
 // TEST:term[a_terminal_command_with_no_backend_is_refused]
 pub fn no_backend() -> Error {
     invalid(format!(
-        "no backend chosen: use --socket or --rex (sample data is --stub or --fixture), set {}, or save one with `dgr use <name> --socket|--rex <address>`",
+        "no backend chosen: use --herdr or --rex, or -c <name> (sample data is --stub or --fixture), set {}, or save one with `dgr use <name> --herdr[=session]|--rex[=address]`",
         saved::BACKEND_VARIABLE
     ))
 }
@@ -1316,7 +1316,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(exit_code(&error), 2);
-        assert!(error.message.contains("--socket or --rex"), "{error}");
+        assert!(error.message.contains("--herdr or --rex"), "{error}");
     }
 
     /// Without any backend the error names the three ways to choose one, and the exit status is 2.
@@ -1325,7 +1325,7 @@ mod tests {
     fn a_terminal_command_with_no_backend_is_refused() {
         let error = no_backend();
         assert_eq!(exit_code(&error), 2);
-        for word in ["--socket", "--rex", "DGR_BACKEND", "dgr use"] {
+        for word in ["--herdr", "--rex", "-c", "DGR_BACKEND", "dgr use"] {
             assert!(error.message.contains(word), "{word}: {error}");
         }
     }

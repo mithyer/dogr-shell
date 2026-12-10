@@ -71,7 +71,7 @@ fn a_terminal_command_with_no_backend_is_refused() {
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         let text = stderr(&output);
         assert!(
-            text.contains("--socket") && text.contains("DGR_BACKEND"),
+            text.contains("--herdr") && text.contains("DGR_BACKEND"),
             "{text}"
         );
         assert!(output.stdout.is_empty(), "no envelope before a connection");
@@ -85,7 +85,7 @@ fn a_stub_has_no_terminals() {
     let dir = config("stub");
     let output = run(&dir, &["--stub", "rex", "ls"]);
     assert_eq!(output.status.code(), Some(2));
-    assert!(stderr(&output).contains("--socket or --rex"));
+    assert!(stderr(&output).contains("--herdr or --rex"));
 }
 
 /// Bad arguments are refused before anything connects: status 2.
@@ -249,7 +249,7 @@ fn exec_reads_its_input_up_to_the_limit() {
     assert_eq!(exact.status.code(), Some(2));
     let text = stderr(&exact);
     assert!(
-        text.contains("--socket") && !text.contains("8 MiB"),
+        text.contains("--herdr") && !text.contains("8 MiB"),
         "{text}"
     );
 }
@@ -354,7 +354,7 @@ fn doc_set_reads_its_value_up_to_the_limit() {
     assert_eq!(exact.status.code(), Some(2));
     let text = stderr(&exact);
     assert!(
-        text.contains("--socket") && !text.contains("1 MiB"),
+        text.contains("--herdr") && !text.contains("1 MiB"),
         "{text}"
     );
 }
@@ -540,7 +540,7 @@ fn file_write_reads_a_file_up_to_the_limit() {
     assert_eq!(output.status.code(), Some(2));
     let text = stderr(&output);
     assert!(
-        text.contains("--socket") && !text.contains("8 MiB"),
+        text.contains("--herdr") && !text.contains("8 MiB"),
         "{text}"
     );
 }
@@ -583,7 +583,7 @@ fn file_write_reads_stdin_up_to_the_limit() {
     );
     let exact = with_input(limit);
     assert_eq!(exact.status.code(), Some(2));
-    assert!(stderr(&exact).contains("--socket"), "{}", stderr(&exact));
+    assert!(stderr(&exact).contains("--herdr"), "{}", stderr(&exact));
 }
 
 /// A put needs exactly one place for the content, and a name when the content comes from the pipe; the command line
@@ -646,7 +646,7 @@ fn put_reads_a_file_up_to_the_limit() {
     assert_eq!(output.status.code(), Some(2));
     let text = stderr(&output);
     assert!(
-        text.contains("--socket") && !text.contains("8 MiB"),
+        text.contains("--herdr") && !text.contains("8 MiB"),
         "{text}"
     );
 }
@@ -689,7 +689,7 @@ fn put_reads_stdin_up_to_the_limit() {
     );
     let exact = with_input(limit);
     assert_eq!(exact.status.code(), Some(2));
-    assert!(stderr(&exact).contains("--socket"), "{}", stderr(&exact));
+    assert!(stderr(&exact).contains("--herdr"), "{}", stderr(&exact));
 }
 
 /// A connection is saved, listed, made current, given write permission and forgotten.
@@ -704,7 +704,7 @@ fn a_connection_is_saved_selected_and_forgotten() {
 
     let saved = json(&run(
         &dir,
-        &["use", "lab", "--rex", "unix:///tmp/dgr-cli-lab.sock"],
+        &["use", "lab", "--rex=unix:///tmp/dgr-cli-lab.sock"],
     ));
     assert_eq!(saved["current"], "lab");
     assert_eq!(saved["connections"]["lab"]["kind"], "rex");
@@ -714,12 +714,18 @@ fn a_connection_is_saved_selected_and_forgotten() {
         "unix:///tmp/dgr-cli-lab.sock"
     );
 
-    let second = json(&run(
-        &dir,
-        &["use", "core", "--socket", "/tmp/dgr-cli.sock"],
-    ));
+    // A herdr-core is kept by its session name; a bare flag keeps none (decided at every use), and a bare `--rex` is
+    // the Rex server of this computer.
+    let second = json(&run(&dir, &["use", "core", "--herdr=work"]));
     assert_eq!(second["current"], "core");
-    assert_eq!(second["connections"]["core"]["kind"], "socket");
+    assert_eq!(second["connections"]["core"]["kind"], "herdr");
+    assert_eq!(second["connections"]["core"]["address"], "work");
+    let third = json(&run(&dir, &["use", "here", "--herdr"]));
+    assert_eq!(third["connections"]["here"]["kind"], "herdr");
+    assert_eq!(third["connections"]["here"]["address"], "");
+    let fourth = json(&run(&dir, &["use", "rx", "--rex"]));
+    assert_eq!(fourth["connections"]["rx"]["kind"], "rex");
+    assert_eq!(fourth["connections"]["rx"]["address"], "");
 
     // Selecting by name, and changing the permission without the address.
     assert_eq!(json(&run(&dir, &["use", "lab"]))["current"], "lab");
@@ -769,22 +775,18 @@ fn use_refuses_what_does_not_make_sense() {
         stderr(&output)
     };
     // An address with no name, a name that was never saved, a bad name, a relative socket and a stub.
-    refused(&["use", "--rex", "unix:///tmp/x.sock"]);
+    refused(&["use", "--rex=unix:///tmp/x.sock"]);
     assert!(refused(&["use", "ghost"]).contains("ghost"));
-    refused(&["use", "bad name", "--rex", "unix:///tmp/x.sock"]);
-    refused(&["use", "rel", "--socket", "relative.sock"]);
+    refused(&["use", "bad name", "--rex=unix:///tmp/x.sock"]);
+    refused(&["use", "rel", "--rex=relative.sock"]);
+    refused(&["use", "rel", "--herdr=a/b"]);
     refused(&["use", "stub", "--stub", "rex"]);
     refused(&["use", "ghost", "--forget"]);
     refused(&["use", "ghost", "--write"]);
     // Both address kinds at once.
-    refused(&[
-        "use",
-        "both",
-        "--socket",
-        "/tmp/a.sock",
-        "--rex",
-        "unix:///tmp/b.sock",
-    ]);
+    refused(&["use", "both", "--herdr", "--rex=unix:///tmp/b.sock"]);
+    // The old flag is gone.
+    refused(&["use", "old", "--socket", "/tmp/a.sock"]);
 }
 
 /// A showing command follows the saved connection; a source flag still wins, and so does a named stub. With nothing
@@ -804,7 +806,7 @@ fn a_showing_command_follows_the_saved_connection() {
     );
     run(
         &dir,
-        &["use", "lab", "--rex", "unix:///tmp/dgr-cli-nobody.sock"],
+        &["use", "lab", "--rex=unix:///tmp/dgr-cli-nobody.sock"],
     );
     // Now `info` goes to the saved Rex, which is not running: a failure of the connection, not sample data.
     let output = run(&dir, &["info"]);
@@ -819,4 +821,325 @@ fn a_showing_command_follows_the_saved_connection() {
     assert_eq!(named.status.code(), Some(2));
     // A flag beats the saved connection.
     assert_eq!(json(&run(&dir, &["info", "--stub", "rex"]))["kind"], "rex");
+}
+
+/// A scratch tree under `/tmp` (short enough for a socket path), emptied first and removed when dropped.
+#[cfg(unix)]
+struct Tree(PathBuf);
+
+#[cfg(unix)]
+impl Tree {
+    /// Makes a fresh tree with its own `home`, `state`, `config` and `run` folders.
+    ///
+    /// * `name` - what the test is about; it keeps the trees of two tests apart.
+    fn new(name: &str) -> Tree {
+        let root = PathBuf::from(format!("/tmp/dgr-cli-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for folder in ["home", "state", "xdg-config", "run", "dgr-config"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        Tree(root)
+    }
+
+    /// A path inside the tree.
+    fn path(&self, relative: &str) -> PathBuf {
+        self.0.join(relative)
+    }
+
+    /// Runs the tool the way a person on a computer with nothing of herdr-core or Rex would: the four places a
+    /// herdr-core socket can be named are empty or point into the tree, and the tool's own folder is in the tree.
+    ///
+    /// * `envs` - what the test sets on top (a `None` value removes the variable).
+    /// * `args` - the command line, as the tests write it everywhere (`shell` is put in front when needed).
+    fn run(&self, envs: &[(&str, Option<&str>)], args: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dgr"));
+        command
+            .args(common::behind_shell(args))
+            .env("HOME", self.path("home"))
+            .env("XDG_STATE_HOME", self.path("state"))
+            .env("XDG_CONFIG_HOME", self.path("xdg-config"))
+            .env("DGR_CONFIG_DIR", self.path("dgr-config"))
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("HC_SOCKET")
+            .env_remove("HC_SESSION")
+            .env_remove("DGR_BACKEND")
+            .env_remove("DOGR_SHELL_REX");
+        for (name, value) in envs {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        command.output().expect("the tool starts")
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A Unix socket that accepts a connection and drops it at once: enough for the tool to find "a core" and then fail
+/// at the first word, which tells the test that discovery chose this path.
+///
+/// * `path` - where to bind; its folders are made.
+///
+/// Returns the listener, which must stay alive while the test runs.
+#[cfg(unix)]
+fn fake_core(path: &Path) -> std::os::unix::net::UnixListener {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+    let accepting = listener.try_clone().unwrap();
+    std::thread::spawn(move || {
+        for stream in accepting.incoming() {
+            drop(stream);
+        }
+    });
+    listener
+}
+
+/// `--herdr` finds the herdr-core by the session's name, the way `hc` does. No core there is a clear failure (status
+/// one) that names the session and says how to start one. The session comes from the flag, then `HC_SESSION`, then
+/// `default`, and a name that could escape its folder is refused (status two).
+// TEST:cli_terminals[a_herdr_flag_finds_the_core_by_its_session]
+#[cfg(unix)]
+#[test]
+fn a_herdr_flag_finds_the_core_by_its_session() {
+    let tree = Tree::new("herdr");
+    let run_dir = tree.path("run");
+    let run = run_dir.to_str().unwrap();
+
+    // Nothing listens: the message names the session and the way out, and nothing is written anywhere.
+    let missing = tree.run(&[("XDG_RUNTIME_DIR", Some(run))], &["ls", "--herdr=work"]);
+    assert_eq!(missing.status.code(), Some(1), "{}", stderr(&missing));
+    let text = stderr(&missing);
+    assert!(text.contains("session `work`"), "{text}");
+    assert!(text.contains("hc server start"), "{text}");
+    assert!(missing.stdout.is_empty());
+
+    // A bare flag is the session `default`, and `HC_SESSION` names another one.
+    let bare = tree.run(&[("XDG_RUNTIME_DIR", Some(run))], &["ls", "--herdr"]);
+    assert!(
+        stderr(&bare).contains("session `default`"),
+        "{}",
+        stderr(&bare)
+    );
+    let env = tree.run(
+        &[("XDG_RUNTIME_DIR", Some(run)), ("HC_SESSION", Some("envs"))],
+        &["ls", "--herdr"],
+    );
+    assert!(stderr(&env).contains("session `envs`"), "{}", stderr(&env));
+    // The flag beats the environment.
+    let flag = tree.run(
+        &[("XDG_RUNTIME_DIR", Some(run)), ("HC_SESSION", Some("envs"))],
+        &["ls", "--herdr=work"],
+    );
+    assert!(
+        stderr(&flag).contains("session `work`"),
+        "{}",
+        stderr(&flag)
+    );
+
+    // A name that is a path, or an empty-looking one that is not blank, is a mistake of the person.
+    for bad in ["a/b", "..", "x:y"] {
+        let arg = format!("--herdr={bad}");
+        let output = tree.run(&[("XDG_RUNTIME_DIR", Some(run))], &["ls", &arg]);
+        assert_eq!(output.status.code(), Some(2), "{bad}: {}", stderr(&output));
+    }
+
+    // A core that listens at `$XDG_RUNTIME_DIR/herdr-core/<session>.sock` is found: the failure is no longer "nobody
+    // is listening" (this fake closes the connection, so the first word fails instead).
+    let _core = fake_core(&tree.path("run/herdr-core/work.sock"));
+    let found = tree.run(&[("XDG_RUNTIME_DIR", Some(run))], &["ls", "--herdr=work"]);
+    assert!(
+        !stderr(&found).contains("is listening"),
+        "{}",
+        stderr(&found)
+    );
+    assert_eq!(found.status.code(), Some(1), "{}", stderr(&found));
+
+    // `HC_SOCKET` wins over the session: it names a place where nobody listens, so the failure is back.
+    let socket = tree.path("elsewhere.sock");
+    let named = tree.run(
+        &[
+            ("XDG_RUNTIME_DIR", Some(run)),
+            ("HC_SOCKET", Some(socket.to_str().unwrap())),
+        ],
+        &["ls", "--herdr=work"],
+    );
+    assert!(
+        stderr(&named).contains("is listening"),
+        "{}",
+        stderr(&named)
+    );
+    assert!(
+        stderr(&named).contains("elsewhere.sock"),
+        "{}",
+        stderr(&named)
+    );
+}
+
+/// The socket in `config.toml` (`socket = "..."`, top level) is used when `HC_SOCKET` is not set.
+// TEST:cli_terminals[a_herdr_flag_reads_the_config_file_socket]
+#[cfg(unix)]
+#[test]
+fn a_herdr_flag_reads_the_config_file_socket() {
+    let tree = Tree::new("herdr-config");
+    let socket = tree.path("configured.sock");
+    let _core = fake_core(&socket);
+    let folder = tree.path("xdg-config/herdr-core");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("config.toml"),
+        format!("socket = \"{}\"\n", socket.display()),
+    )
+    .unwrap();
+    let found = tree.run(&[], &["ls", "--herdr"]);
+    assert!(
+        !stderr(&found).contains("is listening"),
+        "{}",
+        stderr(&found)
+    );
+    assert_eq!(found.status.code(), Some(1), "{}", stderr(&found));
+}
+
+/// With no runtime folder named, a Mac keeps the socket under the state folder
+/// (`$XDG_STATE_HOME/herdr-core/<session>/<session>.sock`). Linux has `/run/user/<uid>` for that, which a test cannot
+/// empty, so this one is for a Mac only.
+// TEST:cli_terminals[a_herdr_flag_finds_the_state_folder_socket_on_a_mac]
+#[cfg(target_os = "macos")]
+#[test]
+fn a_herdr_flag_finds_the_state_folder_socket_on_a_mac() {
+    let tree = Tree::new("herdr-state");
+    let _core = fake_core(&tree.path("state/herdr-core/work/work.sock"));
+    let found = tree.run(&[], &["ls", "--herdr=work"]);
+    assert!(
+        !stderr(&found).contains("is listening"),
+        "{}",
+        stderr(&found)
+    );
+    assert_eq!(found.status.code(), Some(1), "{}", stderr(&found));
+}
+
+/// A saved herdr-core connection keeps the session, not the socket: `-c NAME` and the current choice both ask `hc`'s
+/// rules again at every use, `-c` beats `DGR_BACKEND`, an unknown name is a mistake (status 2), and `-c` counts as a
+/// source so it cannot be mixed with another.
+// TEST:cli_terminals[a_saved_herdr_connection_follows_its_session]
+#[cfg(unix)]
+#[test]
+fn a_saved_herdr_connection_follows_its_session() {
+    let tree = Tree::new("saved-herdr");
+    let run_dir = tree.path("run");
+    let env = [("XDG_RUNTIME_DIR", Some(run_dir.to_str().unwrap()))];
+    let saved = tree.run(&[], &["use", "hc", "--herdr=work", "--write"]);
+    assert!(saved.status.success(), "{}", stderr(&saved));
+
+    // The current connection and `-c hc` are the same choice: both look for the session `work`.
+    for args in [&["ls"][..], &["-c", "hc", "ls"]] {
+        let output = tree.run(&env, args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            stderr(&output).contains("session `work`"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+    // The saved choice follows the core when it appears, with no new `use`.
+    let _core = fake_core(&tree.path("run/herdr-core/work.sock"));
+    let found = tree.run(&env, &["-c", "hc", "ls"]);
+    assert!(
+        !stderr(&found).contains("is listening"),
+        "{}",
+        stderr(&found)
+    );
+
+    // `-c` beats the environment's choice; an unknown name and a second source are refused.
+    let beats = tree.run(
+        &[
+            ("XDG_RUNTIME_DIR", Some(run_dir.to_str().unwrap())),
+            ("DGR_BACKEND", Some("ghost")),
+        ],
+        &["-c", "hc", "ls"],
+    );
+    assert!(
+        !stderr(&beats).contains("ghost"),
+        "-c is stronger than DGR_BACKEND: {}",
+        stderr(&beats)
+    );
+    let unknown = tree.run(&env, &["-c", "ghost", "ls"]);
+    assert_eq!(unknown.status.code(), Some(2), "{}", stderr(&unknown));
+    let two = tree.run(&env, &["-c", "hc", "--stub", "rex", "ls"]);
+    assert_eq!(two.status.code(), Some(2), "{}", stderr(&two));
+    assert!(
+        stderr(&two).contains("choose one source"),
+        "{}",
+        stderr(&two)
+    );
+}
+
+/// A bare `--rex` asks the `rex` program of this computer where its server listens (`rex server status --json`, with
+/// autostart off, so asking never starts a server). `DOGR_SHELL_REX` names the program; it must be an absolute path.
+/// No server running, and no program at all, are clear failures.
+// TEST:cli_terminals[a_rex_flag_with_no_value_asks_the_rex_program]
+#[cfg(unix)]
+#[test]
+fn a_rex_flag_with_no_value_asks_the_rex_program() {
+    use std::os::unix::fs::PermissionsExt;
+    let tree = Tree::new("rex-local");
+    let socket = tree.path("rex-server.sock");
+    let _server = fake_core(&socket);
+    let asked = tree.path("asked.txt");
+    let script = |name: &str, body: &str| -> PathBuf {
+        let path = tree.path(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    // The fake records what it was asked and with which autostart setting, then names the fake server.
+    let rex = script(
+        "rex",
+        &format!(
+            "echo \"$* autostart=$REX_AUTOSTART\" > '{}'\ncat <<'EOF'\n{{\"endpoint\": \"unix://{}\", \"listeners\": [{{\"transport\": \"unix\", \"addresses\": [\"{}\"], \"primary\": true}}]}}\nEOF",
+            asked.display(),
+            socket.display(),
+            socket.display()
+        ),
+    );
+    let found = tree.run(&[("DOGR_SHELL_REX", rex.to_str())], &["ls", "--rex"]);
+    // The fake server closes the connection, so the failure is the connection's, not the program's or the lookup's.
+    assert_eq!(found.status.code(), Some(1), "{}", stderr(&found));
+    assert!(
+        !stderr(&found).contains("no Rex server") && !stderr(&found).contains("was not found"),
+        "{}",
+        stderr(&found)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&asked).unwrap().trim(),
+        "server status --json autostart=0"
+    );
+
+    // No server running.
+    let idle = script("rex-idle", "echo 'the server is not running' >&2\nexit 1");
+    let output = tree.run(&[("DOGR_SHELL_REX", idle.to_str())], &["ls", "--rex"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("no Rex server is running"),
+        "{}",
+        stderr(&output)
+    );
+
+    // A program named by a relative path is a mistake of the person.
+    let relative = tree.run(&[("DOGR_SHELL_REX", Some("rex"))], &["ls", "--rex"]);
+    assert_eq!(relative.status.code(), Some(2), "{}", stderr(&relative));
+
+    // No program anywhere: PATH has no `rex` and neither has the scratch home.
+    let none = tree.run(&[("PATH", Some("/nonexistent"))], &["ls", "--rex"]);
+    assert_eq!(none.status.code(), Some(1), "{}", stderr(&none));
+    assert!(
+        stderr(&none).contains("`rex` program was not found"),
+        "{}",
+        stderr(&none)
+    );
 }

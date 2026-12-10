@@ -76,10 +76,11 @@ fn scratch_commands_ask_for_what_they_need() {
 fn scratch_takes_no_source() {
     let dir = config("source");
     for args in [
-        &["scratch", "list", "--socket", "/tmp/none.sock"][..],
-        &["scratch", "stop", "--rex", "/tmp/none.sock"],
+        &["scratch", "list", "--herdr=work"][..],
+        &["scratch", "stop", "--rex=/tmp/none.sock"],
         &["scratch", "list", "--stub", "rex"],
-        &["--socket", "/tmp/none.sock", "scratch", "list"],
+        &["--herdr", "scratch", "list"],
+        &["-c", "lab", "scratch", "list"],
     ] {
         let output = run(&dir, args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");

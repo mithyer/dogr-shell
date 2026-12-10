@@ -77,7 +77,7 @@ pub struct SshFlags {
 /// Opens the live backend a source names. What comes back is a [`Terminals`], which is also a [`Live`] (a `&dyn
 /// Terminals` is used where a `&dyn Live` is wanted).
 ///
-/// * `source` - a `--socket` or `--rex` source.
+/// * `source` - a `--herdr` or `--rex` source.
 /// * `ssh` - the settings of the system `ssh`.
 ///
 /// Returns the connection, or the error of opening it; a stub or a fixture is refused (nothing can be attached to
@@ -87,7 +87,7 @@ pub fn open(source: &Source, ssh: &SshFlags) -> Result<Box<dyn Terminals>, Error
     if !source.is_live() {
         return Err(Error::new(
             ErrorKind::Unsupported,
-            "a stub or a world file has no terminals; use --socket or --rex",
+            "a stub or a world file has no terminals; use --herdr or --rex",
         )
         .with_action(dogr_shell::ActionRequired::InvalidInput));
     }
@@ -96,7 +96,7 @@ pub fn open(source: &Source, ssh: &SshFlags) -> Result<Box<dyn Terminals>, Error
 
 /// The absolute path of the socket a scratch backend listens on: what a forward of it must reach.
 ///
-/// * `source` - a `--socket` or Unix `--rex` source.
+/// * `source` - a `--herdr` or Unix `--rex` source.
 ///
 /// Returns the path, or an error for a source with no socket on this computer.
 #[cfg(unix)]
@@ -115,7 +115,7 @@ pub(crate) fn backend_socket(source: &Source) -> Result<&std::path::Path, Error>
 /// Opens a backend through one `ssh` forward of its socket to a scratch server (design D48): the same backend, reached
 /// the way a person's machine on another computer is, with two hops in the route.
 ///
-/// * `source` - a `--socket` or Unix `--rex` source; the forward reaches that socket.
+/// * `source` - a `--herdr` or Unix `--rex` source; the forward reaches that socket.
 /// * `forward` - the scratch `sshd` to log in to.
 ///
 /// Returns the connection, which owns the forward (closing it ends the forward), or the error of opening either.
@@ -147,7 +147,7 @@ pub fn open_on_tunnel(
         Source::Rex(_) => unix::rex_over(tunnel),
         Source::Stub(_) | Source::Fixture(_) => Err(Error::new(
             ErrorKind::Unsupported,
-            "a stub or a world file has no terminals; use --socket or --rex",
+            "a stub or a world file has no terminals; use --herdr or --rex",
         )
         .with_action(dogr_shell::ActionRequired::InvalidInput)),
     }

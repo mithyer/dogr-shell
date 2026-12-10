@@ -177,20 +177,17 @@ fn bad_fixture_fails_cleanly() {
 // TEST:cli[two_sources_are_refused]
 #[test]
 fn two_sources_are_refused() {
-    let both = run(&["world", "--stub", "rex", "--socket", "/tmp/x.sock"]);
+    let both = run(&["world", "--stub", "rex", "--herdr"]);
     assert!(!both.status.success());
     assert!(both.stdout.is_empty());
     assert!(String::from_utf8_lossy(&both.stderr).contains("choose one source"));
 }
 
-/// A socket path must be absolute, and a Rex address must be one of the three forms.
+/// A herdr-core session name must be a plain name, and a Rex address must be one of the three forms.
 // TEST:cli[bad_addresses_are_refused]
 #[test]
 fn bad_addresses_are_refused() {
-    for args in [
-        ["world", "--socket", "relative.sock"],
-        ["world", "--rex", "box.example"],
-    ] {
+    for args in [["world", "--herdr=a/b"], ["world", "--rex=box.example"]] {
         let output = run(&args);
         assert!(!output.status.success(), "{args:?}");
         assert!(output.stdout.is_empty());
@@ -220,8 +217,7 @@ fn bench_asks_for_a_backend() {
         "bench",
         "run",
         "echo-latency",
-        "--socket",
-        "/nonexistent/dgr.sock",
+        "--rex=/nonexistent/dgr.sock",
     ]);
     assert_eq!(output.status.code(), Some(2));
     let text = String::from_utf8_lossy(&output.stderr);
