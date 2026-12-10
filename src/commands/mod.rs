@@ -22,6 +22,7 @@ use crate::live::{DEFAULT_CALL, Live, StartOptions, Terminal};
 use crate::model::{BackendInfo, World};
 use crate::services::{Document, FileText, ReadFile};
 use crate::watch::{WatchState, WorldWatch};
+use serde_json::Value;
 
 pub use command::{
     BackendRef, Command, CommandName, ENVELOPE_SCHEMA, Envelope, Reply, TerminalEntry,
@@ -474,6 +475,35 @@ pub trait Terminals: Live {
         Err(self.unsupported("documents"))
     }
 
+    /// Writes a named document of a machine, only if nobody wrote it since the caller read it.
+    ///
+    /// # Parameters
+    /// - `on`: the machine, as for [`Terminals::read_file`].
+    /// - `name`: the document's name.
+    /// - `version`: the version the caller read; 0 for a document that was never written.
+    /// - `value`: the new value; `null` is refused here, because it would delete the document.
+    /// - `call`: deadline and cancellation; the call changes something.
+    ///
+    /// # Returns
+    /// The document as it is now.
+    ///
+    /// # Errors
+    /// `Protocol` with `ActionRequired::InvalidInput` for an empty `on` or a `null` value (nothing is sent);
+    /// `Conflict` when the version is not the current one (read again and retry); `NotFound` for a machine that is
+    /// not there; `Unsupported`; `Transport`, `Timeout`, `OutcomeUnknown`.
+    // TEST:commands_herdr[a_document_is_written_only_with_its_version]
+    fn document_set(
+        &self,
+        on: Option<&str>,
+        name: &str,
+        version: u64,
+        value: &Value,
+        call: CallOptions,
+    ) -> Result<Document, Error> {
+        let _ = (on, name, version, value, call);
+        Err(self.unsupported("documents"))
+    }
+
     /// The error of a command this backend does not have, in one place so every default says it the same way.
     ///
     /// * `what` - what the backend lacks, as a noun phrase.
@@ -565,6 +595,12 @@ pub trait Terminals: Live {
             Command::DocGet { on, name } => {
                 Reply::DocGet(self.document(on.as_deref(), name, call)?)
             }
+            Command::DocSet {
+                on,
+                name,
+                version,
+                value,
+            } => Reply::DocSet(self.document_set(on.as_deref(), name, *version, value, call)?),
         })
     }
 }

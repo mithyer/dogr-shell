@@ -33,6 +33,10 @@ const TALK_TIMEOUT: Duration = Duration::from_secs(30);
 /// How much longer than the wait itself a `terminal.wait` request may take before its reply counts as lost.
 const WAIT_SLACK: Duration = Duration::from_secs(15);
 
+/// The most a document may hold, as JSON text: the core's own limit (`doc.set`, 1 MiB), checked here so a script is told
+/// at once and without a call.
+const DOCUMENT_MAX_BYTES: usize = 1 << 20;
+
 /// The text prefix of a herdr-core address.
 const PREFIX: &str = "herdr:";
 
@@ -145,6 +149,7 @@ impl Terminals for HerdrLive {
             CommandName::Exec => "machine.exec",
             CommandName::FileRead => "file.read",
             CommandName::DocGet => "doc.get",
+            CommandName::DocSet => "doc.set",
         };
         self.connection().has_method(method)
     }
@@ -240,6 +245,32 @@ impl Terminals for HerdrLive {
     fn document(&self, on: Option<&str>, name: &str, call: CallOptions) -> Result<Document, Error> {
         let machine = self.machine_named(on)?;
         self.connection().get(&machine, name, call)
+    }
+
+    // TEST:commands_herdr[a_document_is_written_only_with_its_version]
+    fn document_set(
+        &self,
+        on: Option<&str>,
+        name: &str,
+        version: u64,
+        value: &Value,
+        call: CallOptions,
+    ) -> Result<Document, Error> {
+        // Both refusals come before the machine is looked at, so nothing reaches the core.
+        if value.is_null() {
+            return Err(invalid(
+                "a null value would delete the document; a document is written with a value that is not null",
+            ));
+        }
+        let size = serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len());
+        if size > DOCUMENT_MAX_BYTES {
+            return Err(invalid(&format!(
+                "the document is {size} bytes as JSON; the core keeps at most {DOCUMENT_MAX_BYTES}"
+            )));
+        }
+        let machine = self.machine_named(on)?;
+        self.connection()
+            .compare_set(&machine, name, version, value, call)
     }
 
     // TEST:commands_herdr[a_terminal_address_is_read_from_text]

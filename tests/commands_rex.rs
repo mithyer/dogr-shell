@@ -631,6 +631,7 @@ fn files_and_documents_are_unsupported() {
     for command in [
         CommandName::FileRead,
         CommandName::DocGet,
+        CommandName::DocSet,
         CommandName::Exec,
     ] {
         assert!(!live.supports(command), "{command}");
@@ -656,6 +657,12 @@ fn files_and_documents_are_unsupported() {
         Command::DocGet {
             on: None,
             name: "notes".into(),
+        },
+        Command::DocSet {
+            on: None,
+            name: "notes".into(),
+            version: 0,
+            value: serde_json::json!({"a": 1}),
         },
     ];
     let before = fake.requests.lock().unwrap().len();

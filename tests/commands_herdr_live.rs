@@ -398,6 +398,46 @@ fn machines_files_and_documents_work_on_a_real_core() {
             .expect("doc get by name");
         assert_eq!(by_name.version, 0);
 
+        // A document is written with the version that was read: the first write names 0, the next names what the
+        // last one gave, an old version is a conflict that changes nothing, and what was written reads back.
+        let write = |version: u64, value: serde_json::Value| {
+            live.document_set(None, "dogr-written", version, &value, call())
+        };
+        let first = write(0, serde_json::json!({"n": 1})).expect("first write");
+        assert_eq!(
+            (first.version, first.value),
+            (1, serde_json::json!({"n": 1}))
+        );
+        let second = write(1, serde_json::json!([1, 2])).expect("second write");
+        assert_eq!(second.version, 2);
+        let stale = write(1, serde_json::json!("late")).unwrap_err();
+        assert_eq!(stale.kind, ErrorKind::Conflict, "{stale}");
+        let read = live
+            .document(None, "dogr-written", call())
+            .expect("read back");
+        assert_eq!((read.version, read.value), (2, serde_json::json!([1, 2])));
+        // By the host's own name it is the same document; a machine nobody has is not found.
+        let again = live
+            .document_set(
+                Some(&machines[0].name),
+                "dogr-written",
+                2,
+                &serde_json::json!(3),
+                call(),
+            )
+            .expect("write by the host's name");
+        assert_eq!(again.version, 3);
+        let missing = live
+            .document_set(
+                Some("no-such-machine"),
+                "dogr-written",
+                0,
+                &serde_json::json!(1),
+                call(),
+            )
+            .unwrap_err();
+        assert_eq!(missing.kind, ErrorKind::NotFound, "{missing}");
+
         // The same three through `execute`, as the command line sends them.
         assert!(matches!(
             live.execute(&Command::MachineLs, call()).unwrap(),

@@ -164,6 +164,7 @@ fn every_command_works_on_a_real_server() {
             CommandName::Interrupt,
             CommandName::FileRead,
             CommandName::DocGet,
+            CommandName::DocSet,
         ] {
             assert!(!live.supports(command), "{command}");
         }
@@ -176,6 +177,15 @@ fn every_command_works_on_a_real_server() {
         };
         let error = live.execute(&doc, call()).unwrap_err();
         assert_eq!(error.kind, ErrorKind::Unsupported, "{doc:?}");
+        // So is a document write: nothing is written and nothing is mistaken for a conflict.
+        let write = Command::DocSet {
+            on: None,
+            name: "notes".into(),
+            version: 0,
+            value: serde_json::json!(1),
+        };
+        let error = live.execute(&write, call()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{write:?}");
         // The machine list: the server first and connected; a host stored with `hosts.put` is an address book entry
         // with its address and no link state, and it is gone after `hosts.remove`.
         let machines = |live: &RexLive| match live.execute(&Command::MachineLs, call()).unwrap() {

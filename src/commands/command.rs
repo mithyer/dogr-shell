@@ -75,11 +75,13 @@ pub enum CommandName {
     FileRead,
     /// Read a named document of a machine (herdr-core only).
     DocGet,
+    /// Write a named document of a machine if nobody wrote it since it was read (herdr-core only).
+    DocSet,
 }
 
 impl CommandName {
     /// Every command, in the order the documentation lists them.
-    pub const ALL: [CommandName; 21] = [
+    pub const ALL: [CommandName; 22] = [
         CommandName::Ls,
         CommandName::Get,
         CommandName::Run,
@@ -101,6 +103,7 @@ impl CommandName {
         CommandName::Exec,
         CommandName::FileRead,
         CommandName::DocGet,
+        CommandName::DocSet,
     ];
 
     /// The name as written in JSON and on the command line.
@@ -127,6 +130,7 @@ impl CommandName {
             CommandName::Exec => "exec",
             CommandName::FileRead => "file_read",
             CommandName::DocGet => "doc_get",
+            CommandName::DocSet => "doc_set",
         }
     }
 
@@ -289,6 +293,19 @@ pub enum Command {
         /// The document's name.
         name: String,
     },
+    /// Write a named document, only if its version is still the one the caller read (compare and set).
+    DocSet {
+        /// The machine that holds the document, as for `FileRead`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<String>,
+        /// The document's name.
+        name: String,
+        /// The version the caller read: 0 for a document that was never written. There is no default, so a write is
+        /// never blind.
+        version: u64,
+        /// The new value: any JSON except `null` (a `null` would delete the document, which is not a command).
+        value: Value,
+    },
 }
 
 /// The default of [`Command::Send::submit`].
@@ -339,6 +356,7 @@ impl Command {
             Command::Exec { .. } => CommandName::Exec,
             Command::FileRead { .. } => CommandName::FileRead,
             Command::DocGet { .. } => CommandName::DocGet,
+            Command::DocSet { .. } => CommandName::DocSet,
         }
     }
 }
@@ -450,6 +468,8 @@ pub enum Reply {
     FileRead(FileText),
     /// The document and its version.
     DocGet(Document),
+    /// The document as it is after the write: the new version and the value that was written.
+    DocSet(Document),
 }
 
 impl Reply {
@@ -477,6 +497,7 @@ impl Reply {
             Reply::Exec(_) => CommandName::Exec,
             Reply::FileRead(_) => CommandName::FileRead,
             Reply::DocGet(_) => CommandName::DocGet,
+            Reply::DocSet(_) => CommandName::DocSet,
         }
     }
 }

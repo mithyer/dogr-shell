@@ -137,6 +137,7 @@ impl Terminals for RexLive {
                 // machine list (D35), so `machine_ls` is supported.
                 | CommandName::FileRead
                 | CommandName::DocGet
+                | CommandName::DocSet
         )
     }
 

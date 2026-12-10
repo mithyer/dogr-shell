@@ -151,6 +151,12 @@ fn every_command() -> Vec<Command> {
             on: None,
             name: "notes".into(),
         },
+        Command::DocSet {
+            on: Some("box".into()),
+            name: "notes".into(),
+            version: 3,
+            value: json!({"a": [1, 2]}),
+        },
     ]
 }
 
@@ -205,6 +211,10 @@ fn reply_to(command: &Command) -> Reply {
         Command::DocGet { .. } => Reply::DocGet(Document {
             version: 3,
             value: json!({"a": 1}),
+        }),
+        Command::DocSet { .. } => Reply::DocSet(Document {
+            version: 4,
+            value: json!({"a": [1, 2]}),
         }),
         _ => unreachable!("a new command needs an example here"),
     }
@@ -364,7 +374,8 @@ fn every_command_has_a_name_and_one_variant_each() {
             "machine_rename",
             "exec",
             "file_read",
-            "doc_get"
+            "doc_get",
+            "doc_set"
         ]
     );
     for command in &commands {
@@ -393,7 +404,8 @@ fn every_command_has_a_name_and_one_variant_each() {
             "machine_rm",
             "machine_connect",
             "machine_rename",
-            "exec"
+            "exec",
+            "doc_set"
         ]
     );
 }

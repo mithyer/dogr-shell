@@ -157,6 +157,15 @@ fn serve(core: &mut FakeCore, hello: Value, calls: &Mutex<Vec<(String, Value)>>)
                 "target": "me@box", "host": "boxhost", "state": "connected", "version": "1.2.3"}),
             "doc.get" if params["name"] == "notes" => json!({"value": {"a": 1}, "version": 3}),
             "doc.get" => json!({"value": null, "version": 1}),
+            // A write that names version 9 is stale, as the real core says it with its own kind; every other write
+            // moves the version up by one.
+            "doc.set" if params["version"] == 9 => {
+                let error = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000,
+                    "message": "version is old", "data": {"kind": "conflict"}}});
+                write_frame(&writer, 0, kind::DATA, error.to_string().as_bytes());
+                continue;
+            }
+            "doc.set" => json!({"version": params["version"].as_u64().unwrap() + 1}),
             "file.read" => json!({"text": "a\nb\n", "first": 1, "last": 2, "lines": 5}),
             // What the program wrote depends on its first word, so a test can pick the ending it wants (the streams
             // are base64: "hi\n", "oops" and one byte that is not text).
@@ -705,6 +714,84 @@ fn machines_files_and_documents_are_read() {
     );
     assert_eq!(rig.of("file.read").len(), 2);
     assert_eq!(rig.of("doc.get").len(), 2);
+}
+
+/// A document is written with the version the caller read: the core gets that version and the value, a stale version
+/// is a conflict, and what cannot be written is refused before anything is sent.
+// TEST:commands_herdr[a_document_is_written_only_with_its_version]
+#[test]
+fn a_document_is_written_only_with_its_version() {
+    let (rig, live) = start(hello(&[]));
+    let set = |on: Option<&str>, version: u64, value: Value| {
+        live.execute(
+            &Command::DocSet {
+                on: on.map(str::to_owned),
+                name: "notes".into(),
+                version,
+                value,
+            },
+            quick(),
+        )
+    };
+
+    // The answer has the new version and the value that was written.
+    let Reply::DocSet(written) = set(None, 3, json!({"a": 2})).unwrap() else {
+        panic!("not a document")
+    };
+    assert_eq!((written.version, written.value), (4, json!({"a": 2})));
+    // On an added machine the typed name goes on the wire as it is; a first write names version 0.
+    set(Some("box"), 0, json!([1])).unwrap();
+    assert_eq!(
+        rig.of("doc.set"),
+        [
+            json!({"name": "notes", "value": {"a": 2}, "version": 3}),
+            json!({"name": "notes", "value": [1], "version": 0, "on": "box"})
+        ]
+    );
+
+    // A version that is no longer current is a conflict and nothing is retried.
+    let stale = set(None, 9, json!({})).unwrap_err();
+    assert_eq!(stale.kind, ErrorKind::Conflict);
+    assert_eq!(rig.of("doc.set").len(), 3);
+
+    // A `null` would delete the document, an empty machine is no machine, and a value over the core's 1 MiB is too big:
+    // each is refused here and none of them reaches the core.
+    let too_big = json!("x".repeat(1 << 20));
+    for (on, value) in [
+        (None, Value::Null),
+        (Some(""), json!(1)),
+        (None, too_big.clone()),
+    ] {
+        let error = set(on, 1, value).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Protocol, "{on:?}");
+        assert_eq!(error.action, Some(ActionRequired::InvalidInput));
+    }
+    assert_eq!(rig.of("doc.set").len(), 3);
+    // A value that serializes to exactly 1 MiB is still sent (two bytes of the text are its quotes).
+    set(None, 1, json!("x".repeat((1 << 20) - 2))).unwrap();
+    assert_eq!(rig.of("doc.set").len(), 4);
+}
+
+/// A core that lacks `doc.set` is unsupported for that command alone, and nothing is sent for it.
+// TEST:commands_herdr[a_core_without_doc_set_is_unsupported_for_it_alone]
+#[test]
+fn a_core_without_doc_set_is_unsupported_for_it_alone() {
+    let (rig, live) = start(hello(&["doc.set"]));
+    assert!(!live.supports(CommandName::DocSet));
+    assert!(live.supports(CommandName::DocGet));
+    let error = live
+        .execute(
+            &Command::DocSet {
+                on: None,
+                name: "notes".into(),
+                version: 0,
+                value: json!(1),
+            },
+            quick(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(rig.of("doc.set").is_empty());
 }
 
 /// A core that lacks `file.read` (an older one) is unsupported for that command alone, and nothing is sent for it.
