@@ -43,10 +43,10 @@ const STATUS_COMMAND: &str =
     r#"sh -c 'PATH="$HOME/.local/bin:$PATH" REX_AUTOSTART=0 rex server status --json'"#;
 
 /// How much of the status answer is kept; the real one is under 1 KiB.
-const STATUS_CAP: usize = 64 * 1024;
+pub(super) const STATUS_CAP: usize = 64 * 1024;
 
 /// How much of `ssh`'s error output is kept.
-const STDERR_CAP: usize = 4 * 1024;
+pub(super) const STDERR_CAP: usize = 4 * 1024;
 
 /// The longest local socket path accepted. A Unix socket path is limited to 104 bytes on macOS and 108 on Linux,
 /// including the end mark; the check leaves room.
@@ -521,7 +521,7 @@ fn is_socket(path: &Path) -> bool {
 ///
 /// # Errors
 /// `Timeout` and `Cancelled`; the process is killed and reaped in both cases.
-fn wait_for(
+pub(super) fn wait_for(
     child: &mut Child,
     timeout: Duration,
     cancel: Option<&CancelToken>,
@@ -561,7 +561,7 @@ fn wait_for(
 
 /// The error of an `ssh` that could not be started. The text names the kind only: the platform's own message can
 /// hold a path.
-fn spawn_error(error: io::Error) -> Error {
+pub(super) fn spawn_error(error: io::Error) -> Error {
     let mut out = Error::new(
         ErrorKind::Transport,
         format!("cannot run ssh: {}", error.kind()),

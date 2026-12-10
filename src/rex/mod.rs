@@ -11,6 +11,8 @@ mod handshake;
 mod hosts;
 mod layout;
 mod live;
+#[cfg(unix)]
+pub mod local;
 mod mapping;
 mod snapshot;
 mod terminal;

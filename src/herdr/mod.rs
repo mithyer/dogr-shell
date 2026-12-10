@@ -7,6 +7,8 @@
 mod attachment;
 pub mod channel;
 pub mod connection;
+#[cfg(unix)]
+pub mod endpoint;
 pub mod errors;
 pub(crate) mod events;
 pub mod frame;

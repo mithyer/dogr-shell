@@ -814,3 +814,47 @@ fn a_machine_is_added_listed_used_documented_and_removed() {
     connection.close();
     assert!(core.shutdown().is_empty(), "nothing had to be killed");
 }
+
+/// The socket rules of `herdr::endpoint` name the socket a real core listens on, for the environment the core was
+/// started in (a login with no `XDG_RUNTIME_DIR`, as on macOS).
+// TEST:endpoint[the_rules_run_in_order]
+#[test]
+#[ignore = "starts an isolated herdr-core session; set DOGR_SHELL_HC"]
+fn the_endpoint_rules_find_the_scratch_core() {
+    use std::os::unix::fs::FileTypeExt;
+    let core = IsolatedCore::start();
+    let var = |name: &str| {
+        core.env
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| std::path::PathBuf::from(value))
+    };
+    // `/run/user/<uid>` is looked for with the real user id, as the core does.
+    let uid: u32 = String::from_utf8(
+        std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .expect("run id")
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .parse()
+    .unwrap();
+    let context = dogr_shell::herdr::endpoint::EndpointContext {
+        xdg_state_home: var("XDG_STATE_HOME"),
+        xdg_config_home: var("XDG_CONFIG_HOME"),
+        home: var("HOME"),
+        uid,
+        ..Default::default()
+    };
+    let socket = context.socket(&core.session).unwrap();
+    let kind = std::fs::symlink_metadata(&socket)
+        .unwrap_or_else(|e| panic!("the rules named a path with nothing at it ({e}): {socket:?}"))
+        .file_type();
+    assert!(kind.is_socket(), "{socket:?} is not a socket");
+    // The default session of this scratch setup is not running: its path is named, and nothing is there.
+    let other = context.socket("not-started").unwrap();
+    assert!(!other.exists(), "{other:?}");
+    assert_ne!(other, socket);
+}
