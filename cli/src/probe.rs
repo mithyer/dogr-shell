@@ -17,8 +17,11 @@
 //! | client to probe | `<request nonce> <sequence>\r` | A request: 1 to 32 letters or digits, a space, a decimal number. Other lines are ignored. |
 //! | probe to client | `dgr-probe/1 R <request nonce> <sequence>` | The reply to a request, written at once. |
 //! | probe to client | `dgr-probe/1 SIZE <columns> <rows>` | Written after every window size change the probe notices (`SIGWINCH`). |
+//! | probe to client | `dgr-probe/1 B <total> <hex>` | `bytes` mode only: one read of the probe's input. `<hex>` is the bytes of that read as lowercase hex pairs, `<total>` is the number of bytes read so far including this read. |
 //!
-//! A line `quit\r` ends the probe. The protocol version is part of every benchmark record.
+//! A line `quit\r` ends the probe, except in `bytes` mode, where the input is data and nothing in it is a command: that
+//! mode ends when its input ends. The protocol version is part of every benchmark record; a mode that is added without
+//! changing what the other modes print (as `bytes` was) does not change it.
 
 use std::fmt::Write as _;
 
@@ -34,6 +37,9 @@ pub enum Mode {
     History(usize),
     /// This many bytes of numbered fixed-size records (so gaps are detectable).
     Flood(usize),
+    /// Nothing first; then every read of the input is reported as hex, so a benchmark can compare what arrived with
+    /// what it sent (the `input_integrity` scenario).
+    Bytes,
 }
 
 /// The size of one flood record in bytes, without its line end.
@@ -266,6 +272,181 @@ impl FloodCounter {
     }
 }
 
+/// What a report line of `bytes` mode starts with.
+const BYTES_PREFIX: &str = "dgr-probe/1 B ";
+
+/// The most an unfinished line may hold before the reader of reports gives it up. The longest real report is one read
+/// of 4096 bytes, which is about 8.2 KB of text.
+const BYTES_LINE_LIMIT: usize = 16 * 1024;
+
+/// Builds the report of one read in `bytes` mode, with its line end.
+///
+/// * `total` - the bytes read so far, including this read.
+/// * `bytes` - what this read returned.
+// TEST:probe[a_report_line_reads_back]
+pub fn bytes_line(total: u64, bytes: &[u8]) -> String {
+    let mut line = String::with_capacity(BYTES_PREFIX.len() + 24 + bytes.len() * 2);
+    let _ = write!(line, "{BYTES_PREFIX}{total} ");
+    for byte in bytes {
+        let _ = write!(line, "{byte:02x}");
+    }
+    line.push_str("\r\n");
+    line
+}
+
+/// One hex digit's value (lowercase only, as the probe writes it).
+fn nibble(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// Reads lowercase hex pairs.
+///
+/// * `text` - the hex digits.
+///
+/// Returns the bytes, or `None` when the length is odd or a character is not a lowercase hex digit.
+fn unhex(text: &[u8]) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    text.chunks(2)
+        .map(|pair| Some(nibble(pair[0])? << 4 | nibble(pair[1])?))
+        .collect()
+}
+
+/// Collects what the probe in `bytes` mode reports, so a benchmark can compare it with what it sent.
+///
+/// Feed it the output bytes in order, cut anywhere. Only lines of the report form count, and a report whose running
+/// total does not follow from the one before it is refused and counted: a damaged report (output lost or changed on
+/// the way back) must not be mistaken for input that was lost or changed on the way in.
+// TEST:probe[reports_are_collected_across_chunks, a_damaged_report_is_refused_and_counted]
+#[derive(Debug, Default)]
+pub struct ByteReports {
+    /// The bytes of an unfinished line.
+    partial: Vec<u8>,
+    /// The input bytes reported since the last [`clear`](ByteReports::clear).
+    got: Vec<u8>,
+    /// The running total of the last report taken in (since the probe started).
+    total: u64,
+    /// Report lines that could not be used since the last clear.
+    malformed: u32,
+}
+
+impl ByteReports {
+    /// Takes in output bytes.
+    ///
+    /// * `bytes` - the next chunk of the stream.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.partial.extend_from_slice(bytes);
+        let mut start = 0;
+        while let Some(offset) = self.partial[start..].iter().position(|b| *b == b'\n') {
+            let end = start + offset;
+            let line = self.partial[start..end].to_vec();
+            start = end + 1;
+            self.take(&line);
+        }
+        self.partial.drain(..start);
+        // A line that never ends must not grow without bound; it only counts as damage when it was a report.
+        if self.partial.len() > BYTES_LINE_LIMIT {
+            if find(&self.partial, BYTES_PREFIX.as_bytes()).is_some() {
+                self.malformed += 1;
+            }
+            self.partial.clear();
+        }
+    }
+
+    /// Looks at one finished line.
+    fn take(&mut self, line: &[u8]) {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        // Anything before the prefix on the same line is the terminal's own business (a repaint, a cursor move).
+        let Some(at) = find(line, BYTES_PREFIX.as_bytes()) else {
+            return;
+        };
+        let parsed = std::str::from_utf8(&line[at + BYTES_PREFIX.len()..])
+            .ok()
+            .and_then(|fields| fields.split_once(' '))
+            .and_then(|(total, hex)| Some((total.parse::<u64>().ok()?, unhex(hex.as_bytes())?)));
+        match parsed {
+            Some((total, bytes)) if total == self.total + bytes.len() as u64 => {
+                self.total = total;
+                self.got.extend_from_slice(&bytes);
+            }
+            // A well-formed report that does not follow on: one before it was lost. The total is taken over so
+            // that the next report can follow on again, but its bytes are not trusted.
+            Some((total, _)) => {
+                self.malformed += 1;
+                self.total = total;
+            }
+            None => self.malformed += 1,
+        }
+    }
+
+    /// The input bytes reported since the last [`clear`](ByteReports::clear), in order.
+    pub fn got(&self) -> &[u8] {
+        &self.got
+    }
+
+    /// How many report lines could not be used (cut off, not hex, or not following on) since the last
+    /// [`clear`](ByteReports::clear).
+    pub fn malformed(&self) -> u32 {
+        self.malformed
+    }
+
+    /// Starts a new sample: forgets the bytes and the damage of the one that is over. The running total is kept,
+    /// because it counts from the start of the probe, and so is an unfinished line.
+    pub fn clear(&mut self) {
+        self.got.clear();
+        self.malformed = 0;
+    }
+}
+
+/// What the bytes a probe reported say about the bytes that were sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Exactly the bytes that were sent, nothing more.
+    Intact,
+    /// Everything received so far is right, but there is less than was sent.
+    Short {
+        /// How many bytes arrived.
+        received: usize,
+    },
+    /// A byte differs from the one that was sent.
+    Altered {
+        /// The offset of the first byte that differs.
+        first_diff: usize,
+    },
+    /// Everything that was sent arrived, and more followed.
+    Extra {
+        /// How many bytes came after.
+        extra: usize,
+    },
+}
+
+/// Compares what was sent with what the probe reported.
+///
+/// * `sent` - the bytes that were sent, in order.
+/// * `got` - the bytes the probe reported so far.
+// TEST:probe[the_verdict_names_what_went_wrong]
+pub fn judge(sent: &[u8], got: &[u8]) -> Verdict {
+    let common = sent.iter().zip(got).take_while(|(a, b)| a == b).count();
+    if common < sent.len().min(got.len()) {
+        Verdict::Altered { first_diff: common }
+    } else if got.len() < sent.len() {
+        Verdict::Short {
+            received: got.len(),
+        }
+    } else if got.len() > sent.len() {
+        Verdict::Extra {
+            extra: got.len() - sent.len(),
+        }
+    } else {
+        Verdict::Intact
+    }
+}
+
 #[cfg(unix)]
 pub use run::run;
 
@@ -276,8 +457,8 @@ mod run {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::{
-        FLOOD_RECORD, Mode, Request, flood_record, history_line, parse_request, ready_line,
-        reply_line, size_line, take_lines,
+        FLOOD_RECORD, Mode, Request, bytes_line, flood_record, history_line, parse_request,
+        ready_line, reply_line, size_line, take_lines,
     };
 
     /// Set by the `SIGWINCH` handler; read by the main loop.
@@ -373,7 +554,7 @@ mod run {
         let mut out = std::io::stdout();
         let io = |e: std::io::Error| format!("cannot write: {}", e.kind());
         match mode {
-            Mode::Echo => {}
+            Mode::Echo | Mode::Bytes => {}
             Mode::History(lines) => {
                 // Written in chunks so a large history does not build one huge string.
                 let mut chunk = String::new();
@@ -403,6 +584,8 @@ mod run {
         emit(&mut out, &ready_line(nonce)).map_err(io)?;
         let mut pending = Vec::new();
         let mut buf = [0u8; 4096];
+        // The bytes read so far; only `bytes` mode reports it.
+        let mut total = 0u64;
         loop {
             if RESIZED.swap(false, Ordering::SeqCst)
                 && let Some((cols, rows)) = window_size()
@@ -419,6 +602,13 @@ mod run {
                     continue;
                 }
                 return Err("cannot read the terminal".to_owned());
+            }
+            if mode == Mode::Bytes {
+                // Every read is reported as it came and nothing in it is a command, not even `quit`: the bytes are
+                // the data under test, and a read may end anywhere (a character or a sequence cut in two stays cut).
+                total += n as u64;
+                emit(&mut out, &bytes_line(total, &buf[..n as usize])).map_err(io)?;
+                continue;
             }
             for line in take_lines(&mut pending, &buf[..n as usize]) {
                 match parse_request(&line) {
@@ -511,6 +701,95 @@ mod tests {
             gappy.feed(flood_record(i).as_bytes());
         }
         assert_eq!(gappy.count(), FloodCount { seen: 4, breaks: 1 });
+    }
+
+    /// A report line holds the running total and the bytes as hex, and the reader gets the same bytes back.
+    // TEST:probe[a_report_line_reads_back]
+    #[test]
+    fn a_report_line_reads_back() {
+        assert_eq!(
+            bytes_line(3, &[0x1b, 0x5b, 0xff]),
+            "dgr-probe/1 B 3 1b5bff\r\n"
+        );
+        let mut reports = ByteReports::default();
+        reports.feed(bytes_line(3, &[0x1b, 0x5b, 0xff]).as_bytes());
+        assert_eq!(reports.got(), &[0x1b, 0x5b, 0xff]);
+        assert_eq!(reports.malformed(), 0);
+        // Every byte value survives the trip.
+        let all: Vec<u8> = (0..=255).collect();
+        let mut reports = ByteReports::default();
+        reports.feed(bytes_line(256, &all).as_bytes());
+        assert_eq!(reports.got(), all.as_slice());
+    }
+
+    /// Reports are found however the output is cut, with text of the terminal's own around them, and only the bytes
+    /// since the last `clear` are held while the running total goes on.
+    // TEST:probe[reports_are_collected_across_chunks]
+    #[test]
+    fn reports_are_collected_across_chunks() {
+        let mut text = Vec::new();
+        text.extend_from_slice(b"dgr-probe/1 READY n\r\n\x1b[2Jdgr-probe/1 SIZE 80 24\r\n");
+        text.extend_from_slice(bytes_line(4, b"abcd").as_bytes());
+        // A cursor move in front of the report on the same line does not hide it.
+        text.extend_from_slice(b"\x1b[1;1H");
+        text.extend_from_slice(bytes_line(6, b"ef").as_bytes());
+        let mut reports = ByteReports::default();
+        for chunk in text.chunks(5) {
+            reports.feed(chunk);
+        }
+        assert_eq!(reports.got(), b"abcdef");
+        assert_eq!(reports.malformed(), 0);
+        reports.clear();
+        assert!(reports.got().is_empty());
+        reports.feed(bytes_line(7, b"g").as_bytes());
+        assert_eq!(reports.got(), b"g");
+        assert_eq!(reports.malformed(), 0);
+    }
+
+    /// A report that is cut off, is not hex, or does not follow on is counted and its bytes are not taken.
+    // TEST:probe[a_damaged_report_is_refused_and_counted]
+    #[test]
+    fn a_damaged_report_is_refused_and_counted() {
+        let mut reports = ByteReports::default();
+        for line in [
+            "dgr-probe/1 B 2 abc\r\n",
+            "dgr-probe/1 B 2 zz\r\n",
+            "dgr-probe/1 B 2 AB\r\n",
+            "dgr-probe/1 B x 6162\r\n",
+            "dgr-probe/1 B 6162\r\n",
+        ] {
+            reports.feed(line.as_bytes());
+        }
+        assert_eq!(reports.malformed(), 5);
+        assert!(reports.got().is_empty());
+        // A report after a lost one is refused, and the one after that follows on again.
+        let mut reports = ByteReports::default();
+        reports.feed(bytes_line(2, b"ab").as_bytes());
+        reports.feed(bytes_line(9, b"xy").as_bytes());
+        reports.feed(bytes_line(11, b"cd").as_bytes());
+        assert_eq!(reports.got(), b"abcd");
+        assert_eq!(reports.malformed(), 1);
+        // A report line that never ends is given up, once, and counts when it was a report.
+        let mut reports = ByteReports::default();
+        reports.feed(b"dgr-probe/1 B 1 ");
+        reports.feed(&vec![b'0'; BYTES_LINE_LIMIT]);
+        assert_eq!(reports.malformed(), 1);
+        reports.feed(&vec![b'.'; BYTES_LINE_LIMIT + 1]);
+        assert_eq!(reports.malformed(), 1);
+    }
+
+    /// The verdict names what went wrong, and the first difference wins over a length difference.
+    // TEST:probe[the_verdict_names_what_went_wrong]
+    #[test]
+    fn the_verdict_names_what_went_wrong() {
+        assert_eq!(judge(b"abc", b"abc"), Verdict::Intact);
+        assert_eq!(judge(b"", b""), Verdict::Intact);
+        assert_eq!(judge(b"abc", b"ab"), Verdict::Short { received: 2 });
+        assert_eq!(judge(b"abc", b""), Verdict::Short { received: 0 });
+        assert_eq!(judge(b"abc", b"abx"), Verdict::Altered { first_diff: 2 });
+        assert_eq!(judge(b"abc", b"xb"), Verdict::Altered { first_diff: 0 });
+        assert_eq!(judge(b"abc", b"abcd"), Verdict::Extra { extra: 1 });
+        assert_eq!(judge(b"abc", b"abxde"), Verdict::Altered { first_diff: 2 });
     }
 
     /// History lines are numbered and fixed in size.

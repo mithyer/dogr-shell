@@ -67,6 +67,9 @@ pub enum Outcome {
     Refused(String),
     /// The input did not have the thing to measure (for example no ready offset); no value.
     Missing(String),
+    /// What arrived was not what was sent (`input_integrity`): the thing measured happened, but wrongly; no value,
+    /// because a time to a wrong result is not a time to anything.
+    Wrong(String),
 }
 
 impl Outcome {
@@ -78,6 +81,7 @@ impl Outcome {
             Outcome::Ended => "ended".to_owned(),
             Outcome::Refused(why) => format!("refused:{why}"),
             Outcome::Missing(why) => format!("missing:{why}"),
+            Outcome::Wrong(what) => format!("wrong:{what}"),
         }
     }
 }
@@ -359,6 +363,17 @@ impl<'a> Recorder<'a> {
                     .count()
             ),
         );
+        // Samples whose result was not what was sent; kept apart from `failed` because it is a finding about the
+        // backend (`input_integrity`), not a run that did not work.
+        map.insert(
+            "wrong".into(),
+            json!(
+                counted
+                    .iter()
+                    .filter(|s| matches!(s.outcome, Outcome::Wrong(_)))
+                    .count()
+            ),
+        );
         map.insert("loss".into(), loss.to_json());
         // Attach attempts the backend refused before one worked (see `Case::attach_timed`); not part of any time.
         map.insert(
@@ -560,6 +575,7 @@ mod tests {
         assert_eq!(summary["warmup"], 1);
         assert_eq!(summary["censored"], 1);
         assert_eq!(summary["refused"], 1);
+        assert_eq!(summary["wrong"], 0);
         assert_eq!(summary["min"], 100);
         assert_eq!(summary["p50"], 300);
         assert_eq!(summary["max"], 10_000_000);
@@ -568,6 +584,41 @@ mod tests {
         assert_eq!(summary["config"]["probe"], "dgr-probe/1");
         assert_eq!(summary["backend"]["kind"], "herdr");
         assert_eq!(summary["transport"], "unix-socket");
+    }
+
+    /// A wrong result has no value, is counted apart from the failed and the refused, and keeps its reason.
+    // TEST:bench_record[a_wrong_result_is_counted_apart]
+    #[test]
+    fn a_wrong_result_is_counted_apart() {
+        let mut series = Series::new("input_integrity", "ascii", "us", 0);
+        series.samples.push(Sample::measured(200, false));
+        series.samples.push(Sample::failed(
+            None,
+            Outcome::Wrong("altered".into()),
+            false,
+        ));
+        series.samples.push(Sample::failed(
+            None,
+            Outcome::Refused("unsupported".into()),
+            false,
+        ));
+        let mut out = Vec::new();
+        Recorder::new(header(), &mut out)
+            .write_series(&series)
+            .unwrap();
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[1]["outcome"], "wrong:altered");
+        assert_eq!(lines[1]["value"], Value::Null);
+        assert_eq!(lines[1]["censored"], false);
+        let summary = &lines[3];
+        assert_eq!(summary["wrong"], 1);
+        assert_eq!(summary["refused"], 1);
+        assert_eq!(summary["failed"], 0);
+        assert_eq!(summary["count"], 1);
     }
 
     /// A skipped scenario is one record with the reason, and no numbers.

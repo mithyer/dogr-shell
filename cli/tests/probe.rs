@@ -89,6 +89,64 @@ impl Probe {
         }
     }
 
+    /// Reads what the probe printed, waiting up to `wait_ms` for it to start.
+    ///
+    /// * `wait_ms` - how long to wait for the first byte; 0 only looks.
+    ///
+    /// Returns whether anything was read.
+    ///
+    /// # Panics
+    /// When the probe's side is closed.
+    fn read_some(&mut self, wait_ms: i32) -> bool {
+        let mut poll = libc::pollfd {
+            fd: self.master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid `pollfd`.
+        let ready = unsafe { libc::poll(&mut poll, 1, wait_ms) };
+        if ready <= 0 {
+            return false;
+        }
+        let mut buf = [0u8; 8192];
+        // SAFETY: reads at most `buf.len()` bytes.
+        let n = unsafe { libc::read(self.master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
+            self.seen.extend_from_slice(&buf[..n as usize]);
+            return true;
+        }
+        if n == 0 {
+            panic!(
+                "the probe ended early; saw {:?}",
+                String::from_utf8_lossy(&self.seen)
+            );
+        }
+        false
+    }
+
+    /// Reads from the master until everything seen so far satisfies a check.
+    ///
+    /// * `what` - what is waited for, for the failure message.
+    /// * `done` - the check, given everything seen so far.
+    ///
+    /// # Panics
+    /// When the check does not pass in time; the message holds what was seen.
+    fn until_with(&mut self, what: &str, done: impl Fn(&[u8]) -> bool) {
+        let end = Instant::now() + STEP;
+        loop {
+            if done(&self.seen) {
+                return;
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "timed out waiting for {what}; saw {:?}",
+                String::from_utf8_lossy(&self.seen)
+            );
+            self.read_some(left.as_millis().min(200) as i32);
+        }
+    }
+
     /// Reads from the master until the needle has been seen.
     ///
     /// * `needle` - the text to wait for.
@@ -96,39 +154,19 @@ impl Probe {
     /// # Panics
     /// When it does not arrive in time; the message holds what was seen.
     fn until(&mut self, needle: &str) {
-        let end = Instant::now() + STEP;
-        loop {
-            if String::from_utf8_lossy(&self.seen).contains(needle) {
-                return;
-            }
-            let left = end.saturating_duration_since(Instant::now());
-            assert!(
-                !left.is_zero(),
-                "timed out waiting for {needle:?}; saw {:?}",
-                String::from_utf8_lossy(&self.seen)
-            );
-            let mut poll = libc::pollfd {
-                fd: self.master.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: one valid `pollfd`.
-            let ready = unsafe { libc::poll(&mut poll, 1, left.as_millis().min(200) as i32) };
-            if ready <= 0 {
-                continue;
-            }
-            let mut buf = [0u8; 8192];
-            // SAFETY: reads at most `buf.len()` bytes.
-            let n =
-                unsafe { libc::read(self.master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n > 0 {
-                self.seen.extend_from_slice(&buf[..n as usize]);
-            } else if n == 0 {
-                panic!(
-                    "the probe ended early; saw {:?}",
-                    String::from_utf8_lossy(&self.seen)
-                );
-            }
+        self.until_with(&format!("{needle:?}"), |seen| {
+            String::from_utf8_lossy(seen).contains(needle)
+        });
+    }
+
+    /// Types a long input in small pieces and reads the probe's output in between. A probe that reports every read
+    /// writes more than it reads, and the pty holds little: typing it all first, without reading, would stop both.
+    ///
+    /// * `bytes` - what to type.
+    fn type_and_read(&mut self, bytes: &[u8]) {
+        for piece in bytes.chunks(256) {
+            self.type_in(piece);
+            while self.read_some(0) {}
         }
     }
 
@@ -203,4 +241,47 @@ fn a_flood_says_how_many_it_printed() {
     assert!(text.contains("F00000019") && !text.contains("F00000020"));
     probe.type_in(b"quit\r");
     probe.finish();
+}
+
+/// In `bytes` mode the probe reports every byte it is typed, exactly and in order, whatever the bytes are, and the
+/// word `quit` is data there, not a command.
+// TEST:probe[bytes_mode_reports_every_byte_and_ignores_quit]
+#[test]
+fn bytes_mode_reports_every_byte_and_ignores_quit() {
+    use dogr_shell_cli::probe::{ByteReports, Verdict, judge};
+
+    let mut probe = Probe::start(&["bytes", "--nonce", "b"]);
+    probe.until("dgr-probe/1 READY b");
+    let everything: Vec<u8> = (0..=255).collect();
+    let parts: [&[u8]; 4] = [
+        b"quit\r",
+        &everything,
+        b"\x1b[A\x00\x03\x04\x1a\r\n",
+        &[b'x'; 10_000],
+    ];
+    let mut sent = Vec::new();
+    for part in parts {
+        probe.type_and_read(part);
+        sent.extend_from_slice(part);
+    }
+    let reported = |seen: &[u8]| {
+        let mut reports = ByteReports::default();
+        reports.feed(seen);
+        reports.got().len() >= sent.len()
+    };
+    probe.until_with("every typed byte to be reported", reported);
+    let mut reports = ByteReports::default();
+    reports.feed(&probe.seen);
+    assert_eq!(reports.malformed(), 0);
+    assert_eq!(judge(&sent, reports.got()), Verdict::Intact);
+    // `quit` did not end it.
+    assert!(
+        probe.child.try_wait().unwrap().is_none(),
+        "the probe ended on a typed quit"
+    );
+    // Only a window size line may come besides the reports, and none came here.
+    let text = String::from_utf8_lossy(&probe.seen).into_owned();
+    assert!(!text.contains("dgr-probe/1 R "), "no reply to a request");
+    let _ = probe.child.kill();
+    let _ = probe.child.wait();
 }

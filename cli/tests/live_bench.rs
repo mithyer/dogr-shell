@@ -228,6 +228,57 @@ fn world_latency_runs_on_both_backends() {
     }
 }
 
+/// Input integrity runs on both backends: every case has its own series, every counted sample ends in exactly one
+/// outcome, and the plain cases come through unchanged. What each backend does with the harder cases (control bytes,
+/// bytes that are not UTF-8, a split character) is a finding of the run, so the test does not fix it, but a refused
+/// or wrong result must say so in the record and a terminal must not be left behind.
+// TEST:live_bench[input_integrity_runs_on_both_backends]
+#[test]
+#[ignore = "needs hc and a Rex server: set DOGR_SHELL_HC and DOGR_SHELL_REX"]
+fn input_integrity_runs_on_both_backends() {
+    let cases = [
+        "ascii",
+        "utf8",
+        "split_utf8",
+        "controls",
+        "mouse_x10",
+        "high_bytes",
+        "large_ascii",
+        "paste_line",
+    ];
+    for backend in ["herdr", "rex"] {
+        let run = bench(backend, "input-integrity", &[]);
+        for case in cases {
+            let summary = run.summary(case);
+            assert_eq!(summary["unit"], "us", "{backend} {case}");
+            // Every counted sample is exactly one of: measured or censored (`count`), refused, wrong, failed.
+            let counted = ["count", "refused", "wrong", "failed"]
+                .iter()
+                .map(|key| summary[key].as_u64().unwrap())
+                .sum::<u64>();
+            assert_eq!(counted, 3, "{backend} {case}: {summary}");
+            // Every sample says how many bytes it sent, whatever happened to it.
+            let samples = run.of("sample", case);
+            assert_eq!(samples.len(), 4, "{backend} {case}");
+            assert!(
+                samples
+                    .iter()
+                    .all(|s| s["extra"]["bytes_sent"].as_u64().is_some() || s["outcome"] != "ok"),
+                "{backend} {case}"
+            );
+        }
+        // The plain path must work, or the scenario itself is broken.
+        for case in ["ascii", "utf8", "large_ascii"] {
+            let summary = run.summary(case);
+            assert_eq!(summary["count"], 3, "{backend} {case}: {summary}");
+            assert_eq!(summary["censored"], 0, "{backend} {case}: {summary}");
+            assert_eq!(summary["wrong"], 0, "{backend} {case}: {summary}");
+            assert_eq!(summary["refused"], 0, "{backend} {case}: {summary}");
+            assert_eq!(summary["loss"]["sent"], summary["loss"]["received"]);
+        }
+    }
+}
+
 /// A run on a backend that is already running is refused without `--allow-attach`, before anything is attached to,
 /// and the refusal is the person's mistake (exit status 2). Uses a scratch instance only to have a real socket.
 // TEST:live_bench[a_running_backend_needs_allow_attach]

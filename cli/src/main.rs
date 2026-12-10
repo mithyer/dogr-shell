@@ -1166,6 +1166,8 @@ enum ProbeMode {
     History,
     /// Print numbered fixed-size records first.
     Flood,
+    /// Print nothing first, then report every read of the input as hex.
+    Bytes,
 }
 
 /// What a source opened into.
@@ -1257,6 +1259,7 @@ fn run_probe(args: &ProbeArgs) -> Result<(), Error> {
         ProbeMode::Echo => probe::Mode::Echo,
         ProbeMode::History => probe::Mode::History(args.count.unwrap_or(0)),
         ProbeMode::Flood => probe::Mode::Flood(args.count.unwrap_or(0)),
+        ProbeMode::Bytes => probe::Mode::Bytes,
     };
     #[cfg(unix)]
     {

@@ -8,6 +8,7 @@
 //! | `echo_latency` | From typing a request to its reply, on one steady attachment. |
 //! | `resize_settle` | From asking for a new size to the `Resize` item, and to the probe's size line. |
 //! | `world_latency` | From starting or ending a terminal to a world of a steady watch that shows the change (module `world_latency`). |
+//! | `input_integrity` | Whether bytes sent as input reach the program unchanged, one series per kind of input (module `input_integrity`). |
 //!
 //! A sample that waits longer than [`SAMPLE_TIMEOUT`](super::harness::SAMPLE_TIMEOUT) is written as censored at the time
 //! it waited, so a slow backend cannot look faster by timing out.
@@ -27,6 +28,7 @@ use serde_json::json;
 use super::harness::{
     Attached, Case, End, Flow, SAMPLE_TIMEOUT, SETTLE, Scanner, pump, send_request, settle, usage,
 };
+use super::input_integrity;
 use super::record::{Header, Loss, Outcome, Recorder, Sample, Series, new_run_id};
 use super::world_latency;
 use crate::live::{self, Live};
@@ -57,6 +59,9 @@ pub enum Scenario {
     /// The time a started or ended terminal takes to show in the world of a steady watch.
     #[value(name = "world_latency", alias = "world-latency")]
     WorldLatency,
+    /// Whether input reaches the program unchanged.
+    #[value(name = "input_integrity", alias = "input-integrity")]
+    InputIntegrity,
 }
 
 impl Scenario {
@@ -69,6 +74,7 @@ impl Scenario {
             Scenario::EchoLatency => "echo_latency",
             Scenario::ResizeSettle => "resize_settle",
             Scenario::WorldLatency => world_latency::NAME,
+            Scenario::InputIntegrity => input_integrity::NAME,
         }
     }
 
@@ -76,6 +82,8 @@ impl Scenario {
     pub fn default_samples(self) -> usize {
         match self {
             Scenario::EchoLatency => 200,
+            // Eight cases, each in a terminal of its own: ten samples show whether a result is steady.
+            Scenario::InputIntegrity => 10,
             _ => 30,
         }
     }
@@ -84,6 +92,7 @@ impl Scenario {
     pub fn default_warmup(self) -> usize {
         match self {
             Scenario::EchoLatency => 20,
+            Scenario::InputIntegrity => 1,
             _ => 3,
         }
     }
@@ -93,8 +102,11 @@ impl Scenario {
         match self {
             Scenario::FirstByte => vec![0, 10_000],
             Scenario::LiveReady | Scenario::ReadyOffset => vec![0, 10_000, 100_000],
-            // The history does not matter to the last two: the first needs a probe's screen, the second no screen.
-            Scenario::EchoLatency | Scenario::ResizeSettle | Scenario::WorldLatency => vec![0],
+            // The history does not matter to the rest: they need a probe's screen or no screen, never its history.
+            Scenario::EchoLatency
+            | Scenario::ResizeSettle
+            | Scenario::WorldLatency
+            | Scenario::InputIntegrity => vec![0],
         }
     }
 }
@@ -174,10 +186,17 @@ pub fn run(
             format!("cannot write output: {}", e.kind()),
         )
     };
-    // The one scenario that starts no probe terminal: it runs once, whatever the history sizes say.
+    // Two scenarios do not run once per history size: `world_latency` starts no probe terminal at all, and
+    // `input_integrity` starts its own, with the probe in `bytes` mode, for every case.
     if plan.scenario == Scenario::WorldLatency {
         let mut series = Vec::new();
         let result = world_latency::run(live, plan, SAMPLE_TIMEOUT, &mut series);
+        flush(&mut recorder, &series, notes)?;
+        return result;
+    }
+    if plan.scenario == Scenario::InputIntegrity {
+        let mut series = Vec::new();
+        let result = input_integrity::run(live, plan, input_integrity::LIMIT, &mut series);
         flush(&mut recorder, &series, notes)?;
         return result;
     }
@@ -252,6 +271,10 @@ fn run_case(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> Resul
         Scenario::ResizeSettle => resize_settle(case, plan, series),
         // Run by `run` itself: it starts no probe terminal to attach to.
         Scenario::WorldLatency => Err(usage("world_latency runs without a terminal to attach to")),
+        // Run by `run` itself: its terminals have the probe in another mode.
+        Scenario::InputIntegrity => Err(usage(
+            "input_integrity starts a terminal of its own for every case",
+        )),
     }
 }
 
@@ -710,8 +733,47 @@ fn resize_settle(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> 
 // TEST:bench_scenarios[a_human_line_names_the_series_and_its_numbers]
 pub fn human_line(series: &Series) -> String {
     let head = series_name(series);
+    // What did not end in a value, so that a series with nothing in it says why.
+    let mut unmeasured = Vec::new();
+    for (word, count) in [
+        (
+            "refused",
+            series
+                .samples
+                .iter()
+                .filter(|x| !x.warmup && matches!(x.outcome, Outcome::Refused(_)))
+                .count(),
+        ),
+        (
+            "wrong",
+            series
+                .samples
+                .iter()
+                .filter(|x| !x.warmup && matches!(x.outcome, Outcome::Wrong(_)))
+                .count(),
+        ),
+        (
+            "failed",
+            series
+                .samples
+                .iter()
+                .filter(|x| {
+                    !x.warmup && matches!(x.outcome, Outcome::Ended | Outcome::Missing(_))
+                })
+                .count(),
+        ),
+    ] {
+        if count > 0 {
+            unmeasured.push(format!("{word}={count}"));
+        }
+    }
+    let unmeasured = unmeasured.join(" ");
     let Some(s) = series.summary() else {
-        return format!("{head}: no values");
+        return if unmeasured.is_empty() {
+            format!("{head}: no values")
+        } else {
+            format!("{head}: no values ({unmeasured})")
+        };
     };
     let censored = series
         .samples
@@ -725,14 +787,19 @@ pub fn human_line(series: &Series) -> String {
             format!("{v} {}", series.unit)
         }
     };
-    format!(
+    let line = format!(
         "{head}: n={} p50={} p95={} p99={} max={} censored={censored}",
         s.count,
         unit(s.p50),
         unit(s.p95),
         unit(s.p99),
         unit(s.max)
-    )
+    );
+    if unmeasured.is_empty() {
+        line
+    } else {
+        format!("{line} {unmeasured}")
+    }
 }
 
 /// The name of a series for a person: scenario, metric and history.
@@ -805,5 +872,34 @@ mod tests {
         let empty = Series::new("echo_latency", "echo", "us", 0);
         assert!(human_line(&empty).ends_with("no values"));
         assert_eq!(format_micros(999), "999 us");
+        // A series with no value says why; one with values says what else happened.
+        let mut refused = Series::new("input_integrity", "high_bytes", "us", 0);
+        refused.samples.push(Sample::failed(
+            None,
+            Outcome::Refused("unsupported".into()),
+            true,
+        ));
+        for _ in 0..3 {
+            refused.samples.push(Sample::failed(
+                None,
+                Outcome::Refused("unsupported".into()),
+                false,
+            ));
+        }
+        assert!(
+            human_line(&refused).ends_with("no values (refused=3)"),
+            "{}",
+            human_line(&refused)
+        );
+        series.samples.push(Sample::failed(
+            None,
+            Outcome::Wrong("altered".into()),
+            false,
+        ));
+        assert!(
+            human_line(&series).ends_with("censored=1 wrong=1"),
+            "{}",
+            human_line(&series)
+        );
     }
 }

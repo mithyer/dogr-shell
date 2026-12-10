@@ -6,6 +6,7 @@
 
 pub mod compare;
 pub mod harness;
+pub mod input_integrity;
 pub mod launch;
 pub mod record;
 pub mod scenarios;

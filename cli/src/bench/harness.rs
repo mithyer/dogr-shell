@@ -249,6 +249,40 @@ impl<'a> Case<'a> {
         history: usize,
         probe_exe: &Path,
     ) -> Result<Case<'a>, Error> {
+        let mode = if history == 0 {
+            "echo".to_owned()
+        } else {
+            format!("history {history}")
+        };
+        Case::open_mode(live, grid, history, probe_exe, &mode)
+    }
+
+    /// Starts a shell and runs the probe in `bytes` mode (it reports every read of its input), without history.
+    ///
+    /// * `live` - the connection.
+    /// * `grid` - the size of the terminal.
+    /// * `probe_exe` - the program that answers `probe`.
+    ///
+    /// Returns the case, or an error when the shell or the probe did not come up in time.
+    // TEST:live_bench[input_integrity_runs_on_both_backends]
+    pub fn open_bytes(live: &'a dyn Live, grid: Size, probe_exe: &Path) -> Result<Case<'a>, Error> {
+        Case::open_mode(live, grid, 0, probe_exe, "bytes")
+    }
+
+    /// Starts a shell, runs the probe in the given mode and waits until the probe is ready.
+    ///
+    /// * `live` - the connection.
+    /// * `grid` - the size of the terminal.
+    /// * `history` - the history lines the attachments ask for (the mode prints them first, or does not).
+    /// * `probe_exe` - the program that answers `probe`.
+    /// * `mode` - the probe's mode and its argument, as typed after `probe` (`echo`, `history 100`, `bytes`).
+    fn open_mode(
+        live: &'a dyn Live,
+        grid: Size,
+        history: usize,
+        probe_exe: &Path,
+        mode: &str,
+    ) -> Result<Case<'a>, Error> {
         let exe = probe_exe.to_string_lossy();
         if exe.contains('\'') || exe.contains('\n') || exe.contains('\r') {
             return Err(usage(
@@ -263,11 +297,6 @@ impl<'a> Case<'a> {
             history,
             nonce: entropy_hex(8),
             sequence: 1,
-        };
-        let mode = if history == 0 {
-            "echo".to_owned()
-        } else {
-            format!("history {history}")
         };
         let command = format!("exec '{exe}' probe {mode} --nonce {}\r", case.nonce);
         let mut attachment = case.attach(AttachMode::Control, 0)?;
