@@ -1,6 +1,6 @@
 # Dogr Shell design
 
-Status: design draft, revision 30, 2026-12-10. Revision 2 answered an independent review (2 blockers, 16 major, 3 minor
+Status: design draft, revision 31, 2026-12-10. Revision 2 answered an independent review (2 blockers, 16 major, 3 minor
 findings). Revision 3 merged three source audits of the desktop's current code (world model, services and
 lifecycle, terminal stream and input) and listed seven proposals; revision 4 records that the owner accepted all of
 them as D12 to D18; revision 5 records the packaging decisions D19 to D21 (one command-line tool named `dgr`,
@@ -8,6 +8,8 @@ distribution by git tag, safe defaults for the tool); revision 6 records the fin
 (section 14).
 Revision 30 records eleven deliberately failing command-line preflight regressions, without implementation changes
 (section 11.2).
+Revision 31 verifies their fix at `51f6b0d` and adds twelve further failing CLI regressions, without changing the
+implementation (section 11.3).
 Milestone 1 is implemented (2026-12-07): the model types with serde, the typed error, the `Backend` trait with a
 fixture backend, the pure change detection of D13, redaction, and the `info` and `world` commands. Milestone 2 (the
 herdr-core adapter and the services, section 14) is implemented too, and so are milestones 3 and 4 (the Rex adapter,
@@ -1391,6 +1393,46 @@ directory; that existing test and production code were not changed.
 failure. Backend addresses name absent sockets, not a default or discovered session. No backend, SSH connection or
 coding agent is started, and no live test is enabled. To roll back, revert the fix commit (the tests then fail again,
 as they did before it); there is no machine or backend state to restore.
+
+### 11.3 Second-round preflight regressions (2026-12-10)
+
+**Status: twelve new failing tests, not yet fixed.** The starting commit is `51f6b0d`, whose fix makes all eleven
+first-round regressions pass. A fresh complete workspace run before this round has 572 passing tests, no failures
+and 58 ignored live tests. This round adds only tests and this record; it does not change production code or weaken
+the first round's assertions. All cases are ordinary, active tests in `cli/tests/cli_preflight.rs`.
+
+| Requirement | New tests | Verified behavior at `51f6b0d` |
+|---|---:|---|
+| `run --size` must describe a nonzero grid, and `run --label` and `label` must use a nonempty key and `=` (D30). | 3 | Each first invalid value reaches the missing socket and exits 1 instead of giving its existing argument diagnostic with status 2. The vectors also cover zero rows, more than 1000 columns, malformed grid text and empty label keys. |
+| Key names and modifiers must be in the shared vocabulary, and `wait --output` cannot be empty (D30, D32). | 2 | An unknown key and an empty output needle likewise produce a transport error. The vectors include repeated modifiers, a missing key after `ctrl+`, and a valid explicit timeout as well as the default. |
+| A completed document from standard input must be UTF-8 JSON, just like `--value` (D39). | 2 | After EOF, both an incomplete object and a non-UTF-8 byte still reach the backend before their local content checks. Neither check needs a backend or a terminal address. |
+| `exec` must name a program or a shell line; unlike `run`, it has no implicit shell (D38). | 2 | Without input it reports the missing backend; with an open empty input pipe it waits instead of reporting the missing program. |
+| `put --stdin --name` needs a nonempty file name (D40). | 1 | An explicit empty name satisfies the flag-presence check, then the command waits for input despite already knowing that it cannot name the upload. |
+| Conflicting explicit source flags must be refused before reading input (D30). | 1 | `--fixture` and `--rex` together with `exec --stdin` wait for the producer instead of reporting the conflicting choices. Both paths are private and absent. |
+| An explicit empty `-c NAME` is invalid, not permission to use the current connection (D30, D51). | 1 | After a private connection is saved and made current, `-c ""` silently follows it and exits 1 at its missing socket. It should refuse the empty name with status 2; a script with an empty variable must not select an unintended current backend. |
+
+These are not additional backend capabilities. They extend the existing local checks to the command-line boundary,
+where a missing backend must not hide a malformed argument. The first fix's `Request::check_arguments` covers only
+some request variants: the grid, labels, keys, empty output needle and missing execution program are still checked
+later. A piped document cannot be checked before reading it, but it can be checked after EOF and before connecting.
+Source conflicts and an explicitly empty connection selector are also knowable without a live connection.
+
+**Verification.** The `cli_preflight` target now has 23 tests: the first eleven pass and all twelve additions fail
+for the documented reasons. The full workspace has 572 passing tests, twelve failures and the same 58 ignored tests;
+only `cli_preflight` fails. Nine new cases report status 1 where status 2 is required, and three are caught waiting
+for input. `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` and
+`git diff --check` pass. Reproduce with the same commands in section 11.2. The complete run used a short private
+`TMPDIR` under `/tmp` to avoid the unrelated Unix socket path-length limit already recorded there.
+
+**Isolation, limits and rollback.** No backend, SSH connection or agent is started, and no ignored live test is
+enabled. Every case has its own `DGR_CONFIG_DIR`, clears `DGR_BACKEND` and cleans up its folder. The connection test
+uses the public `use` command to save only a private absent socket; its control confirms that an omitted `-c`
+reaches that socket before comparing the explicit empty name. Both conflicting source paths are also private and
+absent, so neither can discover an owner's session. Completed-input cases send only a tiny document and close the
+pipe. The three open-pipe cases keep it empty and open, then kill and reap only their own child at three seconds if
+it does not refuse the request. No request was sent to a real current backend: selecting the wrong machine is a
+risk implied by the fallback, not an action performed by these tests. To roll back this round, revert its test and
+documentation commit; no machine or backend state needs restoring.
 
 ## 12. Benchmarks
 
