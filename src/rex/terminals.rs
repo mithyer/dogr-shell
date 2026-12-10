@@ -141,6 +141,8 @@ impl Terminals for RexLive {
                 // Rex has no call that puts a file beside a terminal (D40), and none that edits a file (D41).
                 | CommandName::Put
                 | CommandName::FileEdit
+                // Rex has no call that writes a file either (D42).
+                | CommandName::FileWrite
         )
     }
 

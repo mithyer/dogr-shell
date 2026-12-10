@@ -17,7 +17,7 @@ use dogr_shell::{
     Activity, ActivityState, Axis, BackendKind, ConnectionId, Document, EXEC_DEFAULT_TIMEOUT,
     EXEC_SLACK, EditFile, Error, ErrorKind, ExecProgram, ExecReply, FILE_WRITE_TIMEOUT, FileText,
     LinkState, MACHINE_DIAL_TIMEOUT, MachineId, Origin, Pane, PaneId, ReadFile, Route, RouteKind,
-    ScopedMachineId, SizeOwner, TextEdit,
+    ScopedMachineId, SizeOwner, TextEdit, WriteFile,
 };
 use serde_json::{Value, json};
 
@@ -180,6 +180,16 @@ fn every_command() -> Vec<Command> {
                 ],
             },
         },
+        Command::FileWrite {
+            on: Some("box".into()),
+            file: WriteFile {
+                path: "out.bin".into(),
+                cwd: Some("/srv/app".into()),
+                replace: true,
+            },
+            // The bytes 0x89 0x50 0x4e 0x47 as base64.
+            data_base64: "iVBORw==".into(),
+        },
     ]
 }
 
@@ -242,6 +252,10 @@ fn reply_to(command: &Command) -> Reply {
         Command::FileEdit { .. } => Reply::FileEdit(FileSaved {
             path: "/srv/app/notes.txt".into(),
             bytes: 12,
+        }),
+        Command::FileWrite { .. } => Reply::FileWrite(FileSaved {
+            path: "/srv/app/out.bin".into(),
+            bytes: 4,
         }),
         Command::Put { .. } => Reply::Put(FileSaved {
             path: "/home/u/.local/share/herdr/put/t1/shot.png".into(),
@@ -408,7 +422,8 @@ fn every_command_has_a_name_and_one_variant_each() {
             "doc_get",
             "doc_set",
             "put",
-            "file_edit"
+            "file_edit",
+            "file_write"
         ]
     );
     for command in &commands {
@@ -440,7 +455,8 @@ fn every_command_has_a_name_and_one_variant_each() {
             "exec",
             "doc_set",
             "put",
-            "file_edit"
+            "file_edit",
+            "file_write"
         ]
     );
 }
@@ -1136,7 +1152,9 @@ fn a_command_that_waits_longer_says_so() {
         let expected = match command.name() {
             CommandName::Exec => continue,
             CommandName::MachineAdd | CommandName::MachineConnect => Some(MACHINE_DIAL_TIMEOUT),
-            CommandName::Put | CommandName::FileEdit => Some(FILE_WRITE_TIMEOUT),
+            CommandName::Put | CommandName::FileEdit | CommandName::FileWrite => {
+                Some(FILE_WRITE_TIMEOUT)
+            }
             _ => None,
         };
         assert_eq!(command.deadline(), expected, "{}", command.name().as_str());
@@ -1160,6 +1178,63 @@ fn a_put_request_carries_its_bytes_as_base64() {
     // The empty file is allowed and has an empty content.
     let empty = Command::put(terminal(), "empty", &[]);
     assert_eq!(serde_json::to_value(&empty).unwrap()["data_base64"], "");
+}
+
+/// A file write carries its bytes as base64 and leaves out what was not given; a file is never replaced unless the
+/// request says so, also when the JSON leaves the word out.
+// TEST:commands_model[a_file_write_request_carries_its_bytes_as_base64]
+#[test]
+fn a_file_write_request_carries_its_bytes_as_base64() {
+    let made = Command::file_write(
+        None,
+        WriteFile {
+            path: "/tmp/out.bin".into(),
+            ..WriteFile::default()
+        },
+        &[0x89, 0x50, 0x4e, 0x47],
+    );
+    assert_eq!(
+        serde_json::to_value(&made).unwrap(),
+        json!({
+            "command": "file_write",
+            "file": {"path": "/tmp/out.bin", "replace": false},
+            "data_base64": "iVBORw=="
+        })
+    );
+    // A script that does not say "replace" asks for the safe thing.
+    let read: Command = serde_json::from_value(json!({
+        "command": "file_write",
+        "file": {"path": "/tmp/out.bin"},
+        "data_base64": ""
+    }))
+    .unwrap();
+    assert!(matches!(
+        &read,
+        Command::FileWrite { file, data_base64, .. } if !file.replace && data_base64.is_empty()
+    ));
+    // The content and the file are both required.
+    assert!(
+        serde_json::from_value::<Command>(json!({
+            "command": "file_write", "file": {"path": "x"}
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<Command>(json!({
+            "command": "file_write", "data_base64": ""
+        }))
+        .is_err()
+    );
+    // The answer is the saved-file shape under its own name.
+    let reply = Reply::FileWrite(FileSaved {
+        path: "/tmp/out.bin".into(),
+        bytes: 4,
+    });
+    assert_eq!(reply.name(), CommandName::FileWrite);
+    assert_eq!(
+        serde_json::to_value(&reply).unwrap(),
+        json!({"command": "file_write", "result": {"path": "/tmp/out.bin", "bytes": 4}})
+    );
 }
 
 /// A terminal has a JSON form that a script can pass back and a short text form for a command line.

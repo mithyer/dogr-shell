@@ -24,7 +24,7 @@ use crate::model::{ConnectionId, Machine, PaneId, ScopedMachineId};
 use crate::services::{
     AddMachine, Document, Documents, EXEC_SLACK, EditFile, ExecProgram, ExecReply, ExecRequest,
     FILE_WRITE_TIMEOUT, FileAccess, FileSaved, FileText, FileTransfer, MACHINE_DIAL_TIMEOUT,
-    MachineAdmin, MachineExec, ReadFile, RunOptions, TerminalAdmin,
+    MachineAdmin, MachineExec, ReadFile, RunOptions, TerminalAdmin, WriteFile,
 };
 
 /// How long `machine.add` may take: it dials the machine, and a machine that needs a login or a slow link takes a
@@ -33,7 +33,7 @@ const ADD_TIMEOUT: Duration = MACHINE_DIAL_TIMEOUT;
 /// How long `machine.connect` may take: it waits for the dial.
 const CONNECT_TIMEOUT: Duration = MACHINE_DIAL_TIMEOUT;
 /// The core's own limit for one file put (`terminal.put`), in bytes. It also bounds the replacements of one file
-/// edit (`file.edit`), which travel as JSON in one call.
+/// edit (`file.edit`) and the content of one file write (`file.write`), which travel as JSON in one call.
 const PUT_LIMIT: usize = 8 << 20;
 
 /// An error for a caller's request that is not usable; nothing was sent.
@@ -615,4 +615,109 @@ impl FileAccess for Connection {
             bytes,
         })
     }
+
+    // TEST:herdr_services[a_file_is_written_when_it_is_not_there, a_file_that_is_there_is_not_replaced_unless_allowed, a_file_write_that_cannot_work_is_refused_before_sending]
+    fn write_file(
+        &self,
+        machine: &ScopedMachineId,
+        request: &WriteFile,
+        bytes: &[u8],
+        options: CallOptions,
+    ) -> Result<FileSaved, Error> {
+        require(self, "file.write")?;
+        if request.path.is_empty() {
+            return Err(invalid("a file write needs a path"));
+        }
+        // The content travels inside one call, so a connection limit smaller than the core's holds as well. The
+        // check comes first, so a file that is too large never fills the writer queue.
+        let limit = self.limits().upload_bytes.min(PUT_LIMIT);
+        if bytes.len() > limit {
+            return Err(Error::new(
+                ErrorKind::LimitExceeded,
+                format!(
+                    "the file is {} bytes; at most {limit} can be written at once ({:?})",
+                    bytes.len(),
+                    LimitKind::UploadBytes
+                ),
+            ));
+        }
+        // The core's `file.write` always replaces, so "only if it is not there" is made here, by asking first. The
+        // question is one line of the file: it costs the core a read of the file but sends almost nothing back.
+        if !request.replace {
+            self.refuse_if_there(machine, request, &options)?;
+        }
+        let mut params = json!({ "path": request.path, "data": base64::encode(bytes) });
+        if let Some(cwd) = &request.cwd {
+            params["cwd"] = cwd.as_str().into();
+        }
+        route(self, &mut params, machine);
+        // A write changes the file: a lost reply is never asked again, because the file may have been written.
+        let answer = self.call(
+            "file.write",
+            params,
+            with_default(options.mutating(), FILE_WRITE_TIMEOUT),
+        )?;
+        let path = answer["path"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| Error::new(ErrorKind::Protocol, "file.write: the reply has no path"))?;
+        let bytes = answer["bytes"].as_u64().ok_or_else(|| {
+            Error::new(
+                ErrorKind::Protocol,
+                "file.write: the reply has no unsigned integer bytes",
+            )
+        })?;
+        Ok(FileSaved {
+            path: path.to_owned(),
+            bytes,
+        })
+    }
+}
+
+impl Connection {
+    /// Fails with a `Conflict` when something is already at the path of a write, so that the write does not replace
+    /// it. A read of one line answers: a file that is there is read, and so is an empty one; a folder, a pipe, a file
+    /// over the core's size limit and a file that is not text are refused by the core as invalid input, which is also
+    /// "something is there". Only "no such file" lets the write go on; any other failure (the machine is unknown,
+    /// the link is down, the folder cannot be read) is passed on unchanged, because it says nothing about the file.
+    ///
+    /// A link whose target is missing counts as "not there": the core writes through it, as it does for a plain
+    /// write.
+    ///
+    /// * `machine` - the machine that holds the path.
+    /// * `request` - the path and its start.
+    /// * `options` - the caller's options; the question gets its own copy and changes nothing.
+    // TEST:herdr_services[a_file_that_is_there_is_not_replaced_unless_allowed]
+    fn refuse_if_there(
+        &self,
+        machine: &ScopedMachineId,
+        request: &WriteFile,
+        options: &CallOptions,
+    ) -> Result<(), Error> {
+        let mut question = options.clone();
+        // The caller's mark is for the write. The question must be allowed to be asked again if its reply is lost.
+        question.mutating = false;
+        let read = ReadFile {
+            path: request.path.clone(),
+            cwd: request.cwd.clone(),
+            offset: None,
+            limit: Some(1),
+        };
+        match self.read_text(machine, &read, question) {
+            Err(error) if error.backend_kind.as_deref() == Some("not_found") => Ok(()),
+            Err(error) if error.action == Some(ActionRequired::InvalidInput) => Err(file_exists()),
+            Err(error) => Err(error),
+            Ok(_) => Err(file_exists()),
+        }
+    }
+}
+
+/// The error of a write that found a file and was not allowed to replace it.
+// TEST:herdr_services[a_file_that_is_there_is_not_replaced_unless_allowed]
+fn file_exists() -> Error {
+    Error::new(
+        ErrorKind::Conflict,
+        "something is already at the path: nothing was written (allow replacing to write over it)",
+    )
+    .with_action(ActionRequired::FileExists)
 }

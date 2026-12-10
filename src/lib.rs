@@ -56,7 +56,7 @@ pub use services::{
     AddMachine, Document, Documents, EXEC_DEFAULT_TIMEOUT, EXEC_MAX_INPUT, EXEC_SLACK, EditFile,
     ExecProgram, ExecReply, ExecRequest, FILE_WRITE_TIMEOUT, FileAccess, FileSaved, FileText,
     FileTransfer, MACHINE_DIAL_TIMEOUT, MachineAdmin, MachineExec, ReadFile, RunOptions,
-    TerminalAdmin, TextEdit,
+    TerminalAdmin, TextEdit, WriteFile,
 };
 pub use stream::{
     AckMode, AttachMode, AttachOptions, AttachmentCounters, AutomaticOutcome, ColorScheme,

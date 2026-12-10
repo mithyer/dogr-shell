@@ -15,7 +15,7 @@ use dogr_shell::{
     ActionRequired, AddMachine, CallOptions, ConnectionId, DisplayFacts, Documents, EXEC_MAX_INPUT,
     EditFile, ErrorKind, ExecProgram, ExecRequest, FileAccess, FileTransfer, LimitKind, Limits,
     LinkState, MachineAdmin, MachineExec, MachineId, Origin, PaneId, ReadFile, RouteKind,
-    RunOptions, ScopedMachineId, Size, TerminalAdmin, TextEdit,
+    RunOptions, ScopedMachineId, Size, TerminalAdmin, TextEdit, WriteFile,
 };
 use serde_json::json;
 
@@ -859,6 +859,201 @@ fn a_file_edit_that_cannot_work_is_refused_before_sending() {
     finish(conn, core);
 }
 
+/// A file is written where there is none: the core is asked first (one line of the path), and only a "no such file"
+/// lets the write go on. A write that may replace asks nothing. The bytes travel as base64 and the answer is the path
+/// and the size.
+// TEST:herdr_services[a_file_is_written_when_it_is_not_there]
+#[test]
+fn a_file_is_written_when_it_is_not_there() {
+    let (conn, core) = connect(|core| {
+        let mut hello = common::std_hello();
+        for method in ["file.read", "file.write"] {
+            hello["methods"].as_array_mut().unwrap().push(json!(method));
+        }
+        core.handshake_with(hello);
+        // The first write asks whether the file is there: one line of it, with the same path and start.
+        let (id, method, params) = core.request();
+        assert_eq!(method, "file.read");
+        assert_eq!(
+            params,
+            json!({"path": "out.bin", "cwd": "/srv", "limit": 1})
+        );
+        core.reply_error(
+            id,
+            json!({"code": -32000, "message": "no file /srv/out.bin", "data": {"kind": "not_found"}}),
+        );
+        let (id, method, params) = core.request();
+        assert_eq!(method, "file.write");
+        // The bytes 1, 2, 3 as base64; the core's own machine has no `on`.
+        assert_eq!(
+            params,
+            json!({"path": "out.bin", "data": "AQID", "cwd": "/srv"})
+        );
+        core.reply(id, json!({"path": "/srv/out.bin", "bytes": 3}));
+        // A write that may replace asks nothing, goes to the machine it names, and may be empty.
+        let (id, method, params) = core.request();
+        assert_eq!(method, "file.write");
+        assert_eq!(params, json!({"path": "/x", "data": "", "on": "box-id"}));
+        core.reply(id, json!({"path": "/x", "bytes": 0}));
+        // A reply without the size is broken.
+        let (id, _, _) = core.request();
+        core.reply(id, json!({"path": "/z"}));
+        core.drain();
+    });
+    let request = |path: &str, cwd: Option<&str>, replace| WriteFile {
+        path: path.into(),
+        cwd: cwd.map(str::to_owned),
+        replace,
+    };
+    let saved = conn
+        .write_file(
+            &host(),
+            &request("out.bin", Some("/srv"), false),
+            &[1, 2, 3],
+            quick(),
+        )
+        .unwrap();
+    assert_eq!((saved.path.as_str(), saved.bytes), ("/srv/out.bin", 3));
+    let empty = conn
+        .write_file(&boxed(), &request("/x", None, true), &[], quick())
+        .unwrap();
+    assert_eq!((empty.path.as_str(), empty.bytes), ("/x", 0));
+    let broken = conn
+        .write_file(&host(), &request("/z", None, true), b"a", quick())
+        .unwrap_err();
+    assert_eq!(broken.kind, ErrorKind::Protocol);
+    finish(conn, core);
+}
+
+/// Something at the path is not replaced unless the request allows it: a file that is read, an empty one, a file that
+/// is not text and a folder all count as "there" and nothing is written; a failure that says nothing about the path
+/// is passed on and nothing is written either.
+// TEST:herdr_services[a_file_that_is_there_is_not_replaced_unless_allowed]
+#[test]
+fn a_file_that_is_there_is_not_replaced_unless_allowed() {
+    let (conn, core) = connect(|core| {
+        let mut hello = common::std_hello();
+        for method in ["file.read", "file.write"] {
+            hello["methods"].as_array_mut().unwrap().push(json!(method));
+        }
+        core.handshake_with(hello);
+        // A file with a line, and an empty one.
+        let (id, method, _) = core.request();
+        assert_eq!(method, "file.read");
+        core.reply(
+            id,
+            json!({"text": "x\n", "first": 1, "last": 1, "lines": 3}),
+        );
+        let (id, _, _) = core.request();
+        core.reply(id, json!({"text": "", "first": 1, "last": 0, "lines": 0}));
+        // Not text; a folder (the core says "not a regular file" as invalid parameters).
+        let (id, _, _) = core.request();
+        core.reply_error(
+            id,
+            json!({"code": -32000, "message": "not text", "data": {"kind": "not_text"}}),
+        );
+        let (id, _, _) = core.request();
+        core.reply_error(
+            id,
+            json!({"code": -32602, "message": "/srv is not a regular file", "data": {"kind": "invalid_params"}}),
+        );
+        // Failures that say nothing about the path.
+        let (id, _, _) = core.request();
+        core.reply_error(
+            id,
+            json!({"code": -32000, "message": "/etc/x: permission denied", "data": {"kind": "io"}}),
+        );
+        let (id, _, _) = core.request();
+        core.reply_error(
+            id,
+            json!({"code": -32000, "message": "no machine", "data": {"kind": "machine_unknown"}}),
+        );
+        // The question may be asked again when its reply is lost, so it is not marked as a change; the write after
+        // it is. A last request shows that none of the above wrote anything: this one is a write of its own.
+        let (id, method, _) = core.request();
+        assert_eq!(method, "file.read");
+        core.reply_error(
+            id,
+            json!({"code": -32000, "message": "gone", "data": {"kind": "not_found"}}),
+        );
+        let (id, method, _) = core.request();
+        assert_eq!(method, "file.write");
+        core.reply(id, json!({"path": "/p", "bytes": 1}));
+        core.drain();
+    });
+    let request = WriteFile {
+        path: "/p".into(),
+        ..WriteFile::default()
+    };
+    let write = || conn.write_file(&host(), &request, b"a", quick());
+    for what in [
+        "a file",
+        "an empty file",
+        "a file that is not text",
+        "a folder",
+    ] {
+        let error = write().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Conflict, "{what}");
+        assert_eq!(error.action, Some(ActionRequired::FileExists), "{what}");
+        assert!(error.message.contains("nothing was written"), "{what}");
+    }
+    let denied = write().unwrap_err();
+    assert_eq!(denied.kind, ErrorKind::Protocol);
+    assert_eq!(denied.backend_kind.as_deref(), Some("io"));
+    assert_eq!(denied.action, None);
+    assert_eq!(write().unwrap_err().kind, ErrorKind::NotFound);
+    assert_eq!(write().unwrap().bytes, 1);
+    finish(conn, core);
+}
+
+/// What cannot be a write is refused before anything is sent: no path, content over the connection's limit, and (for
+/// a write that asks first) a core that cannot read files.
+// TEST:herdr_services[a_file_write_that_cannot_work_is_refused_before_sending]
+#[test]
+fn a_file_write_that_cannot_work_is_refused_before_sending() {
+    let limits = Limits {
+        upload_bytes: 4,
+        ..Limits::default()
+    };
+    let (conn, core) = connect_with(limits, |core| {
+        let mut hello = common::std_hello();
+        // Only the write: a core that cannot read a file cannot be asked "is it there?".
+        hello["methods"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("file.write"));
+        core.handshake_with(hello);
+        assert!(core.next_frame().is_none(), "no request was expected");
+    });
+    let request = |path: &str, replace| WriteFile {
+        path: path.into(),
+        cwd: None,
+        replace,
+    };
+    let no_path = conn
+        .write_file(&host(), &request("", true), b"a", quick())
+        .unwrap_err();
+    assert_eq!(no_path.action, Some(ActionRequired::InvalidInput));
+    // Five bytes over a limit of four, with or without the question.
+    for replace in [true, false] {
+        let big = conn
+            .write_file(&host(), &request("/x", replace), &[0; 5], quick())
+            .unwrap_err();
+        assert_eq!(big.kind, ErrorKind::LimitExceeded, "{replace}");
+        assert!(
+            big.message
+                .contains(&format!("{:?}", LimitKind::UploadBytes))
+        );
+    }
+    // The question needs `file.read`; the core has none, so nothing is written on a guess.
+    let blind = conn
+        .write_file(&host(), &request("/x", false), b"a", quick())
+        .unwrap_err();
+    assert_eq!(blind.kind, ErrorKind::Unsupported);
+    assert!(blind.message.contains("file.read"));
+    finish(conn, core);
+}
+
 /// A file over the connection's limit is refused before anything is sent.
 // TEST:herdr_services[a_file_over_the_limit_is_refused_before_sending]
 #[test]
@@ -925,6 +1120,20 @@ fn a_core_without_the_method_is_unsupported() {
                     new: "b".into(),
                 }],
             },
+            quick(),
+        )
+        .unwrap_err()
+        .kind,
+    );
+    unsupported(
+        conn.write_file(
+            &host(),
+            &WriteFile {
+                path: "/x".into(),
+                replace: true,
+                ..WriteFile::default()
+            },
+            b"a",
             quick(),
         )
         .unwrap_err()

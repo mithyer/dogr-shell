@@ -21,7 +21,7 @@ use crate::cancel::CallOptions;
 use crate::error::{Error, ErrorKind};
 use crate::live::{DEFAULT_CALL, Live, StartOptions, Terminal};
 use crate::model::{BackendInfo, World};
-use crate::services::{Document, EditFile, FileText, ReadFile};
+use crate::services::{Document, EditFile, FileText, ReadFile, WriteFile};
 use crate::watch::{WatchState, WorldWatch};
 use serde_json::Value;
 
@@ -534,6 +534,38 @@ pub trait Terminals: Live {
         Err(self.unsupported("file edits"))
     }
 
+    /// Writes a whole file on a machine. By default it only makes a file that is not there: one that is there is a
+    /// conflict and nothing is written, unless `file.replace` is set.
+    ///
+    /// Create-only is a check made before the write, not a lock: a program that makes the same file in between has
+    /// its file replaced.
+    ///
+    /// # Parameters
+    /// - `on`: the machine, as for [`Terminals::read_file`].
+    /// - `file`: the path (absolute, or from `file.cwd`) and whether a file may be replaced.
+    /// - `bytes`: the content, at most 8 MiB.
+    /// - `call`: deadline and cancellation; the call changes something.
+    ///
+    /// # Returns
+    /// The file's absolute path and its size in bytes.
+    ///
+    /// # Errors
+    /// `Protocol` with `ActionRequired::InvalidInput` for an empty `on` or path, or a relative path without `cwd`
+    /// (nothing is sent); `LimitExceeded` for content over the limit (nothing is sent); `Conflict` with
+    /// `ActionRequired::FileExists` when something is at the path and `replace` is off (nothing is written);
+    /// `NotFound` for a machine that is not there; `Unsupported`; `Transport`, `Timeout`, `OutcomeUnknown`.
+    // TEST:commands_herdr[a_file_is_written_when_it_is_not_there]
+    fn write_file(
+        &self,
+        on: Option<&str>,
+        file: &WriteFile,
+        bytes: &[u8],
+        call: CallOptions,
+    ) -> Result<FileSaved, Error> {
+        let _ = (on, file, bytes, call);
+        Err(self.unsupported("file writes"))
+    }
+
     /// Puts a file beside a terminal, on the terminal's own machine, for its program to read; nothing is typed.
     ///
     /// The file lands in a folder of its own that the backend removes with the terminal, and a taken name gets a
@@ -663,6 +695,15 @@ pub trait Terminals: Live {
             } => Reply::DocSet(self.document_set(on.as_deref(), name, *version, value, call)?),
             Command::FileEdit { on, edit } => {
                 Reply::FileEdit(self.edit_file(on.as_deref(), edit, call)?)
+            }
+            Command::FileWrite {
+                on,
+                file,
+                data_base64,
+            } => {
+                // As for `put`: damaged base64 is refused here, before the backend is asked.
+                let bytes = file::decode_bytes(data_base64)?;
+                Reply::FileWrite(self.write_file(on.as_deref(), file, &bytes, call)?)
             }
             Command::Put {
                 terminal,

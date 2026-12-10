@@ -623,7 +623,7 @@ fn the_host_list_is_the_machine_list() {
 }
 
 /// Rex has no file reads, no documents (D34), no programs run beside its terminals (D38), no file puts (D40) and no
-/// file edits (D41): the commands say so, and nothing about them goes on the wire.
+/// file edits (D41) and no file writes (D42): the commands say so, and nothing about them goes on the wire.
 // TEST:commands_rex[files_and_documents_are_unsupported]
 #[test]
 fn files_and_documents_are_unsupported() {
@@ -635,6 +635,7 @@ fn files_and_documents_are_unsupported() {
         CommandName::Exec,
         CommandName::Put,
         CommandName::FileEdit,
+        CommandName::FileWrite,
     ] {
         assert!(!live.supports(command), "{command}");
     }
@@ -682,6 +683,15 @@ fn files_and_documents_are_unsupported() {
                 }],
             },
         },
+        Command::file_write(
+            None,
+            dogr_shell::WriteFile {
+                path: "/tmp/out.bin".into(),
+                replace: true,
+                ..dogr_shell::WriteFile::default()
+            },
+            b"a",
+        ),
     ];
     let before = fake.requests.lock().unwrap().len();
     for command in calls {

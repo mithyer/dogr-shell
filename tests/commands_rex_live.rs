@@ -167,6 +167,7 @@ fn every_command_works_on_a_real_server() {
             CommandName::DocSet,
             CommandName::Put,
             CommandName::FileEdit,
+            CommandName::FileWrite,
         ] {
             assert!(!live.supports(command), "{command}");
         }

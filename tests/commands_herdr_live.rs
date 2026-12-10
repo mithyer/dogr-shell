@@ -24,7 +24,7 @@ use dogr_shell::herdr::HerdrLive;
 use dogr_shell::live::{Live, Route, StartOptions, Terminal};
 use dogr_shell::{
     AckMode, ActionRequired, AttachOptions, Attachment, CallOptions, EditFile, ErrorKind,
-    LinkState, Origin, ReadFile, Size, StreamItem, TextEdit,
+    LinkState, Origin, ReadFile, Size, StreamItem, TextEdit, WriteFile,
 };
 
 /// How long a step may take before a test gives up.
@@ -682,6 +682,212 @@ fn a_text_file_is_edited_on_a_real_core() {
             .collect();
         names.sort();
         assert_eq!(names, ["binary.bin", "link.txt", "notes.txt"]);
+        live.close();
+    }
+    assert_eq!(core.shutdown(), Vec::<u32>::new(), "processes left behind");
+}
+
+/// A file is written on a real core: bytes of every value arrive unchanged, folders on the way are made, a file that is
+/// there (also an empty one, one that is not text, a folder and a link to a file) is a conflict that changes nothing
+/// unless the write may replace, a replaced file keeps its mode and a link stays a link, and no temporary file is left.
+// TEST:commands_herdr_live[a_file_is_written_on_a_real_core]
+#[test]
+#[ignore = "needs herdr-core: set DOGR_SHELL_HC"]
+fn a_file_is_written_on_a_real_core() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let core = IsolatedCore::start();
+    {
+        let live = open(&core);
+        let dir = core.root.join("write");
+        std::fs::create_dir_all(&dir).unwrap();
+        let request = |path: &str, cwd: Option<&str>, replace| WriteFile {
+            path: path.into(),
+            cwd: cwd.map(str::to_owned),
+            replace,
+        };
+        let every_byte: Vec<u8> = (0..=255u8).collect();
+
+        // A file in folders that are not there yet: the folders are made, and every byte value arrives unchanged.
+        let deep = dir.join("one").join("two").join("out.bin");
+        let path = deep.to_str().unwrap();
+        let saved = live
+            .write_file(None, &request(path, None, false), &every_byte, call())
+            .expect("write a new file");
+        assert_eq!((saved.path.as_str(), saved.bytes), (path, 256));
+        assert_eq!(std::fs::read(&deep).unwrap(), every_byte);
+
+        // The same again is a conflict, whatever the content, and the file is as it was.
+        let error = live
+            .write_file(None, &request(path, None, false), b"other", call())
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Conflict, "{error}");
+        assert_eq!(error.action, Some(ActionRequired::FileExists));
+        assert_eq!(std::fs::read(&deep).unwrap(), every_byte);
+
+        // Allowed to replace, it takes the place of the file in one step and keeps its mode.
+        std::fs::set_permissions(&deep, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let saved = live
+            .write_file(None, &request(path, None, true), b"second", call())
+            .expect("replace the file");
+        assert_eq!(saved.bytes, 6);
+        assert_eq!(std::fs::read(&deep).unwrap(), b"second");
+        let mode = std::fs::metadata(&deep).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "the mode changed");
+
+        // An empty file is a file, and an empty file that is there blocks a create-only write.
+        let empty = dir.join("empty");
+        live.write_file(
+            None,
+            &request(empty.to_str().unwrap(), None, false),
+            &[],
+            call(),
+        )
+        .expect("write an empty file");
+        assert_eq!(std::fs::read(&empty).unwrap(), b"");
+        let error = live
+            .write_file(
+                None,
+                &request(empty.to_str().unwrap(), None, false),
+                b"x",
+                call(),
+            )
+            .unwrap_err();
+        assert_eq!(error.action, Some(ActionRequired::FileExists), "{error}");
+        assert_eq!(std::fs::read(&empty).unwrap(), b"");
+
+        // A file that is not text is there as well, and so is a folder.
+        let binary = dir.join("binary.bin");
+        std::fs::write(&binary, [0xff, 0xfe, 0x00, 0x41]).unwrap();
+        let error = live
+            .write_file(
+                None,
+                &request(binary.to_str().unwrap(), None, false),
+                b"x",
+                call(),
+            )
+            .unwrap_err();
+        assert_eq!(error.action, Some(ActionRequired::FileExists), "{error}");
+        assert_eq!(std::fs::read(&binary).unwrap(), [0xff, 0xfe, 0x00, 0x41]);
+        let folder = dir.join("one");
+        let error = live
+            .write_file(
+                None,
+                &request(folder.to_str().unwrap(), None, false),
+                b"x",
+                call(),
+            )
+            .unwrap_err();
+        assert_eq!(error.action, Some(ActionRequired::FileExists), "{error}");
+        // Allowed to replace, a folder is still not replaced by a file: the core refuses with its own `io` word
+        // (nothing a person can fix in the request) and the folder is intact.
+        let error = live
+            .write_file(
+                None,
+                &request(folder.to_str().unwrap(), None, true),
+                b"x",
+                call(),
+            )
+            .unwrap_err();
+        assert_eq!(error.backend_kind.as_deref(), Some("io"), "{error}");
+        assert_eq!(error.action, None, "{error}");
+        assert!(folder.is_dir() && deep.exists(), "{error}");
+
+        // A link to a file counts as that file, and a write through it changes the target and keeps the link.
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&deep, &link).unwrap();
+        let error = live
+            .write_file(
+                None,
+                &request(link.to_str().unwrap(), None, false),
+                b"x",
+                call(),
+            )
+            .unwrap_err();
+        assert_eq!(error.action, Some(ActionRequired::FileExists), "{error}");
+        live.write_file(
+            None,
+            &request(link.to_str().unwrap(), None, true),
+            b"through",
+            call(),
+        )
+        .expect("write through a link");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&deep).unwrap(), b"through");
+
+        // A relative path starts at `cwd`, through `execute` as the command line sends it; the answer is absolute.
+        let Reply::FileWrite(relative) = live
+            .execute(
+                &Command::file_write(None, request("rel.bin", dir.to_str(), false), b"rel"),
+                call(),
+            )
+            .unwrap()
+        else {
+            panic!("not a saved file")
+        };
+        assert_eq!(relative.path, dir.join("rel.bin").to_str().unwrap());
+        assert_eq!(std::fs::read(dir.join("rel.bin")).unwrap(), b"rel");
+        // With no start, the library refuses before the core could use its own folder.
+        let error = live
+            .write_file(None, &request("nostart.bin", None, false), b"x", call())
+            .unwrap_err();
+        assert_eq!(error.action, Some(ActionRequired::InvalidInput));
+        assert!(!dir.join("nostart.bin").exists());
+
+        // A path below a file cannot be made (the question about it ends in the core's `io` word, and nothing is
+        // written), and a machine nobody has is not found.
+        let below = deep.join("below.txt");
+        let error = live
+            .write_file(
+                None,
+                &request(below.to_str().unwrap(), None, false),
+                b"x",
+                call(),
+            )
+            .unwrap_err();
+        assert_eq!(error.backend_kind.as_deref(), Some("io"), "{error}");
+        assert!(!below.exists(), "{error}");
+        let stranger = dir.join("stranger.bin");
+        let error = live
+            .write_file(
+                Some("no-such-machine"),
+                &request(stranger.to_str().unwrap(), None, true),
+                b"x",
+                call(),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound, "{error}");
+        assert!(!stranger.exists());
+
+        // More than one call may carry is refused before anything is sent.
+        let too_big = vec![0u8; (8 << 20) + 1];
+        let error = live
+            .write_file(
+                None,
+                &request(stranger.to_str().unwrap(), None, true),
+                &too_big,
+                call(),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::LimitExceeded);
+        assert!(!stranger.exists());
+
+        // The new content went in through temporary files that are gone again.
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .chain(std::fs::read_dir(dir.join("one").join("two")).unwrap())
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["binary.bin", "empty", "link", "one", "out.bin", "rel.bin"]
+        );
         live.close();
     }
     assert_eq!(core.shutdown(), Vec::<u32>::new(), "processes left behind");

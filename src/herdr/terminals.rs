@@ -17,7 +17,7 @@ use crate::live::Terminal;
 use crate::model::{ActivityState, BackendInfo, MachineId, PaneId, ScopedMachineId};
 use crate::services::{
     AddMachine, Document, Documents, EditFile, FILE_WRITE_TIMEOUT, FileAccess, FileText,
-    FileTransfer, MachineAdmin, MachineExec, ReadFile,
+    FileTransfer, MachineAdmin, MachineExec, ReadFile, WriteFile,
 };
 
 use super::mapping::activity_state;
@@ -150,6 +150,7 @@ impl Terminals for HerdrLive {
             CommandName::Exec => "machine.exec",
             CommandName::FileRead => "file.read",
             CommandName::FileEdit => "file.edit",
+            CommandName::FileWrite => "file.write",
             CommandName::DocGet => "doc.get",
             CommandName::DocSet => "doc.set",
             CommandName::Put => "terminal.put",
@@ -288,6 +289,20 @@ impl Terminals for HerdrLive {
         crate::commands::needs_a_start(&edit.path, edit.cwd.as_deref())?;
         let machine = self.machine_named(on)?;
         self.connection().edit_text(&machine, edit, call)
+    }
+
+    // TEST:commands_herdr[a_file_is_written_when_it_is_not_there]
+    fn write_file(
+        &self,
+        on: Option<&str>,
+        file: &WriteFile,
+        bytes: &[u8],
+        call: CallOptions,
+    ) -> Result<FileSaved, Error> {
+        // As for an edit (D41 (4)): a write is told where a relative path starts, before the machine is looked at.
+        crate::commands::needs_a_start(&file.path, file.cwd.as_deref())?;
+        let machine = self.machine_named(on)?;
+        self.connection().write_file(&machine, file, bytes, call)
     }
 
     // TEST:commands_herdr[a_file_is_put_beside_a_terminal]

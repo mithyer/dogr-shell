@@ -45,6 +45,8 @@ pub enum ActionRequired {
     Incompatible,
     /// The request itself was malformed.
     InvalidInput,
+    /// A file is already at the path and the write was not allowed to replace it.
+    FileExists,
     /// The machine needs a login before it can be used.
     LoginNeeded,
     /// The login was refused.

@@ -17,7 +17,7 @@ use crate::error::Error;
 use crate::live::{StartOptions, Terminal};
 use crate::model::{BackendKind, Pane, Redactor};
 use crate::services::{
-    Document, EditFile, FILE_WRITE_TIMEOUT, FileText, MACHINE_DIAL_TIMEOUT, ReadFile,
+    Document, EditFile, FILE_WRITE_TIMEOUT, FileText, MACHINE_DIAL_TIMEOUT, ReadFile, WriteFile,
 };
 
 use super::exec::{ExecJob, ExecOutcome};
@@ -85,11 +85,13 @@ pub enum CommandName {
     Put,
     /// Replace exact texts in a text file of a machine (herdr-core only).
     FileEdit,
+    /// Write a whole file on a machine, by default only if it is not there yet (herdr-core only).
+    FileWrite,
 }
 
 impl CommandName {
     /// Every command, in the order the documentation lists them.
-    pub const ALL: [CommandName; 24] = [
+    pub const ALL: [CommandName; 25] = [
         CommandName::Ls,
         CommandName::Get,
         CommandName::Run,
@@ -114,6 +116,7 @@ impl CommandName {
         CommandName::DocSet,
         CommandName::Put,
         CommandName::FileEdit,
+        CommandName::FileWrite,
     ];
 
     /// The name as written in JSON and on the command line.
@@ -143,6 +146,7 @@ impl CommandName {
             CommandName::DocSet => "doc_set",
             CommandName::Put => "put",
             CommandName::FileEdit => "file_edit",
+            CommandName::FileWrite => "file_write",
         }
     }
 
@@ -327,6 +331,18 @@ pub enum Command {
         /// The file and the replacements.
         edit: EditFile,
     },
+    /// Write a whole file. Unless `file.replace` is set, a file that is already there is a conflict and nothing is
+    /// written. The path must be absolute, or `file.cwd` must say where it starts. Missing folders on the way are
+    /// made by the backend.
+    FileWrite {
+        /// The machine that will hold the file, as for `FileRead`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<String>,
+        /// The path, where it starts, and whether a file may be replaced.
+        file: WriteFile,
+        /// The content as base64, at most 8 MiB of bytes.
+        data_base64: String,
+    },
     /// Put a file beside a terminal: it lands in a folder of its own on the terminal's machine, which goes away with
     /// the terminal, and nothing is typed into the terminal.
     Put {
@@ -363,6 +379,24 @@ impl Command {
         }
     }
 
+    /// A `file_write` request for some bytes: the content is written as base64, as the JSON form wants it.
+    ///
+    /// # Parameters
+    /// - `on`: the machine that will hold the file; `None` for the machine of the connection.
+    /// - `file`: the path, where it starts, and whether a file may be replaced.
+    /// - `bytes`: the content.
+    ///
+    /// # Returns
+    /// The request. Nothing is checked here: the path and the size are checked when it is run.
+    // TEST:commands_model[a_file_write_request_carries_its_bytes_as_base64]
+    pub fn file_write(on: Option<String>, file: WriteFile, bytes: &[u8]) -> Command {
+        Command::FileWrite {
+            on,
+            file,
+            data_base64: base64::encode(bytes),
+        }
+    }
+
     /// How long a call of this command may wait for the backend, when that is longer than the usual step.
     ///
     /// A program may run for minutes and a machine may need a login, so the caller's usual short deadline would cut
@@ -377,7 +411,11 @@ impl Command {
             Command::MachineAdd { .. } | Command::MachineConnect { .. } => {
                 Some(MACHINE_DIAL_TIMEOUT)
             }
-            Command::Put { .. } | Command::FileEdit { .. } => Some(FILE_WRITE_TIMEOUT),
+            // A write of the file's content asks first when it must not replace, and then writes: each call gets
+            // this wait, so the command may take twice as long in the worst case.
+            Command::Put { .. } | Command::FileEdit { .. } | Command::FileWrite { .. } => {
+                Some(FILE_WRITE_TIMEOUT)
+            }
             _ => None,
         }
     }
@@ -409,6 +447,7 @@ impl Command {
             Command::DocSet { .. } => CommandName::DocSet,
             Command::Put { .. } => CommandName::Put,
             Command::FileEdit { .. } => CommandName::FileEdit,
+            Command::FileWrite { .. } => CommandName::FileWrite,
         }
     }
 }
@@ -526,6 +565,8 @@ pub enum Reply {
     Put(FileSaved),
     /// A text file was edited: where it is and how large it is now.
     FileEdit(FileSaved),
+    /// A file was written: where it is and how large it is.
+    FileWrite(FileSaved),
 }
 
 impl Reply {
@@ -556,6 +597,7 @@ impl Reply {
             Reply::DocSet(_) => CommandName::DocSet,
             Reply::Put(_) => CommandName::Put,
             Reply::FileEdit(_) => CommandName::FileEdit,
+            Reply::FileWrite(_) => CommandName::FileWrite,
         }
     }
 }

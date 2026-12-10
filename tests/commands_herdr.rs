@@ -25,7 +25,7 @@ use dogr_shell::{
     ActionRequired, ActivityState, CallOptions, ConnectionId, ErrorKind, MachineId, PaneId,
     ScopedMachineId,
 };
-use dogr_shell::{EditFile, LinkState, Origin, ReadFile, TextEdit};
+use dogr_shell::{EditFile, LinkState, Origin, ReadFile, TextEdit, WriteFile};
 use serde_json::{Value, json};
 
 /// The first channel number the fake core gives to an event stream. Every later subscription gets the next number: a
@@ -83,6 +83,7 @@ fn hello(without: &[&str]) -> Value {
         "terminal.wait",
         "file.read",
         "file.edit",
+        "file.write",
     ] {
         methods.push(json!(extra));
     }
@@ -167,7 +168,25 @@ fn serve(core: &mut FakeCore, hello: Value, calls: &Mutex<Vec<(String, Value)>>)
                 continue;
             }
             "doc.set" => json!({"version": params["version"].as_u64().unwrap() + 1}),
+            // A file whose name ends with `fresh` is not there, as the real core says it; any other has lines. A file
+            // that is a folder is "not a regular file", which the real core says as invalid parameters.
+            "file.read" if params["path"].as_str().unwrap_or("").ends_with("fresh") => {
+                let error = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000,
+                    "message": "no file", "data": {"kind": "not_found"}}});
+                write_frame(&writer, 0, kind::DATA, error.to_string().as_bytes());
+                continue;
+            }
             "file.read" => json!({"text": "a\nb\n", "first": 1, "last": 2, "lines": 5}),
+            // A write answers with the path made from the folder and the name, and the size of the bytes it got (the
+            // content is base64: three bytes for every four characters, less the padding).
+            "file.write" => {
+                let data = params["data"].as_str().unwrap_or("");
+                let padding = data.bytes().rev().take_while(|b| *b == b'=').count();
+                json!({
+                    "path": format!("{}/{}", params["cwd"].as_str().unwrap_or(""), params["path"].as_str().unwrap_or("")),
+                    "bytes": data.len() / 4 * 3 - padding,
+                })
+            }
             // A file whose name says `twice` has an old text that is found twice, as the real core says it; any other
             // file is edited, and the path that comes back is made from the folder and the name.
             "file.edit" if params["path"] == "twice" => {
@@ -927,6 +946,136 @@ fn a_core_without_file_read_is_unsupported_for_it_alone() {
         )
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(rig.of("file.read").is_empty());
+}
+
+/// A file is written as base64 in the core's own call, a file that is there is asked about first and is not replaced
+/// unless the request says so, and what cannot work is refused before the core is asked at all (D42).
+// TEST:commands_herdr[a_file_is_written_when_it_is_not_there]
+#[test]
+fn a_file_is_written_when_it_is_not_there() {
+    let (rig, live) = start(hello(&[]));
+    assert!(live.supports(CommandName::FileWrite));
+    let write = |on: Option<&str>, path: &str, cwd: Option<&str>, replace: bool, data: &str| {
+        Command::FileWrite {
+            on: on.map(str::to_owned),
+            file: WriteFile {
+                path: path.into(),
+                cwd: cwd.map(str::to_owned),
+                replace,
+            },
+            data_base64: data.into(),
+        }
+    };
+    // A file that is not there is written: the core is asked about it with one line, then written. The four bytes
+    // 0x89 0x50 0x4e 0x47.
+    let Reply::FileWrite(saved) = live
+        .execute(&write(None, "/srv/fresh", None, false, "iVBORw=="), quick())
+        .unwrap()
+    else {
+        panic!("not a saved file")
+    };
+    assert_eq!(saved.bytes, 4);
+    assert_eq!(
+        rig.of("file.read"),
+        [json!({"path": "/srv/fresh", "limit": 1})]
+    );
+    assert_eq!(
+        rig.of("file.write"),
+        [json!({"path": "/srv/fresh", "data": "iVBORw=="})]
+    );
+
+    // A file that is there is a conflict that names what to do, and nothing more is written.
+    let there = live
+        .execute(&write(None, "/srv/there", None, false, "iVBORw=="), quick())
+        .unwrap_err();
+    assert_eq!(there.kind, ErrorKind::Conflict);
+    assert_eq!(there.action, Some(ActionRequired::FileExists));
+    assert_eq!(rig.of("file.read").len(), 2);
+    assert_eq!(rig.of("file.write").len(), 1);
+
+    // With `replace` the core is not asked first; a relative path goes as it was typed, on an added machine with `on`,
+    // and an empty file is allowed.
+    live.execute(
+        &write(Some("box"), "a.bin", Some("/srv"), true, "iVBORw=="),
+        quick(),
+    )
+    .unwrap();
+    let Reply::FileWrite(empty) = live
+        .execute(&write(None, "/srv/there", None, true, ""), quick())
+        .unwrap()
+    else {
+        panic!("not a saved file")
+    };
+    assert_eq!(empty.bytes, 0);
+    assert_eq!(rig.of("file.read").len(), 2, "a replace asked first");
+    assert_eq!(
+        rig.of("file.write")[1],
+        json!({"path": "a.bin", "data": "iVBORw==", "cwd": "/srv", "on": "box"})
+    );
+    assert_eq!(rig.of("file.write").len(), 3);
+
+    // None of these reaches the core: a path with no start, a home path, an empty folder, an empty path, an empty
+    // machine, damaged base64 and too many bytes.
+    for (what, command) in [
+        (
+            "relative, no folder",
+            write(None, "a.bin", None, true, "AAEC"),
+        ),
+        (
+            "a home path, no folder",
+            write(None, "~/a.bin", None, true, "AAEC"),
+        ),
+        ("empty folder", write(None, "a.bin", Some(""), true, "AAEC")),
+        ("empty path", write(None, "", Some("/srv"), true, "AAEC")),
+        ("empty machine", write(Some(""), "/x", None, true, "AAEC")),
+        (
+            "damaged base64",
+            write(None, "/x", None, true, "not base64!"),
+        ),
+    ] {
+        let error = live.execute(&command, quick()).unwrap_err();
+        assert_eq!(error.action, Some(ActionRequired::InvalidInput), "{what}");
+    }
+    let too_big = vec![0u8; (8 << 20) + 1];
+    let error = live
+        .write_file(
+            None,
+            &WriteFile {
+                path: "/x".into(),
+                replace: true,
+                ..WriteFile::default()
+            },
+            &too_big,
+            quick(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::LimitExceeded);
+    assert_eq!(rig.of("file.write").len(), 3, "a refusal sent a call");
+    assert_eq!(rig.of("file.read").len(), 2, "a refusal sent a question");
+}
+
+/// A core without `file.write` (an older one) is unsupported for that command alone, and nothing is sent for it,
+/// not even the question about the file.
+// TEST:commands_herdr[a_core_without_file_write_is_unsupported_for_it_alone]
+#[test]
+fn a_core_without_file_write_is_unsupported_for_it_alone() {
+    let (rig, live) = start(hello(&["file.write"]));
+    assert!(!live.supports(CommandName::FileWrite));
+    assert!(live.supports(CommandName::FileEdit));
+    let error = live
+        .write_file(
+            None,
+            &WriteFile {
+                path: "/x".into(),
+                ..WriteFile::default()
+            },
+            b"a",
+            quick(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(rig.of("file.write").is_empty());
     assert!(rig.of("file.read").is_empty());
 }
 

@@ -569,7 +569,26 @@ pub struct EditFile {
     pub edits: Vec<TextEdit>,
 }
 
-/// Reading the text files of a machine (a config, a log, a note), and changing them by exact text.
+/// Where a file is written, and whether it may take the place of one that is already there.
+///
+/// A path that is not absolute starts at `cwd`, else at the folder the backend itself runs in (on another machine,
+/// at the home folder there). The bytes are not part of the request: they are the call's own argument.
+// TEST:herdr_services[a_file_is_written_when_it_is_not_there]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteFile {
+    /// The file: absolute, or from `cwd`.
+    pub path: String,
+    /// Where a relative path starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Whether a file that is already there may be replaced. Off by default: a write that finds a file is a
+    /// `Conflict` with `ActionRequired::FileExists` and changes nothing.
+    #[serde(default)]
+    pub replace: bool,
+}
+
+/// Reading the text files of a machine (a config, a log, a note), and changing them by exact text or by writing
+/// the whole file.
 pub trait FileAccess {
     /// Reads lines of a text file, here or on another machine.
     ///
@@ -615,6 +634,39 @@ pub trait FileAccess {
         &self,
         machine: &ScopedMachineId,
         request: &EditFile,
+        options: CallOptions,
+    ) -> Result<FileSaved, Error>;
+
+    /// Writes a whole file, here or on another machine. By default it only makes a file that is not there: a file
+    /// that is there is a `Conflict`, and nothing is written, unless `request.replace` is set. A replaced file keeps
+    /// its permissions, a new one gets the usual ones; the new content takes the place of the old in one step, so a
+    /// reader sees one or the other. Folders that are missing on the way to the path are made.
+    ///
+    /// Create-only is a check made before the write, not a lock: a program that makes the same file between the
+    /// check and the write has its file replaced, because the backend has no create-new call.
+    ///
+    /// # Parameters
+    /// - `machine`: the machine that will hold the file.
+    /// - `request`: the path and whether a file may be replaced.
+    /// - `bytes`: the content; any bytes, not only text.
+    /// - `options`: deadline and cancellation; the call changes something, so a lost reply is never asked again.
+    ///
+    /// # Returns
+    /// The file's absolute path and its size in bytes.
+    ///
+    /// # Errors
+    /// `Protocol` with `ActionRequired::InvalidInput` for an empty path (nothing is sent); `LimitExceeded` for more
+    /// bytes than one call may carry (nothing is sent); `Conflict` with `ActionRequired::FileExists` when something
+    /// is at the path (a file, an empty one, one that is not text, a folder, a link to a file) and `replace` is off
+    /// (nothing is written). With `replace` on, a path that is a folder or lies below a file is refused by the
+    /// backend's own `io` word: `Protocol` with no action, and nothing is changed. `NotFound` for a machine that is
+    /// not there; `Unsupported`; `Transport`, `Timeout` or `OutcomeUnknown`.
+    // TEST:herdr_services[a_file_is_written_when_it_is_not_there]
+    fn write_file(
+        &self,
+        machine: &ScopedMachineId,
+        request: &WriteFile,
+        bytes: &[u8],
         options: CallOptions,
     ) -> Result<FileSaved, Error>;
 }
