@@ -94,6 +94,65 @@ pub fn open(source: &Source, ssh: &SshFlags) -> Result<Box<dyn Terminals>, Error
     open_backend(source, ssh)
 }
 
+/// The absolute path of the socket a scratch backend listens on: what a forward of it must reach.
+///
+/// * `source` - a `--socket` or Unix `--rex` source.
+///
+/// Returns the path, or an error for a source with no socket on this computer.
+#[cfg(unix)]
+fn backend_socket(source: &Source) -> Result<&std::path::Path, Error> {
+    use crate::source::RexAddress;
+    match source {
+        Source::Socket(path) | Source::Rex(RexAddress::Unix(path)) => Ok(path),
+        _ => Err(Error::new(
+            ErrorKind::Unsupported,
+            "only a backend on a socket of this computer can be forwarded",
+        )
+        .with_action(dogr_shell::ActionRequired::InvalidInput)),
+    }
+}
+
+/// Opens a backend through one `ssh` forward of its socket to a scratch server (design D48): the same backend, reached
+/// the way a person's machine on another computer is, with two hops in the route.
+///
+/// * `source` - a `--socket` or Unix `--rex` source; the forward reaches that socket.
+/// * `forward` - the scratch `sshd` to log in to.
+///
+/// Returns the connection, which owns the forward (closing it ends the forward), or the error of opening either.
+// TEST:live_transport[the_scratch_sshd_forwards_a_socket_and_is_cut]
+#[cfg(unix)]
+pub fn open_forwarded(
+    source: &Source,
+    forward: &crate::sshd::Forward,
+) -> Result<Box<dyn Terminals>, Error> {
+    let tunnel = forward.open_tunnel(backend_socket(source)?)?;
+    open_on_tunnel(source, tunnel)
+}
+
+/// Opens a backend on a forward that is already open, so a caller can time the forward and the connection apart.
+///
+/// * `source` - the source whose socket the forward reaches (it only says which backend this is).
+/// * `tunnel` - the open forward. The connection holds it; closing the connection ends it too. When this returns an
+///   error the caller still holds the forward and closes it.
+///
+/// Returns the connection, or the error of opening it.
+// TEST:live_transport[the_scratch_sshd_forwards_a_socket_and_is_cut]
+#[cfg(unix)]
+pub fn open_on_tunnel(
+    source: &Source,
+    tunnel: std::sync::Arc<dogr_shell::rex::SshTunnel>,
+) -> Result<Box<dyn Terminals>, Error> {
+    match source {
+        Source::Socket(_) => unix::herdr_over(tunnel),
+        Source::Rex(_) => unix::rex_over(tunnel),
+        Source::Stub(_) | Source::Fixture(_) => Err(Error::new(
+            ErrorKind::Unsupported,
+            "a stub or a world file has no terminals; use --socket or --rex",
+        )
+        .with_action(dogr_shell::ActionRequired::InvalidInput)),
+    }
+}
+
 /// Opens a running backend (Unix).
 #[cfg(unix)]
 fn open_backend(source: &Source, ssh: &SshFlags) -> Result<Box<dyn Terminals>, Error> {
@@ -122,7 +181,9 @@ mod unix {
     use std::sync::Arc;
 
     use dogr_shell::herdr::{self, HerdrLive};
-    use dogr_shell::rex::{self, RemoteSocket, RexConnection, RexLive, TunnelOptions, UnixDialer};
+    use dogr_shell::rex::{
+        self, OverSsh, RemoteSocket, RexConnection, RexLive, SshTunnel, TunnelOptions, UnixDialer,
+    };
     use dogr_shell::ssh::{SshOptions, SshTarget};
     use dogr_shell::transport::UnixTransport;
     use dogr_shell::{ConnectionId, Error, Limits};
@@ -151,6 +212,35 @@ mod unix {
             Route::UNIX_SOCKET,
             STEP,
         )?))
+    }
+
+    /// Connects to a core through an open `ssh` forward of its socket.
+    ///
+    /// * `tunnel` - the forward; the connection holds it and ends it when it is closed.
+    pub(super) fn herdr_over(tunnel: Arc<SshTunnel>) -> Result<Box<dyn Terminals>, Error> {
+        let connection = herdr::Connection::open(
+            Box::new(UnixTransport::connect(tunnel.local_socket())),
+            herdr::OpenOptions {
+                limits: Limits::default(),
+                cancel: None,
+            },
+        )?;
+        let ends = tunnel.clone();
+        Ok(Box::new(
+            HerdrLive::new(connection, connection_id(), Route::SSH_FORWARD, STEP)?
+                .with_cleanup(Box::new(move || ends.close())),
+        ))
+    }
+
+    /// Connects to a Rex server through an open `ssh` forward of its socket.
+    ///
+    /// * `tunnel` - the forward; the connection holds it and ends it when it is closed.
+    pub(super) fn rex_over(tunnel: Arc<SshTunnel>) -> Result<Box<dyn Terminals>, Error> {
+        let connection = RexConnection::open(tunnel.dialer(), rex_options())?;
+        Ok(Box::new(RexLive::over_ssh(
+            OverSsh { connection, tunnel },
+            connection_id(),
+        )))
     }
 
     /// How this tool names itself to a Rex server (the server lists it among its clients).

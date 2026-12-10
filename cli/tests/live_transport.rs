@@ -108,3 +108,55 @@ fn the_scratch_sshd_forwards_a_socket_and_is_cut() {
     }
     assert_eq!(scratch_folders(), before, "no scratch folder is left");
 }
+
+/// Both backends are used through a forward the way they are on a person's other computer: the route says two hops, the
+/// world arrives, a shell starts and stops, and closing the connection ends the forward with it.
+// TEST:live_transport[a_backend_is_used_through_a_forward]
+#[test]
+#[ignore = "needs a herdr-core or Rex program and sshd"]
+fn a_backend_is_used_through_a_forward() {
+    use dogr_shell::BackendKind;
+    use dogr_shell_cli::live::{self, Route};
+    let before = scratch_folders();
+    for (variable, what, rex) in [(HC_VARIABLE, "hc", false), (REX_VARIABLE, "rex", true)] {
+        let Ok(program) = resolve_program(None, variable, what) else {
+            eprintln!("skipped {what}: {variable} is not set");
+            continue;
+        };
+        let mut scratch = if rex {
+            Scratch::start_rex(&program)
+        } else {
+            Scratch::start_herdr(&program)
+        }
+        .expect("a scratch backend starts");
+        let mut sshd = ScratchSshd::start().expect("the scratch sshd starts");
+        let forward = sshd.forward();
+
+        let connection = live::open_forwarded(scratch.source(), &forward)
+            .expect("the backend opens through the forward");
+        assert_eq!(connection.route(), Route::SSH_FORWARD);
+        assert_eq!(connection.route().hops, 2);
+        let world = live::snapshot(&*connection).expect("a world arrives through the forward");
+        assert_eq!(
+            world.backend.kind,
+            if rex {
+                BackendKind::Rex
+            } else {
+                BackendKind::Herdr
+            }
+        );
+        let terminal = live::start_shell(&*connection, dogr_shell::Size { cols: 80, rows: 24 })
+            .expect("a shell starts through the forward");
+        connection
+            .stop(&terminal, live::call())
+            .expect("the shell stops");
+        // Closing the connection ends the forward: the server has no login left, and no forward folder remains.
+        connection.close();
+        wait_until("the forward's login to end", || forward.logins().is_empty());
+        assert_eq!(sshd.shutdown(), Vec::<u32>::new(), "no login is left");
+        assert_eq!(scratch.shutdown(), Vec::<u32>::new(), "no backend is left");
+        drop(sshd);
+        drop(scratch);
+    }
+    assert_eq!(scratch_folders(), before, "no scratch folder is left");
+}
