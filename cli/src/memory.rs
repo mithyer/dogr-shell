@@ -95,12 +95,26 @@ pub fn tree(rows: &[Row], root: u32) -> Vec<u32> {
     found
 }
 
+/// Whether a command line is `ssh` or `sshd` itself. A forward of a backend's socket names that socket in its own
+/// arguments (`ssh -L <local>:<.../herdr-core/...sock>`), which must not make it count as the backend.
+///
+/// * `command` - the command line.
+// TEST:bench_scenarios[the_backend_processes_are_told_by_their_command_lines]
+fn is_ssh_command(command: &str) -> bool {
+    let program = command.split_whitespace().next().unwrap_or_default();
+    let name = program.rsplit('/').next().unwrap_or_default();
+    name == "ssh" || name == "sshd" || name.starts_with("sshd-")
+}
+
 /// Whether a command line is one of herdr-core's processes: the daemon, a terminal's holder or the `connect` helper.
 ///
 /// * `command` - the command line.
 // TEST:bench_scenarios[the_backend_processes_are_told_by_their_command_lines]
 pub fn is_core_command(command: &str) -> bool {
-    command.contains("herdr-core") || command.contains("/hc ") || command.contains("hc connect")
+    !is_ssh_command(command)
+        && (command.contains("herdr-core")
+            || command.contains("/hc ")
+            || command.contains("hc connect"))
 }
 
 /// Whether a command line is a Rex server process.
@@ -108,7 +122,8 @@ pub fn is_core_command(command: &str) -> bool {
 /// * `command` - the command line.
 // TEST:bench_scenarios[the_backend_processes_are_told_by_their_command_lines]
 pub fn is_rex_command(command: &str) -> bool {
-    command.contains("rex server run") || command.contains("Rex Server.rex")
+    !is_ssh_command(command)
+        && (command.contains("rex server run") || command.contains("Rex Server.rex"))
 }
 
 /// The processes of a backend that are on the machine now: the ones its own command lines name.
@@ -233,6 +248,13 @@ mod tests {
         assert_eq!(backend_pids(BackendKind::Herdr, &rows), vec![101, 200]);
         assert_eq!(backend_pids(BackendKind::Rex, &rows), vec![300]);
         assert!(!is_core_command("-zsh"));
+        // A forward of a backend's socket names the socket but is `ssh`, not the backend.
+        let forward = "/usr/bin/ssh -N -L /tmp/a/l.sock:/tmp/b/herdr-core/x.sock -p 2222 host";
+        assert!(!is_core_command(forward));
+        assert!(!is_rex_command(
+            "ssh -L /tmp/a/l.sock:/tmp/b/Rex Server.rex/s.sock host"
+        ));
+        assert!(is_core_command("/opt/herdr-core/bin/hc server"));
         assert!(!is_rex_command("/usr/bin/dgr probe echo"));
     }
 
