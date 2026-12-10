@@ -22,7 +22,7 @@ use dogr_shell::commands::{
 };
 use dogr_shell::live::Terminal;
 use dogr_shell::{
-    ActionRequired, ActivityState, Axis, EditFile, Error, ErrorKind, ReadFile, TextEdit,
+    ActionRequired, ActivityState, Axis, EditFile, Error, ErrorKind, ReadFile, TextEdit, WriteFile,
 };
 
 use crate::live::{SshFlags, call};
@@ -326,6 +326,23 @@ pub enum Request {
         old: Vec<String>,
         /// What takes the place of each text in `old`, in the same order.
         new: Vec<String>,
+    },
+    /// Write a whole file on a machine, by default only if it is not there yet.
+    FileWrite {
+        /// The machine's name or id as `machine ls` shows it; the backend's own host when not given.
+        on: Option<String>,
+        /// The file to make: absolute, or relative to `cwd`.
+        path: String,
+        /// The folder a relative path starts from.
+        cwd: Option<String>,
+        /// Whether a file that is already there may be replaced.
+        replace: bool,
+        /// The file on this computer, when its content is to be read from there.
+        from: Option<String>,
+        /// Whether the content is to be read from this tool's standard input.
+        stdin: bool,
+        /// The content; the caller reads it from `from` or the standard input before the connection is made.
+        input: Vec<u8>,
     },
     /// Read a named document of the backend.
     DocGet {
@@ -761,6 +778,29 @@ impl Request {
                     },
                 }
             }
+            Request::FileWrite {
+                on,
+                path,
+                cwd,
+                replace,
+                from,
+                stdin,
+                input,
+            } => {
+                // Nothing to write is not "write an empty file": that is asked for with an empty standard input.
+                if from.is_none() && !*stdin {
+                    return Err(invalid("give the content with --from or --stdin"));
+                }
+                Command::file_write(
+                    on.clone(),
+                    WriteFile {
+                        path: path.clone(),
+                        cwd: cwd.clone(),
+                        replace: *replace,
+                    },
+                    input,
+                )
+            }
             Request::DocGet { on, name } => Command::DocGet {
                 on: on.clone(),
                 name: name.clone(),
@@ -894,6 +934,7 @@ pub fn allow(
             | CommandName::Exec
             | CommandName::DocSet
             | CommandName::FileEdit
+            | CommandName::FileWrite
     ) {
         return Ok(());
     }
@@ -1011,6 +1052,7 @@ pub fn run(
         Request::Exec { .. } => CommandName::Exec,
         Request::FileRead { .. } => CommandName::FileRead,
         Request::FileEdit { .. } => CommandName::FileEdit,
+        Request::FileWrite { .. } => CommandName::FileWrite,
         Request::DocGet { .. } => CommandName::DocGet,
         Request::DocSet { .. } => CommandName::DocSet,
     };
@@ -1527,6 +1569,51 @@ mod tests {
                 "{error}"
             );
         }
+        // It changes something: a read-only connection refuses it, a writable one does not ask for `--force`.
+        assert!(command.name().changes());
+        let made = Made::default();
+        let error = allow(&chosen(false), None, &command, false, &made).unwrap_err();
+        assert!(error.message.contains("--write"), "{error}");
+        assert!(allow(&chosen(true), None, &command, false, &made).is_ok());
+    }
+
+    /// A file write carries the bytes the caller read, keeps `--replace` off unless it was given, is refused when
+    /// no content was asked for, and is a change that needs the write permission but no terminal or machine of ours.
+    // TEST:term[a_file_write_becomes_a_command]
+    #[test]
+    fn a_file_write_becomes_a_command() {
+        let write = |replace: bool, from: Option<&str>, stdin: bool| {
+            Request::FileWrite {
+                on: Some("box".into()),
+                path: "out.bin".into(),
+                cwd: Some("/srv".into()),
+                replace,
+                from: from.map(str::to_owned),
+                stdin,
+                input: vec![0, 255, 10],
+            }
+            .to_command(&parse)
+        };
+        let command = write(false, None, true).unwrap();
+        assert_eq!(
+            command,
+            Command::file_write(
+                Some("box".into()),
+                WriteFile {
+                    path: "out.bin".into(),
+                    cwd: Some("/srv".into()),
+                    replace: false,
+                },
+                &[0, 255, 10],
+            )
+        );
+        // The content may come from a file of this computer too, and `--replace` is kept as typed.
+        let from_file = write(true, Some("local.bin"), false).unwrap();
+        assert!(matches!(&from_file, Command::FileWrite { file, .. } if file.replace));
+        // No place for the content is a mistake of the line (status 2): nothing is invented, not even an empty file.
+        let error = write(false, None, false).unwrap_err();
+        assert_eq!(exit_code(&error), 2, "{error}");
+        assert!(error.message.contains("--from or --stdin"), "{error}");
         // It changes something: a read-only connection refuses it, a writable one does not ask for `--force`.
         assert!(command.name().changes());
         let made = Made::default();

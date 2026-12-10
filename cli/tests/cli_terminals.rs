@@ -60,6 +60,7 @@ fn a_terminal_command_with_no_backend_is_refused() {
         &["machine", "rename", "box", "shelf"],
         &["file", "read", "/etc/motd"],
         &["file", "read", "log.txt", "--on", "box", "--offset", "3"],
+        &["file", "write", "/tmp/x", "--stdin", "--replace"],
         &["doc", "get", "notes"],
         &["exec", "--", "true"],
         &["exec", "--line", "ls | wc -l", "--on", "box"],
@@ -434,6 +435,144 @@ fn file_edit_needs_every_old_text_with_its_new_one() {
         "{}",
         stderr(&output)
     );
+}
+
+/// The path a file write gives back is a folder of the person's machine, so a request to hide it is refused with
+/// status 2 before the file is read or anything is connected.
+// TEST:cli_terminals[file_write_refuses_redaction]
+#[test]
+fn file_write_refuses_redaction() {
+    let dir = config("redact-file-write");
+    let file = dir.join("content.txt");
+    std::fs::write(&file, b"x").unwrap();
+    let output = run(
+        &dir,
+        &[
+            "--redact",
+            "file",
+            "write",
+            "/tmp/x",
+            "--from",
+            file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("cannot be redacted"));
+    assert!(output.stdout.is_empty());
+}
+
+/// A file write needs a path and exactly one place for the content (a file of this computer or the pipe); the command
+/// line refuses the rest before anything connects. `--replace` is a switch and takes no value.
+// TEST:cli_terminals[file_write_needs_a_path_and_one_source]
+#[test]
+fn file_write_needs_a_path_and_one_source() {
+    let dir = config("file-write-usage");
+    for args in [
+        // No content at all, no path, two places for the content.
+        &["file", "write", "/x"][..],
+        &["file", "write", "--stdin"][..],
+        &["file", "write", "/x", "--from", "a.txt", "--stdin"][..],
+        // A switch with a value.
+        &["file", "write", "/x", "--stdin", "--replace", "yes"][..],
+    ] {
+        let output = run(&dir, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+    // A whole line passes the command line; what stops it is the missing backend.
+    let output = run(&dir, &["file", "write", "/x", "--stdin", "--replace"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        !stderr(&output).contains("unexpected argument"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+/// A file for `file write --from` is held to the core's 8 MiB before any connection, a folder or a missing file is
+/// refused with its own words, and exactly 8 MiB passes this check and then meets the missing backend.
+// TEST:cli_terminals[file_write_reads_a_file_up_to_the_limit]
+#[test]
+fn file_write_reads_a_file_up_to_the_limit() {
+    let dir = config("file-write-file");
+    let limit = 8 << 20;
+    let write = |path: &Path| {
+        run(
+            &dir,
+            &["file", "write", "/tmp/x", "--from", path.to_str().unwrap()],
+        )
+    };
+
+    let long = dir.join("long.bin");
+    std::fs::write(&long, vec![0u8; limit + 1]).unwrap();
+    let output = write(&long);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("at most"), "{}", stderr(&output));
+
+    let output = write(&dir);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("not a regular file"),
+        "{}",
+        stderr(&output)
+    );
+
+    let output = write(&dir.join("missing.bin"));
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("cannot read"),
+        "{}",
+        stderr(&output)
+    );
+
+    let exact = dir.join("exact.bin");
+    std::fs::write(&exact, vec![0u8; limit]).unwrap();
+    let output = write(&exact);
+    assert_eq!(output.status.code(), Some(2));
+    let text = stderr(&output);
+    assert!(
+        text.contains("--socket") && !text.contains("8 MiB"),
+        "{text}"
+    );
+}
+
+/// The content that `file write --stdin` reads is held to 8 MiB before any connection.
+// TEST:cli_terminals[file_write_reads_stdin_up_to_the_limit]
+#[test]
+fn file_write_reads_stdin_up_to_the_limit() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let dir = config("file-write-stdin");
+    let limit = 8 << 20;
+    let with_input = |size: usize| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_dgr"))
+            .args(["file", "write", "/tmp/x", "--stdin"])
+            .env("DGR_CONFIG_DIR", &dir)
+            .env_remove("DGR_BACKEND")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the tool starts");
+        let mut input = child.stdin.take().unwrap();
+        // Written from a thread: the tool may stop reading, and a full pipe must not hold this test.
+        let writer = std::thread::spawn(move || {
+            let _ = input.write_all(&vec![b'x'; size]);
+        });
+        let output = child.wait_with_output().expect("the tool ends");
+        let _ = writer.join();
+        output
+    };
+    let long = with_input(limit + 1);
+    assert_eq!(long.status.code(), Some(2));
+    assert!(
+        stderr(&long).contains("longer than 8 MiB"),
+        "{}",
+        stderr(&long)
+    );
+    let exact = with_input(limit);
+    assert_eq!(exact.status.code(), Some(2));
+    assert!(stderr(&exact).contains("--socket"), "{}", stderr(&exact));
 }
 
 /// A put needs exactly one place for the content, and a name when the content comes from the pipe; the command line

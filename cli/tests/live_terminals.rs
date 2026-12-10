@@ -224,6 +224,7 @@ fn walk(kind: &str, name: &str) {
         "exec",
         "put",
         "file_edit",
+        "file_write",
     ] {
         assert_eq!(commands.contains(&name), labels, "{name}: {commands:?}");
     }
@@ -677,6 +678,89 @@ fn walk(kind: &str, name: &str) {
             2
         );
         assert_eq!(std::fs::read_to_string(&notes).unwrap(), "ALPHA\nBETA\n");
+
+        // `file write` makes a whole file from a file of this computer or from the pipe, and bytes of every value
+        // arrive unchanged. It makes only what is not there; a file that is there is a conflict (status 1, the word
+        // `file_exists`) that changes nothing, until `--replace` says it may (D42).
+        let made = rig.config.join("made").join("deeper").join("bytes.bin");
+        let made_path = made.to_str().unwrap();
+        let written = rig.cmd(&[
+            "file",
+            "write",
+            made_path,
+            "--from",
+            picture.to_str().unwrap(),
+        ]);
+        let result = &written.ok(kind, "file_write")["result"];
+        assert_eq!(result["path"], made_path, "{result}");
+        assert_eq!(result["bytes"], 256, "{result}");
+        assert_eq!(std::fs::read(&made).unwrap(), bytes);
+        let conflict = rig.cmd_with_input(&["file", "write", made_path, "--stdin"], b"other");
+        let error = conflict.failed(1, "conflict");
+        assert_eq!(error["error"]["action"], "file_exists", "{error}");
+        assert_eq!(std::fs::read(&made).unwrap(), bytes);
+        // From the pipe with `--replace`: bytes that are not text (a zero, a byte that is not UTF-8, both line ends).
+        let odd: &[u8] = &[0, 0xff, b'\n', b'\r', 0x80];
+        let replaced =
+            rig.cmd_with_input(&["file", "write", made_path, "--stdin", "--replace"], odd);
+        assert_eq!(replaced.ok(kind, "file_write")["result"]["bytes"], 5);
+        assert_eq!(std::fs::read(&made).unwrap(), odd);
+        // The empty file is a file too, and a second empty write is a conflict like any other.
+        let nothing = rig.config.join("nothing");
+        let nothing_path = nothing.to_str().unwrap();
+        let empty = rig.cmd_with_input(&["file", "write", nothing_path, "--stdin"], b"");
+        assert_eq!(empty.ok(kind, "file_write")["result"]["bytes"], 0);
+        assert!(nothing.exists());
+        rig.cmd_with_input(&["file", "write", nothing_path, "--stdin"], b"")
+            .failed(1, "conflict");
+        // A relative path needs the folder it starts from: without it the line is refused before the core is asked
+        // (status 2); with it the file is made there.
+        rig.cmd_with_input(&["file", "write", "rel.txt", "--stdin"], b"x")
+            .failed(2, "protocol");
+        assert!(!rig.config.join("rel.txt").exists());
+        let relative = rig.cmd_with_input(
+            &[
+                "file",
+                "write",
+                "rel.txt",
+                "--cwd",
+                rig.config.to_str().unwrap(),
+                "--stdin",
+            ],
+            b"rel",
+        );
+        assert_eq!(
+            relative.ok(kind, "file_write")["result"]["path"],
+            rig.config.join("rel.txt").to_str().unwrap()
+        );
+        assert_eq!(std::fs::read(rig.config.join("rel.txt")).unwrap(), b"rel");
+        // A machine nobody has is not found, and nothing is written for it; the line's own mistakes are status 2.
+        let stranger_file = rig.config.join("stranger.txt");
+        let stranger_path = stranger_file.to_str().unwrap();
+        rig.cmd_with_input(
+            &[
+                "file",
+                "write",
+                stranger_path,
+                "--on",
+                "no-such-machine",
+                "--stdin",
+                "--replace",
+            ],
+            b"x",
+        )
+        .failed(1, "not_found");
+        assert!(!stranger_file.exists());
+        assert_eq!(rig.cmd(&["file", "write", stranger_path]).code, 2);
+        assert_eq!(
+            rig.cmd_with_input(
+                &["--redact", "file", "write", stranger_path, "--stdin"],
+                b"x"
+            )
+            .code,
+            2
+        );
+        assert!(!stranger_file.exists());
     } else {
         let machines = rig.go(&stranger, None, &["machine", "ls"], true);
         let list = machines.ok(kind, "machine_ls")["result"].clone();
@@ -698,6 +782,7 @@ fn walk(kind: &str, name: &str) {
             &["exec", "--", "true"],
             &["put", &address, "--file", path],
             &["file", "edit", path, "--old", "a", "--new", "b"],
+            &["file", "write", path, "--from", path, "--replace"],
         ] {
             rig.go(&stranger, None, args, true).failed(3, "unsupported");
         }
@@ -838,6 +923,7 @@ fn saved(kind: &str, name: &str) {
         for args in [
             &["exec", "--", "true"][..],
             &["file", "edit", &doomed, "--old", "keep", "--new", "lost"],
+            &["file", "write", &doomed, "--stdin", "--replace"],
             &[
                 "doc",
                 "set",
@@ -890,6 +976,21 @@ fn saved(kind: &str, name: &str) {
         )
         .ok(kind, "file_edit");
         assert_eq!(std::fs::read_to_string(&doomed).unwrap(), "changed\n");
+        let copy = rig.config.join("copy-of-read-only.txt");
+        rig.go(
+            &config,
+            None,
+            &[
+                "file",
+                "write",
+                copy.to_str().unwrap(),
+                "--from",
+                doomed.to_str().unwrap(),
+            ],
+            false,
+        )
+        .ok(kind, "file_write");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "changed\n");
         rig.go(
             &config,
             None,

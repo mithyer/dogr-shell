@@ -570,6 +570,29 @@ impl Command {
                 },
                 false,
             ),
+            Command::File {
+                command:
+                    FileCommand::Write {
+                        path,
+                        from,
+                        stdin,
+                        replace,
+                        on,
+                        cwd,
+                    },
+            } => (
+                R::FileWrite {
+                    on: on.clone(),
+                    path: path.clone(),
+                    cwd: cwd.clone(),
+                    replace: *replace,
+                    from: from.clone(),
+                    stdin: *stdin,
+                    // `run` reads the file or the standard input before the connection.
+                    input: Vec::new(),
+                },
+                false,
+            ),
             Command::Doc {
                 command: DocCommand::Get { name, on },
             } => (
@@ -726,6 +749,36 @@ enum FileCommand {
         /// What takes its place, in the order of the `--old` options; empty to delete the text.
         #[arg(long, value_name = "TEXT", required = true, allow_hyphen_values = true)]
         new: Vec<String>,
+        /// The machine, by name or id from `machine ls` (the backend's own host without it).
+        #[arg(long, value_name = "MACHINE")]
+        on: Option<String>,
+        /// The folder a relative path starts from.
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<String>,
+    },
+    /// Write a whole file on a machine from a file of this computer or from the standard input (any bytes, at most
+    /// 8 MiB). Without `--replace` it only makes a file that is not there: a file, a folder or anything else at the
+    /// path is a `conflict` (exit status 1) and nothing is written. With `--replace` the file is replaced in one step
+    /// and keeps its permissions. Folders that are missing on the way are made. The path must be absolute, or `--cwd`
+    /// must say where it starts. Needs a connection saved with `--write`. Only herdr-core can; Rex ends with exit
+    /// status 3. Prints the path and the size.
+    Write {
+        /// The file to make on the machine: absolute, or relative to `--cwd`.
+        path: String,
+        /// The file on this computer whose content is written.
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with = "stdin",
+            required_unless_present = "stdin"
+        )]
+        from: Option<String>,
+        /// Write what comes from the standard input instead.
+        #[arg(long)]
+        stdin: bool,
+        /// Replace the file when it is already there.
+        #[arg(long)]
+        replace: bool,
         /// The machine, by name or id from `machine ls` (the backend's own host without it).
         #[arg(long, value_name = "MACHINE")]
         on: Option<String>,
@@ -1314,6 +1367,16 @@ fn run(cli: &Cli, out: &mut impl Write, is_terminal: bool) -> Result<u8, Error> 
                     *input = read_input(&mut io::stdin().lock(), FILE_MAX_INPUT)?;
                 }
             }
+            // The same, for the content of a whole file: from a path of this computer or from the pipe.
+            term::Request::FileWrite {
+                from, stdin, input, ..
+            } => {
+                if let Some(path) = from {
+                    *input = read_local_file(path, FILE_MAX_INPUT)?;
+                } else if *stdin {
+                    *input = read_input(&mut io::stdin().lock(), FILE_MAX_INPUT)?;
+                }
+            }
             _ => {}
         }
         return run_terminal(cli, &request, force, out, is_terminal);
@@ -1405,7 +1468,7 @@ fn write_error(e: io::Error) -> Error {
 /// The most a document read from the standard input may be, in bytes: the core's own limit for a document.
 const DOCUMENT_MAX_INPUT: usize = 1 << 20;
 
-/// The most a file for `put` may be, in bytes: the core's own limit for one put.
+/// The most a file for `put` or `file write` may be, in bytes: the core's own limit for one put or one write.
 const FILE_MAX_INPUT: usize = 8 << 20;
 
 /// Reads the standard input that `exec --stdin` sends to a program, `doc set --stdin` takes as a value or `put
@@ -1445,7 +1508,7 @@ fn read_bounded(reader: &mut dyn io::Read, limit: usize, what: &str) -> Result<V
     Ok(bytes)
 }
 
-/// Reads a file of this computer for `put --file`.
+/// Reads a file of this computer for `put --file` and `file write --from`.
 ///
 /// * `path` - the file.
 /// * `limit` - the most bytes the command accepts.
@@ -1463,7 +1526,7 @@ fn read_local_file(path: &str, limit: usize) -> Result<Vec<u8>, Error> {
     }
     if meta.len() > limit as u64 {
         return Err(source_error(&format!(
-            "{path} is {} bytes; at most {limit} (8 MiB) can be put at once",
+            "{path} is {} bytes; at most {limit} (8 MiB) can be sent at once",
             meta.len()
         )));
     }
@@ -1511,11 +1574,13 @@ fn run_terminal(
             "the text of a file or a document cannot be redacted; leave --redact out",
         ));
     }
-    // The path a put or an edit gives back is a folder of the person's machine.
+    // The path a put, an edit or a write gives back is a folder of the person's machine.
     if cli.redact
         && matches!(
             request,
-            term::Request::Put { .. } | term::Request::FileEdit { .. }
+            term::Request::Put { .. }
+                | term::Request::FileEdit { .. }
+                | term::Request::FileWrite { .. }
         )
     {
         return Err(source_error(
