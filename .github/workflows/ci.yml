@@ -54,8 +54,9 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       # The `#[ignore]` live tests are skipped by default; this is the whole suite that needs no backend program.
+      # `--no-fail-fast` runs every test file even after one fails, so one run shows all the failures of a system.
       - name: Tests
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --no-fail-fast
 
       - name: Documentation
         run: cargo doc --locked --workspace --no-deps
@@ -81,4 +82,4 @@ jobs:
         run: cargo clippy --locked --lib --tests --no-default-features --features "${{ matrix.features }}" -- -D warnings
 
       - name: Tests
-        run: cargo test --locked --lib --tests --no-default-features --features "${{ matrix.features }}"
+        run: cargo test --locked --lib --tests --no-default-features --features "${{ matrix.features }}" --no-fail-fast
