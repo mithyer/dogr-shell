@@ -555,6 +555,17 @@ fn env_map(pairs: &[String]) -> Result<std::collections::BTreeMap<String, String
     Ok(map)
 }
 
+/// Reads the value of `doc set` as JSON.
+///
+/// * `text` - the value as typed or piped in.
+///
+/// Returns the value; `Err` (exit status 2) when the text is not JSON, so a typing mistake is never stored as a string
+/// by accident.
+// TEST:cli_preflight[invalid_document_json_is_rejected_before_connecting]
+fn document_value(text: &str) -> Result<serde_json::Value, Error> {
+    serde_json::from_str(text).map_err(|e| invalid(format!("the value is not JSON: {e}")))
+}
+
 /// Reads `key=value` into a pair; a missing `=` is an error because it would silently be a label with no value.
 fn label_pair(text: &str) -> Result<(String, String), Error> {
     match text.split_once('=') {
@@ -572,6 +583,54 @@ pub type ParseTerminal<'a> = &'a dyn Fn(&str) -> Result<Terminal, Error>;
 pub type MadeMark<'a> = &'a dyn Fn(&Terminal) -> Result<Option<String>, Error>;
 
 impl Request {
+    /// Checks what the command line alone can say, before an input is read or a backend is looked for.
+    ///
+    /// It covers the share of a split or a resize, the limit of a wait or an `exec`, the pairs of `exec --env` and the
+    /// JSON of a `doc set --value`: arguments whose answer never depends on a backend. The address of a terminal is not
+    /// checked (only the backend can read it), and nor is a document that comes through the standard input (it has not
+    /// been read yet); [`Request::to_command`] still checks both, with the same functions and messages.
+    ///
+    /// Returns `Ok` when nothing is wrong, or the error of the first bad argument (exit status 2).
+    // TEST:cli_preflight[invalid_layout_ratios_are_rejected_before_connecting, invalid_wait_limits_are_rejected_before_connecting, invalid_exec_environment_is_rejected_before_connecting, invalid_document_json_is_rejected_before_connecting]
+    // TEST:term[the_arguments_are_checked_before_any_input_is_read]
+    pub fn check_arguments(&self) -> Result<(), Error> {
+        match self {
+            Request::Wait {
+                timeout_secs: Some(secs),
+                ..
+            } => {
+                limit_ms(*secs)?;
+            }
+            Request::Exec {
+                env, timeout_secs, ..
+            } => {
+                env_map(env)?;
+                if let Some(secs) = timeout_secs {
+                    limit_ms(*secs)?;
+                }
+            }
+            // A value from the standard input is read later and checked by `to_command`.
+            Request::DocSet {
+                value,
+                stdin: false,
+                ..
+            } => {
+                document_value(value.as_deref().unwrap_or_default())?;
+            }
+            Request::Layout(LayoutRequest::Split { ratio, .. })
+            | Request::Layout(LayoutRequest::Move { ratio, .. }) => {
+                if let Some(ratio) = ratio {
+                    checked_ratio(*ratio)?;
+                }
+            }
+            Request::Layout(LayoutRequest::Resize { ratio, .. }) => {
+                checked_ratio(*ratio)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Reads what the person typed into a [`Command`].
     ///
     /// * `parse` - reads a terminal address as typed (the backend's own reader: `Terminals::terminal`).
@@ -821,8 +880,7 @@ impl Request {
                 } else {
                     value.clone().unwrap_or_default()
                 };
-                let value = serde_json::from_str(&text)
-                    .map_err(|e| invalid(format!("the value is not JSON: {e}")))?;
+                let value = document_value(&text)?;
                 Command::DocSet {
                     on: on.clone(),
                     name: name.clone(),
@@ -1782,6 +1840,82 @@ mod tests {
                 ratio,
             }));
         }
+    }
+
+    /// What the command line alone can refuse is refused with no backend and no input; what needs either is not.
+    // TEST:term[the_arguments_are_checked_before_any_input_is_read]
+    #[test]
+    fn the_arguments_are_checked_before_any_input_is_read() {
+        let wait = |timeout_secs| Request::Wait {
+            terminal: "s/b".into(),
+            idle: false,
+            done: false,
+            blocked: false,
+            output: None,
+            timeout_secs,
+        };
+        let exec = |env: &[&str], timeout_secs| Request::Exec {
+            on: None,
+            cwd: None,
+            env: env.iter().map(|pair| (*pair).to_owned()).collect(),
+            timeout_secs,
+            line: None,
+            argv: vec!["true".into()],
+            stdin: false,
+            input: Vec::new(),
+        };
+        let doc = |value: Option<&str>, stdin| Request::DocSet {
+            on: None,
+            name: "notes".into(),
+            version: 0,
+            value: value.map(str::to_owned),
+            stdin,
+            input: Vec::new(),
+        };
+        let split = |ratio| {
+            Request::Layout(LayoutRequest::Split {
+                anchor: "s/a".into(),
+                place: Place::Right,
+                ratio,
+            })
+        };
+        // Good arguments, and arguments that are not given, pass.
+        for good in [
+            wait(None),
+            wait(Some(0.5)),
+            wait(Some(86_400.0)),
+            exec(&["A=1", "B="], Some(2.0)),
+            doc(Some("{\"a\":1}"), false),
+            split(None),
+            split(Some(0.5)),
+            Request::Ls,
+        ] {
+            good.check_arguments().unwrap();
+        }
+        // Each bad one is an error of the person's, status 2, with the same message `to_command` gives.
+        for bad in [
+            wait(Some(0.0)),
+            wait(Some(86_401.0)),
+            wait(Some(f64::NAN)),
+            wait(Some(f64::INFINITY)),
+            exec(&["NO_EQUALS"], None),
+            exec(&["=value"], None),
+            exec(&[], Some(0.0)),
+            doc(Some("{"), false),
+            // No value at all is not JSON either.
+            doc(None, false),
+            split(Some(0.0)),
+            split(Some(1.0)),
+            split(Some(f32::NAN)),
+            split(Some(f32::INFINITY)),
+        ] {
+            let early = bad.check_arguments().unwrap_err();
+            assert_eq!(exit_code(&early), 2, "{early}");
+            let late = bad.to_command(&parse).unwrap_err();
+            assert_eq!(early.to_string(), late.to_string());
+        }
+        // A document that comes through the standard input has not been read yet: it is checked after the read.
+        doc(None, true).check_arguments().unwrap();
     }
 
     /// The words of `layout` become the library's change: the four places are an axis and a side, a share is kept as

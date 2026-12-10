@@ -245,6 +245,12 @@ impl SourceArgs {
     /// Returns `None` when nothing is chosen. A configuration folder that cannot be found is an error only when
     /// `DGR_BACKEND` names a connection: a stub needs no folder.
     fn saved_choice(&self, named: Option<Source>) -> Result<Option<Chosen>, Error> {
+        // An address on the command line wins over everything saved (D30), so the saved connections are not even read:
+        // a damaged address book must not stop a command that does not use it, as `info` already shows.
+        // TEST:cli_preflight[an_explicit_backend_bypasses_broken_saved_connections]
+        if named.is_some() {
+            return term::choose(named, self.ssh(), None, &Saved::default());
+        }
         // `-c NAME` is the same choice as `DGR_BACKEND=NAME`, and the one made on this very command line wins.
         let env_name = std::env::var(saved::BACKEND_VARIABLE).ok();
         let name = self.conn.clone().or(env_name);
@@ -1515,6 +1521,10 @@ fn run(cli: &Cli, out: &mut impl Write, is_terminal: bool) -> Result<u8, Error> 
 // TEST:cli_terminals[a_request_becomes_a_command]
 fn run_shell(ctx: &Ctx, out: &mut impl Write, is_terminal: bool) -> Result<u8, Error> {
     if let Some((mut request, force)) = ctx.command.request() {
+        // What cannot be done is said first: before a pipe or a file is read, and before any backend is looked for.
+        // A person who pipes a large file into a request that is refused anyway should not wait for the pipe.
+        refuse_redaction(ctx, &request)?;
+        request.check_arguments()?;
         // The input is read before any connection is made, so a slow pipe does not hold a backend open, and a too
         // long one is refused before anything is sent.
         match &mut request {
@@ -1565,6 +1575,57 @@ fn run_shell(ctx: &Ctx, out: &mut impl Write, is_terminal: bool) -> Result<u8, E
         live.close();
     }
     result.map(|()| 0)
+}
+
+/// Refuses `--redact` for a command whose answer is the person's own words, before anything is read or connected.
+///
+/// * `ctx` - what the command line says (`--redact` is read from it).
+/// * `request` - the terminal command about to run.
+///
+/// Returns an error (exit status 2) that says why the answer cannot be redacted. It is the first step of a terminal
+/// command, ahead of reading a standard input or a local file and ahead of looking for a backend, so a refused
+/// request never waits for a producer and never reports a missing source instead of the real reason.
+// TEST:cli_terminals[read_refuses_redaction, file_and_document_refuse_redaction, exec_refuses_redaction]
+// TEST:cli_preflight[redacted_put_is_rejected_before_opening_its_source, redacted_file_write_is_rejected_before_opening_its_source, redacted_exec_is_rejected_before_reading_stdin, redacted_document_set_is_rejected_before_reading_stdin, redacted_put_is_rejected_before_reading_stdin, redacted_file_write_is_rejected_before_reading_stdin]
+fn refuse_redaction(ctx: &Ctx, request: &term::Request) -> Result<(), Error> {
+    if !ctx.redact {
+        return Ok(());
+    }
+    // What a terminal shows cannot be made safe to share by replacing names.
+    if matches!(request, term::Request::Read { .. }) {
+        return Err(source_error(
+            "the text of a terminal cannot be redacted; leave --redact out",
+        ));
+    }
+    // The same goes for the lines of a file and the value of a document: they are the person's own words.
+    if matches!(
+        request,
+        term::Request::FileRead { .. }
+            | term::Request::DocGet { .. }
+            | term::Request::DocSet { .. }
+    ) {
+        return Err(source_error(
+            "the text of a file or a document cannot be redacted; leave --redact out",
+        ));
+    }
+    // The path a put, an edit or a write gives back is a folder of the person's machine.
+    if matches!(
+        request,
+        term::Request::Put { .. }
+            | term::Request::FileEdit { .. }
+            | term::Request::FileWrite { .. }
+    ) {
+        return Err(source_error(
+            "the path of a saved file cannot be redacted; leave --redact out",
+        ));
+    }
+    // What a program wrote is the person's own too.
+    if matches!(request, term::Request::Exec { .. }) {
+        return Err(source_error(
+            "what a program writes cannot be redacted; leave --redact out",
+        ));
+    }
+    Ok(())
 }
 
 /// Runs a command that shows a source.
@@ -1738,45 +1799,8 @@ fn run_terminal(
     out: &mut impl Write,
     is_terminal: bool,
 ) -> Result<u8, Error> {
-    // What a terminal shows cannot be made safe to share by replacing names, so a request to do so is refused before
-    // anything is read.
-    if ctx.redact && matches!(request, term::Request::Read { .. }) {
-        return Err(source_error(
-            "the text of a terminal cannot be redacted; leave --redact out",
-        ));
-    }
-    // The same goes for the lines of a file and the value of a document: they are the person's own words.
-    if ctx.redact
-        && matches!(
-            request,
-            term::Request::FileRead { .. }
-                | term::Request::DocGet { .. }
-                | term::Request::DocSet { .. }
-        )
-    {
-        return Err(source_error(
-            "the text of a file or a document cannot be redacted; leave --redact out",
-        ));
-    }
-    // The path a put, an edit or a write gives back is a folder of the person's machine.
-    if ctx.redact
-        && matches!(
-            request,
-            term::Request::Put { .. }
-                | term::Request::FileEdit { .. }
-                | term::Request::FileWrite { .. }
-        )
-    {
-        return Err(source_error(
-            "the path of a saved file cannot be redacted; leave --redact out",
-        ));
-    }
-    // What a program wrote is the person's own too.
-    if ctx.redact && matches!(request, term::Request::Exec { .. }) {
-        return Err(source_error(
-            "what a program writes cannot be redacted; leave --redact out",
-        ));
-    }
+    // The refusals of `--redact` and the checks of the command line alone have been made by `run_shell`, before any
+    // input was read (see `refuse_redaction` and `term::Request::check_arguments`).
     // The texts of an edit go in pairs; a line that does not pair them is refused before a backend is looked for.
     if let term::Request::FileEdit { old, new, .. } = request {
         term::check_edit_pairs(old, new)?;

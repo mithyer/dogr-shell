@@ -1337,10 +1337,11 @@ without a code on Rex.
 
 ### 11.2 Command-line preflight regressions (2026-12-10)
 
-**Tests added; implementation unchanged.** `cli/tests/cli_preflight.rs` runs the real `dgr` executable and checks the
-public command line, exit status and captured streams. These eleven tests are intentionally ordinary failing tests:
-none is ignored, and none expects today's incorrect behavior. They cover requirements already described by D30,
-D32, D33 and D38 to D42, rather than adding commands or changing their intended behavior.
+**Status: fixed (2026-12-10).** The tests were added first, failing on purpose, and the command line was then changed
+to satisfy them without weakening any assertion (the fix is described after the table). `cli/tests/cli_preflight.rs`
+runs the real `dgr` executable and checks the public command line, exit status and captured streams. None of its
+eleven tests is ignored, and none expects incorrect behavior. They cover requirements already described by D30, D32,
+D33 and D38 to D42, rather than adding commands or changing their intended behavior.
 
 | Requirement | Tests | Verified failure before a fix |
 |---|---:|---|
@@ -1358,9 +1359,21 @@ missing socket explicitly and require the argument's own diagnostic. The redacti
 refusal, not merely any failure. Keeping the input pipe open is important: closing it would make an unwanted read
 finish at EOF and hide the ordering problem.
 
-**Verification.** Before the addition, the normal workspace run had 560 passing tests, no failures and 58 ignored
-live tests. With the new cases, a complete `--no-fail-fast` run has 560 passing tests, eleven failures (only
-`cli_preflight`) and the same 58 ignored tests. `cargo fmt --all --check`,
+**The fix.** Three causes, one change each, all in `cli/src`:
+
+| Cause | Change |
+|---|---|
+| `SourceArgs::saved_choice` always read `connections.json`, even when the command line named a backend. | When a source flag names a backend, the saved connections are not read at all (`term::choose` with an empty address book), as `info` already did. A damaged address book now only matters to commands that use it. |
+| The checks of a share, a wait or `exec` limit, `exec --env` pairs and the JSON of `doc set --value` ran inside `term::Request::to_command`, after a backend was opened. | New `term::Request::check_arguments`, called by `run_shell` before any input is read or any backend is looked for. It reuses the same functions (`checked_ratio`, `limit_ms`, `env_map`, and the new `document_value`), so the messages are identical; `to_command` still checks again because the document of `doc set --stdin` and every terminal address can only be checked later. |
+| `run_shell` read a standard input or a local file before `run_terminal` refused `--redact`. | The four refusals moved into `refuse_redaction`, called first in `run_shell`. A refused request no longer waits for a pipe or touches a file. |
+
+A unit test, `term::tests::the_arguments_are_checked_before_any_input_is_read`, checks that the early check and
+`to_command` give the same message and status for every bad argument, and that a document from standard input is
+left for the later check.
+
+**Verification.** Before the fix, the normal workspace run had 560 passing tests, no failures and 58 ignored live
+tests. After the fix, a complete `--no-fail-fast` run has 572 passing tests (560, the eleven `cli_preflight` cases and
+one new unit test), no failures and the same 58 ignored tests. `cargo fmt --all --check`,
 `cargo clippy --locked --workspace --all-targets -- -D warnings` and `git diff --check` pass. Reproduce the new cases
 or all results with:
 
@@ -1376,9 +1389,8 @@ directory; that existing test and production code were not changed.
 
 **Isolation and cleanup.** Every case owns a separate configuration folder and removes it on success or assertion
 failure. Backend addresses name absent sockets, not a default or discovered session. No backend, SSH connection or
-coding agent is started, and no live test is enabled. Fixing the implementation should turn these tests green without
-weakening their assertions. To roll back this test-only addition, remove `cli/tests/cli_preflight.rs` and this record;
-there is no machine or backend state to restore.
+coding agent is started, and no live test is enabled. To roll back, revert the fix commit (the tests then fail again,
+as they did before it); there is no machine or backend state to restore.
 
 ## 12. Benchmarks
 
