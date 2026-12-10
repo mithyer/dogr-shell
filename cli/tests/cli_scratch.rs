@@ -69,19 +69,26 @@ fn scratch_commands_ask_for_what_they_need() {
     );
 }
 
-/// A source flag makes no sense for `scratch`: it makes its own backend. Status 2, and it is refused for all three.
+/// A source option makes no sense for `scratch`: it makes its own backend, so the parser does not know the options
+/// there (status 2, an unknown option), whether they stand before the command or after it.
 // TEST:cli_scratch[scratch_takes_no_source]
 #[test]
 fn scratch_takes_no_source() {
     let dir = config("source");
     for args in [
-        &["--socket", "/tmp/none.sock", "scratch", "list"][..],
-        &["--rex", "/tmp/none.sock", "scratch", "stop"],
-        &["--stub", "rex", "scratch", "list"],
+        &["scratch", "list", "--socket", "/tmp/none.sock"][..],
+        &["scratch", "stop", "--rex", "/tmp/none.sock"],
+        &["scratch", "list", "--stub", "rex"],
+        &["--socket", "/tmp/none.sock", "scratch", "list"],
     ] {
         let output = run(&dir, args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
-        assert!(stderr(&output).contains("scratch makes its own backend"));
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert!(
+            stderr(&output).contains("unexpected argument"),
+            "{}",
+            stderr(&output)
+        );
     }
 }
 

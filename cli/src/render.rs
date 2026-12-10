@@ -7,6 +7,7 @@ use dogr_shell::commands::{
 };
 
 use crate::saved::{Saved, SavedKind};
+use dogr_shell::tested;
 use dogr_shell::{
     ActivityState, BackendInfo, Capability, CapabilityScope, Document, FileText, LinkState,
     Machine, Origin, Pane, Route, RouteKind, SizeOwner, Tab, Workspace, World,
@@ -54,6 +55,90 @@ pub fn info_table(info: &BackendInfo) -> String {
         let _ = writeln!(out, "  {:<22} {scope}", capability_name(c.capability));
     }
     out
+}
+
+/// What `dgr version` says as JSON: this tool, the library, and the backend versions the library was tested with.
+///
+/// * `tool_version` - the version of the `dgr` program (its own `Cargo.toml`).
+///
+/// Returns an object with `tool`, `library` and `tested` (one entry per backend kind, as [`dogr_shell::tested::TESTED`]
+/// lists them).
+// TEST:render[version_lists_the_tool_the_library_and_the_tested_backends]
+pub fn version_value(tool_version: &str) -> serde_json::Value {
+    serde_json::json!({
+        "tool": {"name": "dgr", "version": tool_version},
+        "library": {"name": "dogr-shell", "version": tested::LIBRARY_VERSION},
+        "tested": tested::TESTED,
+    })
+}
+
+/// What `dgr version` says to a person.
+///
+/// * `tool_version` - the version of the `dgr` program.
+///
+/// Returns text that ends with a newline.
+// TEST:render[version_lists_the_tool_the_library_and_the_tested_backends]
+pub fn version_table(tool_version: &str) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "dgr          {tool_version}");
+    let _ = writeln!(out, "dogr-shell   {} (library)", tested::LIBRARY_VERSION);
+    let _ = writeln!(out, "tested with");
+    for entry in &tested::TESTED {
+        let protocol = match (entry.generation, entry.revision) {
+            (Some(generation), _) => format!("generation {generation}"),
+            (None, Some(revision)) => format!("API revision {revision}"),
+            (None, None) => String::new(),
+        };
+        let _ = writeln!(
+            out,
+            "  {:<7} {:<9} {protocol}",
+            entry.kind.as_str(),
+            entry.version
+        );
+    }
+    out
+}
+
+/// How a connected backend's version stands against the one the library was tested with, as JSON.
+///
+/// * `info` - what the backend said about itself.
+///
+/// Returns `None` when the library lists no tested version for this kind of backend. Otherwise an object with the
+/// tested `version` (and `generation` or `revision` when there is one) and the `relation` of the running version to it
+/// (`same`, `newer`, `older` or `unknown`). Only for a running backend: the version of sample data is made up.
+// TEST:render[a_running_backend_is_set_against_the_tested_version]
+pub fn tested_value(info: &BackendInfo) -> Option<serde_json::Value> {
+    let entry = tested::tested_for(info.kind)?;
+    let mut value = serde_json::to_value(entry).ok()?;
+    let map = value.as_object_mut()?;
+    map.remove("kind");
+    map.insert(
+        "relation".to_owned(),
+        entry.relation_to(info).as_str().into(),
+    );
+    Some(value)
+}
+
+/// The same comparison as one line of the info table.
+///
+/// * `info` - what the backend said about itself.
+///
+/// Returns text that ends with a newline, or an empty text when the library lists no tested version for this kind.
+// TEST:render[a_running_backend_is_set_against_the_tested_version]
+pub fn tested_line(info: &BackendInfo) -> String {
+    match tested::tested_for(info.kind) {
+        Some(entry) => {
+            let stands = match entry.relation_to(info) {
+                tested::Relation::Same => "this one is that version",
+                tested::Relation::Newer => "this one is newer",
+                tested::Relation::Older => "this one is older",
+                // `unknown`, and a relation the library adds later: the person is told it was not compared.
+                _ => "the versions cannot be compared",
+            };
+            format!("tested with  {} ({stands})\n", entry.version)
+        }
+        None => String::new(),
+    }
 }
 
 /// Renders a world as an indented tree.
@@ -756,6 +841,45 @@ mod tests {
         assert!(text.contains("automatic_replies"));
         assert!(text.contains("attachment"));
         assert!(text.contains("machine core-bbbb"));
+    }
+
+    /// `version` names the tool, the library and every tested backend, and the JSON has the same three parts.
+    #[test]
+    fn version_lists_the_tool_the_library_and_the_tested_backends() {
+        let text = version_table("9.9.9");
+        assert!(text.contains("dgr          9.9.9"), "{text}");
+        assert!(text.contains("dogr-shell   "), "{text}");
+        assert!(text.contains("herdr   0.1.23    generation 1"), "{text}");
+        assert!(text.contains("rex     1.0.1     API revision 31"), "{text}");
+        let value = version_value("9.9.9");
+        assert_eq!(value["tool"]["version"], "9.9.9");
+        assert_eq!(value["library"]["name"], "dogr-shell");
+        assert_eq!(value["tested"][0]["kind"], "herdr");
+        assert_eq!(value["tested"][0]["generation"], 1);
+        assert_eq!(value["tested"][1]["revision"], 31);
+        // A backend has either a generation or a revision, never an empty field.
+        assert!(value["tested"][1].get("generation").is_none());
+    }
+
+    /// A running backend is set against the tested version; the word is the relation, and the kind is not repeated.
+    #[test]
+    fn a_running_backend_is_set_against_the_tested_version() {
+        let mut info = samples::herdr_like().backend;
+        info.version = "0.1.23".to_owned();
+        let value = tested_value(&info).unwrap();
+        assert_eq!(value["relation"], "same");
+        assert_eq!(value["version"], "0.1.23");
+        assert!(value.get("kind").is_none());
+        assert!(tested_line(&info).contains("this one is that version"));
+        info.version = "0.1.30".to_owned();
+        assert_eq!(tested_value(&info).unwrap()["relation"], "newer");
+        assert!(tested_line(&info).contains("this one is newer"));
+        info.version = "0.1.2".to_owned();
+        assert_eq!(tested_value(&info).unwrap()["relation"], "older");
+        assert!(tested_line(&info).contains("this one is older"));
+        info.version = "unknown".to_owned();
+        assert_eq!(tested_value(&info).unwrap()["relation"], "unknown");
+        assert!(tested_line(&info).contains("cannot be compared"));
     }
 
     /// The world table shows the tree with the flags that matter to a client.

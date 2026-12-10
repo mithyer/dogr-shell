@@ -4,6 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod common;
+
 /// A fresh configuration folder for one test.
 fn config(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cli-terminals-{name}"));
@@ -15,7 +17,7 @@ fn config(name: &str) -> PathBuf {
 /// Runs the tool with a configuration folder, and without a backend chosen by the environment.
 fn run(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_dgr"))
-        .args(args)
+        .args(common::behind_shell(args))
         .env("DGR_CONFIG_DIR", dir)
         .env_remove("DGR_BACKEND")
         .output()
@@ -218,7 +220,7 @@ fn exec_reads_its_input_up_to_the_limit() {
     let dir = config("exec-input");
     let with_input = |size: usize| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_dgr"))
-            .args(["exec", "--stdin", "--", "true"])
+            .args(common::behind_shell(&["exec", "--stdin", "--", "true"]))
             .env("DGR_CONFIG_DIR", &dir)
             .env_remove("DGR_BACKEND")
             .stdin(Stdio::piped())
@@ -316,7 +318,14 @@ fn doc_set_reads_its_value_up_to_the_limit() {
     let dir = config("doc-set-input");
     let with_input = |size: usize| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_dgr"))
-            .args(["doc", "set", "notes", "--version", "0", "--stdin"])
+            .args(common::behind_shell(&[
+                "doc",
+                "set",
+                "notes",
+                "--version",
+                "0",
+                "--stdin",
+            ]))
             .env("DGR_CONFIG_DIR", &dir)
             .env_remove("DGR_BACKEND")
             .stdin(Stdio::piped())
@@ -546,7 +555,9 @@ fn file_write_reads_stdin_up_to_the_limit() {
     let limit = 8 << 20;
     let with_input = |size: usize| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_dgr"))
-            .args(["file", "write", "/tmp/x", "--stdin"])
+            .args(common::behind_shell(&[
+                "file", "write", "/tmp/x", "--stdin",
+            ]))
             .env("DGR_CONFIG_DIR", &dir)
             .env_remove("DGR_BACKEND")
             .stdin(Stdio::piped())
@@ -650,7 +661,9 @@ fn put_reads_stdin_up_to_the_limit() {
     let limit = 8 << 20;
     let with_input = |size: usize| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_dgr"))
-            .args(["put", "herdr:t1", "--stdin", "--name", "a.bin"])
+            .args(common::behind_shell(&[
+                "put", "herdr:t1", "--stdin", "--name", "a.bin",
+            ]))
             .env("DGR_CONFIG_DIR", &dir)
             .env_remove("DGR_BACKEND")
             .stdin(Stdio::piped())
@@ -774,23 +787,31 @@ fn use_refuses_what_does_not_make_sense() {
     ]);
 }
 
-/// A showing command follows the saved connection; a source flag still wins, and so does a named stub.
+/// A showing command follows the saved connection; a source flag still wins, and so does a named stub. With nothing
+/// saved and nothing named it is an error, never sample data.
 // TEST:cli_terminals[a_showing_command_follows_the_saved_connection]
 #[test]
 fn a_showing_command_follows_the_saved_connection() {
     let dir = config("follow");
-    // Nothing saved: the stub of herdr answers, so a first try needs no setup.
-    assert_eq!(json(&run(&dir, &["info"]))["kind"], "herdr");
+    // Nothing saved and nothing named: an error that says how to name a backend, not a made-up answer.
+    let empty = run(&dir, &["info"]);
+    assert_eq!(empty.status.code(), Some(2), "{}", stderr(&empty));
+    assert!(empty.stdout.is_empty());
+    // The sample data is one flag away.
+    assert_eq!(
+        json(&run(&dir, &["info", "--stub", "herdr"]))["kind"],
+        "herdr"
+    );
     run(
         &dir,
         &["use", "lab", "--rex", "unix:///tmp/dgr-cli-nobody.sock"],
     );
-    // Now `info` goes to the saved Rex, which is not running: a failure, not the stub.
+    // Now `info` goes to the saved Rex, which is not running: a failure of the connection, not sample data.
     let output = run(&dir, &["info"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     // The environment variable beats the saved current connection and a name that does not exist is refused.
     let named = Command::new(env!("CARGO_BIN_EXE_dgr"))
-        .args(["info"])
+        .args(common::behind_shell(&["info"]))
         .env("DGR_CONFIG_DIR", &dir)
         .env("DGR_BACKEND", "ghost")
         .output()

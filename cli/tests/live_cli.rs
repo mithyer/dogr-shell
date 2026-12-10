@@ -15,13 +15,15 @@
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+mod common;
+
 use dogr_shell_cli::instance::{HC_VARIABLE, REX_VARIABLE, Scratch, resolve_program};
 use dogr_shell_cli::source::{RexAddress, Source};
 
 /// Runs the tool with arguments and returns what it did.
 fn run(args: &[String]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_dgr"))
-        .args(args)
+        .args(common::behind_shell(args))
         // The tool must not depend on the caller's environment.
         .env_remove("HC_SESSION")
         .env_remove("HC_SOCKET")
@@ -75,6 +77,10 @@ fn a_scratch_core_is_shown_and_watched() {
     let info = json_lines(&run(&args_for(&scratch, &["info"])));
     assert_eq!(info.len(), 1);
     assert_eq!(info[0]["kind"], "herdr");
+    // A running backend is set against the version the library was tested with. The scratch core is the program the
+    // person named, so only the shape is checked: it may be a newer one than the tested one.
+    assert_eq!(info[0]["tested"]["version"], "0.1.23");
+    assert!(info[0]["tested"]["relation"].is_string(), "{}", info[0]);
     let world = json_lines(&run(&args_for(&scratch, &["world"])));
     assert_eq!(world[0]["schema"], "dogr-shell.world/1");
     assert_eq!(world[0]["backend"]["kind"], "herdr");
@@ -96,6 +102,9 @@ fn a_scratch_rex_is_shown_and_watched() {
     let mut scratch = Scratch::start_rex(&rex).expect("start the scratch Rex server");
     let info = json_lines(&run(&args_for(&scratch, &["info"])));
     assert_eq!(info[0]["kind"], "rex");
+    assert_eq!(info[0]["tested"]["version"], "1.0.1");
+    assert_eq!(info[0]["tested"]["revision"], 31);
+    assert!(info[0]["tested"]["relation"].is_string(), "{}", info[0]);
     let world = json_lines(&run(&args_for(&scratch, &["world"])));
     assert_eq!(world[0]["backend"]["kind"], "rex");
     assert_eq!(world[0]["machines"].as_array().unwrap().len(), 1);

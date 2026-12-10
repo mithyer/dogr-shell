@@ -1,10 +1,11 @@
 //! `dgr`: shows what a terminal backend reports, and measures it.
 //!
-//! The commands `info`, `world` and `watch` are served by a stub backend, a world file or a running backend. The
-//! terminal commands (`ls`, `get`, `run`, `kill`, `rm`, `label`, `keep`, `send`, `keys`, `interrupt`) need a running
-//! backend, and `use` saves one under a name. Output on a terminal is a table; `--json` switches to JSON, and so does a
-//! pipe, so scripts always get JSON (design section 11). The hidden command `probe` is the program the benchmark runs
-//! inside the terminal under test (see [`probe`]).
+//! Everything that talks to a backend is behind the word `shell` (design D50): `dgr shell info`, `dgr shell ls`,
+//! `dgr shell run`, and so on. `info`, `world` and `watch` also take sample data (`--stub`, `--fixture`); the terminal
+//! commands need a running backend. The tool's own commands stand beside it: `use` saves a connection under a name,
+//! `scratch` starts a backend of its own, `bench` measures one, and `version` says what the tool was tested with. Output
+//! on a terminal is a table; `--json` switches to JSON, and so does a pipe, so scripts always get JSON (design section
+//! 11). The hidden command `probe` is the program the benchmark runs inside the terminal under test (see [`probe`]).
 
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
@@ -27,36 +28,84 @@ use dogr_shell_cli::term::{self, Chosen};
 use dogr_shell_cli::{probe, render};
 
 /// The command line.
+///
+/// The first word chooses between what talks to a backend (`shell`, design D50) and the tool's own commands
+/// (`use`, `scratch`, `bench`, `version`).
 #[derive(Parser, Debug)]
 #[command(
     name = "dgr",
     version,
-    about = "Shows and measures terminal backends through dogr-shell"
+    about = "Shows and measures terminal backends through dogr-shell",
+    long_about = "Shows and measures terminal backends through dogr-shell.\n\n\
+        What talks to a backend is behind `shell` (dgr shell ls, dgr shell run, ...); `use`, `scratch`, `bench` and \
+        `version` are the tool's own."
 )]
 struct Cli {
     /// Print JSON instead of a table. JSON is also printed when the output is not a terminal.
     #[arg(long, global = true)]
     json: bool,
 
-    /// Replace names, folders, titles, hosts and ids with placeholders so the output can be shared. For the terminal
-    /// commands this covers `ls` and `get`.
+    /// Replace names, folders, titles, hosts and ids with placeholders so the output can be shared. For `shell` this
+    /// covers `ls`, `get` and the machine commands.
     #[arg(long, global = true)]
     redact: bool,
 
-    // Without a source flag a command uses the connection named by DGR_BACKEND, then the one `dgr use` made current.
-    /// Source: read the world from a JSON file written by `world --json`.
-    #[arg(long, global = true, value_name = "FILE")]
-    fixture: Option<PathBuf>,
+    /// What to do.
+    #[command(subcommand)]
+    command: Command,
+}
 
-    /// Source: a built-in synthetic world. This is the source when none is given (the herdr one).
-    #[arg(long, global = true, value_enum)]
-    stub: Option<Stub>,
+/// The tool's commands: `shell` for everything that talks to a backend, and the tool's own commands beside it.
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Talk to a backend: show it, start and end terminals, send input, read output, run programs on its machines.
+    /// Name the backend with a source option, `DGR_BACKEND` or the connection `dgr use` made current.
+    Shell(ShellArgs),
+    /// Save a connection under a name, choose the current one, list or forget them.
+    Use(UseArgs),
+    /// Start, list and stop scratch backends that are not yours, to try the commands that change terminals on.
+    Scratch {
+        /// What to do.
+        #[command(subcommand)]
+        command: ScratchCommand,
+    },
+    /// Measure a backend, or compare two measurements.
+    Bench {
+        /// What to do.
+        #[command(subcommand)]
+        command: BenchCommand,
+    },
+    /// Print the version of this tool and of the library, and the backend versions they were tested with.
+    Version,
+    /// The program the benchmark runs inside the terminal under test. Not meant to be run by hand.
+    #[command(hide = true)]
+    Probe(ProbeArgs),
+}
 
-    /// Source: a running herdr-core, through its own socket (an absolute path).
+/// The arguments of `shell`: which backend to talk to, then what to ask of it.
+#[derive(clap::Args, Debug)]
+struct ShellArgs {
+    /// Which backend to talk to.
+    #[command(flatten)]
+    source: SourceArgs,
+
+    /// What to ask of the backend.
+    #[command(subcommand)]
+    command: ShellCommand,
+}
+
+/// The address of a running backend, as `--socket` or `--rex` and the `ssh` settings that go with a Rex address.
+///
+/// The options are global, so they may stand before or after the command (`dgr shell --socket S ls` and
+/// `dgr shell ls --socket S`). They are flattened into `shell`, `use` and `bench run`: the places where an address means
+/// something.
+#[derive(clap::Args, Debug, Default)]
+struct AddressArgs {
+    /// A running herdr-core, through its own socket (an absolute path).
     #[arg(long, global = true, value_name = "PATH")]
     socket: Option<PathBuf>,
 
-    /// Source: a running Rex server: `unix:///path`, an absolute path, or `ssh://[user@]host[:port]`.
+    /// A running Rex server: `unix:///path`, an absolute path, or `ssh://[user@]host[:port]`.
     #[arg(long, global = true, value_name = "ADDRESS")]
     rex: Option<String>,
 
@@ -67,13 +116,53 @@ struct Cli {
     /// For an `ssh://` address: the `ssh -i` identity file.
     #[arg(long, global = true, value_name = "FILE")]
     ssh_identity: Option<PathBuf>,
-
-    /// What to show.
-    #[command(subcommand)]
-    command: Command,
 }
 
-impl Cli {
+impl AddressArgs {
+    /// The address the flags name, when they name one.
+    ///
+    /// Returns `None` when neither `--socket` nor `--rex` is given, and an error when both are, or when the address is
+    /// not usable.
+    // TEST:cli[two_sources_are_refused]
+    fn named(&self) -> Result<Option<Source>, Error> {
+        if self.socket.is_some() && self.rex.is_some() {
+            return Err(source_error("choose one address: --socket or --rex"));
+        }
+        if let Some(path) = &self.socket {
+            return Ok(Some(Source::Socket(source::check_socket(path.clone())?)));
+        }
+        if let Some(text) = &self.rex {
+            return Ok(Some(Source::Rex(source::parse_rex(text)?)));
+        }
+        Ok(None)
+    }
+
+    /// The settings of the system `ssh` the flags name.
+    fn ssh(&self) -> SshFlags {
+        SshFlags {
+            config: self.ssh_config.clone(),
+            identity: self.ssh_identity.clone(),
+        }
+    }
+}
+
+/// Where `shell` gets its backend: an address, or sample data that needs no backend.
+#[derive(clap::Args, Debug)]
+struct SourceArgs {
+    /// Source: read the world from a JSON file written by `world --json`.
+    #[arg(long, global = true, value_name = "FILE")]
+    fixture: Option<PathBuf>,
+
+    /// Source: a built-in synthetic world. It is never chosen by itself: a command with no source is an error.
+    #[arg(long, global = true, value_enum)]
+    stub: Option<Stub>,
+
+    /// Source: the address of a running backend.
+    #[command(flatten)]
+    address: AddressArgs,
+}
+
+impl SourceArgs {
     /// The source the flags name, when they name one.
     ///
     /// Returns `None` when no flag names a source, and an error when more than one does.
@@ -82,8 +171,8 @@ impl Cli {
         let named = [
             self.fixture.is_some(),
             self.stub.is_some(),
-            self.socket.is_some(),
-            self.rex.is_some(),
+            self.address.socket.is_some(),
+            self.address.rex.is_some(),
         ]
         .into_iter()
         .filter(|named| *named)
@@ -96,31 +185,29 @@ impl Cli {
         if let Some(path) = &self.fixture {
             return Ok(Some(Source::Fixture(path.clone())));
         }
-        if let Some(path) = &self.socket {
-            return Ok(Some(Source::Socket(source::check_socket(path.clone())?)));
-        }
-        if let Some(text) = &self.rex {
-            return Ok(Some(Source::Rex(source::parse_rex(text)?)));
+        if let Some(source) = self.address.named()? {
+            return Ok(Some(source));
         }
         Ok(self.stub.map(Source::Stub))
     }
 
     /// The source and the `ssh` settings a showing command (`info`, `world`, `watch`) uses.
     ///
-    /// The order is: a source flag, the connection named by `DGR_BACKEND`, the connection `dgr use` made current, and
-    /// the stub of herdr when there is none (so a first try needs no setup).
+    /// The order is: a source flag, the connection named by `DGR_BACKEND`, and the connection `dgr use` made current.
+    /// There is no fallback: sample data has to be asked for with `--stub`, so it is never mistaken for a backend.
     ///
-    /// Returns an error when more than one source is named, an address is not usable, or a named connection does not
-    /// exist.
+    /// Returns an error when more than one source is named, an address is not usable, a named connection does not
+    /// exist, or nothing is chosen.
     // TEST:cli_terminals[a_showing_command_follows_the_saved_connection]
+    // TEST:cli[a_command_with_no_source_is_refused]
     fn source(&self) -> Result<(Source, SshFlags), Error> {
         if let Some(source) = self.named_source()? {
             return Ok((source, self.ssh()));
         }
-        Ok(match self.saved_choice(None)? {
-            Some(chosen) => (chosen.source, chosen.ssh),
-            None => (Source::Stub(Stub::Herdr), self.ssh()),
-        })
+        match self.saved_choice(None)? {
+            Some(chosen) => Ok((chosen.source, chosen.ssh)),
+            None => Err(term::no_backend()),
+        }
     }
 
     /// The backend of a saved connection, when no source flag is given.
@@ -143,10 +230,36 @@ impl Cli {
 
     /// The settings of the system `ssh` the flags name.
     fn ssh(&self) -> SshFlags {
-        SshFlags {
-            config: self.ssh_config.clone(),
-            identity: self.ssh_identity.clone(),
-        }
+        self.address.ssh()
+    }
+}
+
+/// What one `shell` run needs from the command line: how to print, which backend, and what to ask of it.
+struct Ctx<'a> {
+    /// `--json` was given.
+    json: bool,
+    /// `--redact` was given.
+    redact: bool,
+    /// Where the backend comes from.
+    source: &'a SourceArgs,
+    /// What to ask of it.
+    command: &'a ShellCommand,
+}
+
+impl Ctx<'_> {
+    /// The source the flags name, when they name one (see [`SourceArgs::named_source`]).
+    fn named_source(&self) -> Result<Option<Source>, Error> {
+        self.source.named_source()
+    }
+
+    /// The source and `ssh` settings a showing command uses (see [`SourceArgs::source`]).
+    fn source(&self) -> Result<(Source, SshFlags), Error> {
+        self.source.source()
+    }
+
+    /// The backend of a saved connection (see [`SourceArgs::saved_choice`]).
+    fn saved_choice(&self, named: Option<Source>) -> Result<Option<Chosen>, Error> {
+        self.source.saved_choice(named)
     }
 }
 
@@ -155,9 +268,9 @@ fn source_error(text: &str) -> Error {
     Error::new(ErrorKind::Unsupported, text).with_action(dogr_shell::ActionRequired::InvalidInput)
 }
 
-/// The commands.
+/// The commands of `shell`: the ones that ask something of a backend.
 #[derive(Subcommand, Debug)]
-enum Command {
+enum ShellCommand {
     /// Show what the backend is and what it can do.
     Info,
     /// Show one snapshot of the world: machines, workspaces, tabs and panes.
@@ -316,26 +429,9 @@ enum Command {
         #[command(subcommand)]
         command: DocCommand,
     },
-    /// Save a connection under a name, choose the current one, list or forget them.
-    Use(UseArgs),
-    /// Start, list and stop scratch backends that are not yours, to try the commands that change terminals on.
-    Scratch {
-        /// What to do.
-        #[command(subcommand)]
-        command: ScratchCommand,
-    },
-    /// Measure a backend, or compare two measurements.
-    Bench {
-        /// What to do.
-        #[command(subcommand)]
-        command: BenchCommand,
-    },
-    /// The program the benchmark runs inside the terminal under test. Not meant to be run by hand.
-    #[command(hide = true)]
-    Probe(ProbeArgs),
 }
 
-impl Command {
+impl ShellCommand {
     /// What the command asks of a backend, when it is a terminal command.
     ///
     /// Returns the request and whether `--force` was given, or `None` for the commands that are not terminal commands.
@@ -344,15 +440,15 @@ impl Command {
         use term::Request as R;
         let one = |terminal: &String| terminal.clone();
         Some(match self {
-            Command::Ls => (R::Ls, false),
-            Command::Get { terminal } => (
+            ShellCommand::Ls => (R::Ls, false),
+            ShellCommand::Get { terminal } => (
                 R::Get {
                     terminal: one(terminal),
                 },
                 false,
             ),
             // A terminal this tool starts is its own, so `run` has nothing to force.
-            Command::Run(args) => (
+            ShellCommand::Run(args) => (
                 R::Run {
                     argv: args.argv.clone(),
                     cwd: args.cwd.clone(),
@@ -362,19 +458,19 @@ impl Command {
                 },
                 false,
             ),
-            Command::Kill(aim) => (
+            ShellCommand::Kill(aim) => (
                 R::Kill {
                     terminal: one(&aim.terminal),
                 },
                 aim.force,
             ),
-            Command::Rm(aim) => (
+            ShellCommand::Rm(aim) => (
                 R::Rm {
                     terminal: one(&aim.terminal),
                 },
                 aim.force,
             ),
-            Command::Label {
+            ShellCommand::Label {
                 terminal,
                 labels,
                 force,
@@ -385,7 +481,7 @@ impl Command {
                 },
                 *force,
             ),
-            Command::Put {
+            ShellCommand::Put {
                 terminal,
                 file,
                 stdin,
@@ -402,7 +498,7 @@ impl Command {
                 },
                 *force,
             ),
-            Command::Keep {
+            ShellCommand::Keep {
                 terminal,
                 off,
                 force,
@@ -413,7 +509,7 @@ impl Command {
                 },
                 *force,
             ),
-            Command::Send {
+            ShellCommand::Send {
                 terminal,
                 text,
                 no_enter,
@@ -426,7 +522,7 @@ impl Command {
                 },
                 *force,
             ),
-            Command::Keys {
+            ShellCommand::Keys {
                 terminal,
                 keys,
                 force,
@@ -437,14 +533,14 @@ impl Command {
                 },
                 *force,
             ),
-            Command::Interrupt(aim) => (
+            ShellCommand::Interrupt(aim) => (
                 R::Interrupt {
                     terminal: one(&aim.terminal),
                 },
                 aim.force,
             ),
             // Reading changes nothing, so there is nothing to force.
-            Command::Read {
+            ShellCommand::Read {
                 terminal,
                 lines,
                 all,
@@ -457,7 +553,7 @@ impl Command {
                 false,
             ),
             // Waiting changes nothing either.
-            Command::Wait {
+            ShellCommand::Wait {
                 terminal,
                 idle,
                 done,
@@ -476,7 +572,7 @@ impl Command {
                 false,
             ),
             // A program changes whatever it is told to; `allow` decides, as for a new terminal, that it may go.
-            Command::Exec(args) => (
+            ShellCommand::Exec(args) => (
                 R::Exec {
                     on: args.on.clone(),
                     cwd: args.cwd.clone(),
@@ -490,13 +586,13 @@ impl Command {
                 },
                 false,
             ),
-            Command::Layout { command } => command.request(),
+            ShellCommand::Layout { command } => command.request(),
             // The three below only read, so there is nothing to force either.
-            Command::Machine {
+            ShellCommand::Machine {
                 command: MachineCommand::Ls,
             } => (R::MachineLs, false),
             // A machine added by this tool is ours; the rest is `allow`'s to refuse without `--force`.
-            Command::Machine {
+            ShellCommand::Machine {
                 command: MachineCommand::Add(args),
             } => (
                 R::MachineAdd {
@@ -509,7 +605,7 @@ impl Command {
                 },
                 false,
             ),
-            Command::Machine {
+            ShellCommand::Machine {
                 command: MachineCommand::Rm(aim),
             } => (
                 R::MachineRm {
@@ -517,7 +613,7 @@ impl Command {
                 },
                 aim.force,
             ),
-            Command::Machine {
+            ShellCommand::Machine {
                 command: MachineCommand::Connect(aim),
             } => (
                 R::MachineConnect {
@@ -525,7 +621,7 @@ impl Command {
                 },
                 aim.force,
             ),
-            Command::Machine {
+            ShellCommand::Machine {
                 command: MachineCommand::Rename(args),
             } => (
                 R::MachineRename {
@@ -534,7 +630,7 @@ impl Command {
                 },
                 args.force,
             ),
-            Command::File {
+            ShellCommand::File {
                 command:
                     FileCommand::Read {
                         path,
@@ -553,7 +649,7 @@ impl Command {
                 },
                 false,
             ),
-            Command::File {
+            ShellCommand::File {
                 command:
                     FileCommand::Edit {
                         path,
@@ -572,7 +668,7 @@ impl Command {
                 },
                 false,
             ),
-            Command::File {
+            ShellCommand::File {
                 command:
                     FileCommand::Write {
                         path,
@@ -595,7 +691,7 @@ impl Command {
                 },
                 false,
             ),
-            Command::Doc {
+            ShellCommand::Doc {
                 command: DocCommand::Get { name, on },
             } => (
                 R::DocGet {
@@ -604,7 +700,7 @@ impl Command {
                 },
                 false,
             ),
-            Command::Doc {
+            ShellCommand::Doc {
                 command:
                     DocCommand::Set {
                         name,
@@ -1040,6 +1136,10 @@ struct UseArgs {
     /// Forget the named connection.
     #[arg(long)]
     forget: bool,
+
+    /// The address to save: `--socket` or `--rex`, and the `ssh` settings of a Rex address.
+    #[command(flatten)]
+    address: AddressArgs,
 }
 
 /// The commands of `scratch`.
@@ -1081,7 +1181,8 @@ struct ScratchStart {
 enum BenchCommand {
     /// Run one scenario and print JSON Lines: one record per sample and one summary per series. A short summary
     /// for a person goes to standard error.
-    Run(BenchRun),
+    // Boxed: the arguments of a run (with the address of a backend) are much larger than those of `compare`.
+    Run(Box<BenchRun>),
     /// Put the summaries of two runs side by side. Refuses when the two were not measured the same way.
     Compare(BenchCompare),
 }
@@ -1132,6 +1233,10 @@ struct BenchRun {
     /// Agree to run on a backend that is already running (`--socket` or `--rex`): the run adds and removes a terminal.
     #[arg(long)]
     allow_attach: bool,
+
+    /// A backend that is already running, to measure instead of a scratch one (needs `--allow-attach`).
+    #[command(flatten)]
+    address: AddressArgs,
 
     /// How the run reaches a scratch backend: straight on its socket, or through one forward made by the system `ssh`
     /// to a scratch server on this computer (every scenario then runs with the forward in the way; `reconnect` is
@@ -1202,11 +1307,11 @@ enum Opened {
 
 /// Opens the source the command line names.
 ///
-/// * `cli` - the parsed command line.
+/// * `ctx` - the parsed command line.
 ///
 /// Returns the opened source, or the error from reading the file or connecting.
-fn open(cli: &Cli) -> Result<Opened, Error> {
-    let (source, ssh) = cli.source()?;
+fn open(ctx: &Ctx) -> Result<Opened, Error> {
+    let (source, ssh) = ctx.source()?;
     match source {
         Source::Fixture(path) => {
             let text = std::fs::read_to_string(&path).map_err(|e| {
@@ -1350,20 +1455,36 @@ fn watch_live(
 /// Returns the exit status of a command that worked (0, or 4 for a wait that ran out of time), or an error from the
 /// backend, or an I/O error text wrapped as a transport error.
 fn run(cli: &Cli, out: &mut impl Write, is_terminal: bool) -> Result<u8, Error> {
-    // The probe is not a view of a backend: it runs inside a terminal and talks to the benchmark.
-    if let Command::Probe(args) = &cli.command {
-        return run_probe(args).map(|()| 0);
+    match &cli.command {
+        // The probe is not a view of a backend: it runs inside a terminal and talks to the benchmark.
+        Command::Probe(args) => run_probe(args).map(|()| 0),
+        Command::Bench { command } => run_bench(cli, command, out, is_terminal).map(|()| 0),
+        Command::Use(args) => run_use(cli, args, out, is_terminal).map(|()| 0),
+        Command::Scratch { command } => run_scratch(cli, command, out, is_terminal).map(|()| 0),
+        Command::Version => run_version(cli, out, is_terminal).map(|()| 0),
+        Command::Shell(shell) => {
+            let ctx = Ctx {
+                json: cli.json,
+                redact: cli.redact,
+                source: &shell.source,
+                command: &shell.command,
+            };
+            run_shell(&ctx, out, is_terminal)
+        }
     }
-    if let Command::Bench { command } = &cli.command {
-        return run_bench(cli, command, out, is_terminal).map(|()| 0);
-    }
-    if let Command::Use(args) = &cli.command {
-        return run_use(cli, args, out, is_terminal).map(|()| 0);
-    }
-    if let Command::Scratch { command } = &cli.command {
-        return run_scratch(cli, command, out, is_terminal).map(|()| 0);
-    }
-    if let Some((mut request, force)) = cli.command.request() {
+}
+
+/// Runs a command of `shell` and writes its output.
+///
+/// * `ctx` - what the command line says: the way to print, the backend and the command.
+/// * `out` - where to write.
+/// * `is_terminal` - whether `out` is a terminal; decides between a table and JSON.
+///
+/// Returns the exit status of a command that worked (0, or 4 for a wait that ran out of time), or an error from the
+/// backend, or an I/O error text wrapped as a transport error.
+// TEST:cli_terminals[a_request_becomes_a_command]
+fn run_shell(ctx: &Ctx, out: &mut impl Write, is_terminal: bool) -> Result<u8, Error> {
+    if let Some((mut request, force)) = ctx.command.request() {
         // The input is read before any connection is made, so a slow pipe does not hold a backend open, and a too
         // long one is refused before anything is sent.
         match &mut request {
@@ -1406,10 +1527,10 @@ fn run(cli: &Cli, out: &mut impl Write, is_terminal: bool) -> Result<u8, Error> 
             }
             _ => {}
         }
-        return run_terminal(cli, &request, force, out, is_terminal);
+        return run_terminal(ctx, &request, force, out, is_terminal);
     }
-    let opened = open(cli)?;
-    let result = show(cli, &opened, out, is_terminal);
+    let opened = open(ctx)?;
+    let result = show(ctx, &opened, out, is_terminal);
     if let Opened::Live(live) = &opened {
         live.close();
     }
@@ -1418,22 +1539,22 @@ fn run(cli: &Cli, out: &mut impl Write, is_terminal: bool) -> Result<u8, Error> 
 
 /// Runs a command that shows a source.
 ///
-/// * `cli` - the parsed command line.
+/// * `ctx` - what the command line says (the way to print and the command).
 /// * `opened` - the opened source.
 /// * `out` - where to write.
 /// * `is_terminal` - whether `out` is a terminal; decides between a table and JSON.
-fn show(cli: &Cli, opened: &Opened, out: &mut impl Write, is_terminal: bool) -> Result<(), Error> {
-    let json = cli.json || !is_terminal;
+fn show(ctx: &Ctx, opened: &Opened, out: &mut impl Write, is_terminal: bool) -> Result<(), Error> {
+    let json = ctx.json || !is_terminal;
     let io_err = |e: io::Error| {
         Error::new(
             ErrorKind::Transport,
             format!("cannot write output: {}", e.kind()),
         )
     };
-    match &cli.command {
-        Command::Info => {
+    match &ctx.command {
+        ShellCommand::Info => {
             let mut info = opened.info()?;
-            if cli.redact {
+            if ctx.redact {
                 // Machine-scoped capabilities name machine ids, which redaction replaces.
                 info = opened.world()?.redacted().backend;
             }
@@ -1447,19 +1568,25 @@ fn show(cli: &Cli, opened: &Opened, out: &mut impl Write, is_terminal: bool) -> 
                         "commands".to_owned(),
                         commands.iter().map(|c| c.as_str()).collect(),
                     );
+                    // A running backend is set against the version the library was tested with; the made-up
+                    // version of sample data is not (`commands` is only there for a running one).
+                    if let Some(tested) = render::tested_value(&info) {
+                        map.insert("tested".to_owned(), tested);
+                    }
                 }
                 write_json(out, &value, is_terminal).map_err(io_err)
             } else {
                 let mut text = render::info_table(&info);
                 if let Some(commands) = &commands {
+                    text.push_str(&render::tested_line(&info));
                     text.push_str(&render::commands_line(commands));
                 }
                 write!(out, "{text}").map_err(io_err)
             }
         }
-        Command::World => {
+        ShellCommand::World => {
             let mut world = opened.world()?;
-            if cli.redact {
+            if ctx.redact {
                 world = world.redacted();
             }
             if json {
@@ -1468,12 +1595,12 @@ fn show(cli: &Cli, opened: &Opened, out: &mut impl Write, is_terminal: bool) -> 
                 write!(out, "{}", render::world_table(&world)).map_err(io_err)
             }
         }
-        Command::Watch { count } => match opened {
-            Opened::Live(live) => watch_live(live.as_ref(), *count, cli.redact, out),
+        ShellCommand::Watch { count } => match opened {
+            Opened::Live(live) => watch_live(live.as_ref(), *count, ctx.redact, out),
             // A world that is data never changes: it is printed once, the same line a watch would print first.
             Opened::Data(_) => {
                 let mut world = opened.world()?;
-                if cli.redact {
+                if ctx.redact {
                     world = world.redacted();
                 }
                 write_json(out, &world, false).map_err(io_err)
@@ -1563,7 +1690,7 @@ fn read_local_file(path: &str, limit: usize) -> Result<Vec<u8>, Error> {
 
 /// Runs a terminal command on the chosen backend and writes its envelope (or, on a terminal, the plain answer).
 ///
-/// * `cli` - the parsed command line.
+/// * `ctx` - the parsed command line.
 /// * `request` - what to do.
 /// * `force` - allow a change to a terminal this tool did not make.
 /// * `out` - where to write.
@@ -1575,7 +1702,7 @@ fn read_local_file(path: &str, limit: usize) -> Result<Vec<u8>, Error> {
 // TEST:cli_terminals[a_terminal_command_with_no_backend_is_refused]
 // TEST:live_terminals[every_command_runs_through_the_tool_on_both_backends]
 fn run_terminal(
-    cli: &Cli,
+    ctx: &Ctx,
     request: &term::Request,
     force: bool,
     out: &mut impl Write,
@@ -1583,13 +1710,13 @@ fn run_terminal(
 ) -> Result<u8, Error> {
     // What a terminal shows cannot be made safe to share by replacing names, so a request to do so is refused before
     // anything is read.
-    if cli.redact && matches!(request, term::Request::Read { .. }) {
+    if ctx.redact && matches!(request, term::Request::Read { .. }) {
         return Err(source_error(
             "the text of a terminal cannot be redacted; leave --redact out",
         ));
     }
     // The same goes for the lines of a file and the value of a document: they are the person's own words.
-    if cli.redact
+    if ctx.redact
         && matches!(
             request,
             term::Request::FileRead { .. }
@@ -1602,7 +1729,7 @@ fn run_terminal(
         ));
     }
     // The path a put, an edit or a write gives back is a folder of the person's machine.
-    if cli.redact
+    if ctx.redact
         && matches!(
             request,
             term::Request::Put { .. }
@@ -1615,7 +1742,7 @@ fn run_terminal(
         ));
     }
     // What a program wrote is the person's own too.
-    if cli.redact && matches!(request, term::Request::Exec { .. }) {
+    if ctx.redact && matches!(request, term::Request::Exec { .. }) {
         return Err(source_error(
             "what a program writes cannot be redacted; leave --redact out",
         ));
@@ -1624,8 +1751,8 @@ fn run_terminal(
     if let term::Request::FileEdit { old, new, .. } = request {
         term::check_edit_pairs(old, new)?;
     }
-    let chosen = cli
-        .saved_choice(cli.named_source()?)?
+    let chosen = ctx
+        .saved_choice(ctx.named_source()?)?
         .ok_or_else(term::no_backend)?;
     let terminals = live::open(&chosen.source, &chosen.ssh)?;
     let dir = saved::config_dir()?;
@@ -1634,7 +1761,7 @@ fn run_terminal(
     for warning in &done.warnings {
         eprintln!("warning: {warning}");
     }
-    if cli.redact {
+    if ctx.redact {
         // Only the lists of terminals carry names and addresses of the person's own; the saved name is theirs too.
         done.envelope.backend.connection = None;
         if let Ok(reply) = &mut done.envelope.outcome {
@@ -1664,13 +1791,13 @@ fn run_terminal(
             }
         }
     }
-    let json = cli.json || !is_terminal;
+    let json = ctx.json || !is_terminal;
     match &done.envelope.outcome {
         Ok(reply) => {
             if json {
                 write_json(out, &done.envelope, is_terminal).map_err(write_error)?;
             } else if let Reply::Exec(outcome) = reply {
-                // The streams go where a shell would send them, so `dgr exec ... | next` and `2>file` work.
+                // The streams go where a shell would send them, so `dgr shell exec ... | next` and `2>file` work.
                 render::write_exec(outcome, out, &mut io::stderr()).map_err(write_error)?;
             } else {
                 write!(out, "{}", render::reply_table(reply)).map_err(write_error)?;
@@ -1688,8 +1815,8 @@ fn run_terminal(
 
 /// Runs `use`: saves, selects, forgets or lists the saved connections, then shows how they stand.
 ///
-/// * `cli` - the parsed command line (`--socket`, `--rex` and the `ssh` flags name the address to save).
-/// * `args` - the arguments of `use`.
+/// * `cli` - the parsed command line (the way to print).
+/// * `args` - the arguments of `use` (`--socket`, `--rex` and the `ssh` flags name the address to save).
 /// * `out` - where to write.
 /// * `is_terminal` - whether `out` is a terminal; decides between a table and JSON.
 ///
@@ -1702,12 +1829,8 @@ fn run_use(
     out: &mut impl Write,
     is_terminal: bool,
 ) -> Result<(), Error> {
-    if cli.stub.is_some() || cli.fixture.is_some() {
-        return Err(source_error(
-            "a saved connection is a running backend: use --socket or --rex",
-        ));
-    }
-    let address = cli.socket.is_some() || cli.rex.is_some();
+    // `use` has no --stub or --fixture of its own, so the only addresses it can be given are a socket and a Rex.
+    let address = args.address.socket.is_some() || args.address.rex.is_some();
     let dir = saved::config_dir()?;
     let mut saved = Saved::load(&dir)?;
     let name = args.name.as_deref();
@@ -1719,9 +1842,9 @@ fn run_use(
         }
         (Some(name), true, false, false) => {
             let connection = SavedConnection::from_flags(
-                cli.socket.as_ref(),
-                cli.rex.as_deref(),
-                &cli.ssh(),
+                args.address.socket.as_ref(),
+                args.address.rex.as_deref(),
+                &args.address.ssh(),
                 args.write,
             )?;
             saved.save(name, connection)?;
@@ -1758,7 +1881,7 @@ fn run_use(
 
 /// Runs a `scratch` command.
 ///
-/// * `cli` - the parsed command line (a source flag makes no sense here and is refused).
+/// * `cli` - the parsed command line (the way to print).
 /// * `command` - the scratch command.
 /// * `out` - where to write.
 /// * `is_terminal` - whether `out` is a terminal; decides between a table and JSON.
@@ -1774,11 +1897,6 @@ fn run_scratch(
     is_terminal: bool,
 ) -> Result<(), Error> {
     use dogr_shell_cli::scratch;
-    if cli.socket.is_some() || cli.rex.is_some() || cli.stub.is_some() || cli.fixture.is_some() {
-        return Err(source_error(
-            "scratch makes its own backend: it takes no --socket, --rex, --stub or --fixture",
-        ));
-    }
     let human = is_terminal && !cli.json;
     match command {
         ScratchCommand::Start(args) => {
@@ -1846,6 +1964,23 @@ fn run_scratch(
     ))
 }
 
+/// Runs `version`: the version of the tool and the library, and the backend versions they were tested with.
+///
+/// * `cli` - the parsed command line (the way to print).
+/// * `out` - where to write.
+/// * `is_terminal` - whether `out` is a terminal; decides between a table and JSON.
+///
+/// Returns an error only when the output cannot be written. It contacts no backend.
+// TEST:cli[version_prints_the_tool_the_library_and_the_tested_backends]
+fn run_version(cli: &Cli, out: &mut impl Write, is_terminal: bool) -> Result<(), Error> {
+    let tool = env!("CARGO_PKG_VERSION");
+    if cli.json || !is_terminal {
+        write_json(out, &render::version_value(tool), false).map_err(write_error)
+    } else {
+        write!(out, "{}", render::version_table(tool)).map_err(write_error)
+    }
+}
+
 /// Runs a `bench` command.
 ///
 /// * `cli` - the parsed command line.
@@ -1885,8 +2020,8 @@ fn run_bench(
                 plan.panes = args.panes.clone();
             }
             let target = Target {
-                named: cli.named_source()?,
-                ssh: cli.ssh(),
+                named: args.address.named()?,
+                ssh: args.address.ssh(),
                 backend: args.backend,
                 hc: args.hc.clone(),
                 rex_program: args.rex_program.clone(),
@@ -1942,12 +2077,45 @@ fn run_bench(
     }
 }
 
+/// The command word a person typed outside `shell` that `shell` has, such as `ls` in `dgr ls`.
+///
+/// * `error` - what the parser said about a command line it could not follow.
+///
+/// Returns the word when the error is an unknown first word that names a command of `shell`; `None` for every other
+/// error, so the tip appears only where it helps.
+// TEST:cli[a_backend_command_outside_shell_gets_a_tip]
+fn backend_word(error: &clap::Error) -> Option<String> {
+    use clap::CommandFactory;
+    use clap::error::{ContextKind, ContextValue, ErrorKind as ClapKind};
+    if error.kind() != ClapKind::InvalidSubcommand {
+        return None;
+    }
+    let Some(ContextValue::String(word)) = error.get(ContextKind::InvalidSubcommand) else {
+        return None;
+    };
+    let root = Cli::command();
+    let shell = root.find_subcommand("shell")?;
+    shell.find_subcommand(word)?;
+    Some(word.clone())
+}
+
 /// Entry point: parses the command line, runs the command and turns an error into an exit status: 2 when the command
 /// line cannot be followed (the person must change it), 3 when the backend cannot do what was asked, 1 for everything
 /// else (see [`term::exit_code`]). A wait that ran out of time worked and has the status 4
 /// (see [`term::reply_status`]).
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let _ = error.print();
+            if let Some(word) = backend_word(&error) {
+                eprintln!(
+                    "tip: commands that talk to a backend go behind `shell`: dgr shell {word} ..."
+                );
+            }
+            return ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2));
+        }
+    };
     let stdout = io::stdout();
     let is_terminal = stdout.is_terminal();
     let mut out = stdout.lock();

@@ -2,10 +2,12 @@
 
 use std::process::{Command, Output};
 
+mod common;
+
 /// Runs the tool with arguments and returns what it did.
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_dgr"))
-        .args(args)
+        .args(common::behind_shell(args))
         // An empty configuration folder: the saved connections of whoever runs the tests must not change the result.
         .env(
             "DGR_CONFIG_DIR",
@@ -35,8 +37,10 @@ fn json(output: &Output) -> serde_json::Value {
 /// `info` prints the backend information as one JSON object.
 #[test]
 fn info_prints_backend_info() {
-    let value = json(&run(&["info"]));
+    let value = json(&run(&["info", "--stub", "herdr"]));
     assert_eq!(value["kind"], "herdr");
+    // Sample data is not a running backend: no commands and no comparison with a tested version.
+    assert!(value.get("tested").is_none() && value.get("commands").is_none());
     assert!(value["capabilities"].as_array().unwrap().len() > 5);
     let rex = json(&run(&["info", "--stub", "rex"]));
     assert_eq!(rex["kind"], "rex");
@@ -46,14 +50,103 @@ fn info_prints_backend_info() {
 /// `world` prints the world and `--redact` hides the personal texts.
 #[test]
 fn world_prints_world_and_redacts() {
-    let plain = json(&run(&["world"]));
+    let plain = json(&run(&["world", "--stub", "herdr"]));
     assert_eq!(plain["schema"], "dogr-shell.world/1");
     assert_eq!(plain["machines"][0]["name"], "studio");
-    let redacted = run(&["world", "--redact"]);
+    let redacted = run(&["world", "--stub", "herdr", "--redact"]);
     let value = json(&redacted);
     assert_eq!(value["machines"][0]["name"], "machine-1");
     let text = String::from_utf8(redacted.stdout).unwrap();
     assert!(!text.contains("studio") && !text.contains("example.invalid"));
+}
+
+/// With no source named, the saved connection or `DGR_BACKEND` the command is an error: sample data has to be asked for,
+/// so a person never reads made-up terminals as their own. The message says how to name a backend and where the sample
+/// data is.
+// TEST:cli[a_command_with_no_source_is_refused]
+#[test]
+fn a_command_with_no_source_is_refused() {
+    for command in ["info", "world", "ls"] {
+        let output = run(&[command]);
+        assert_eq!(output.status.code(), Some(2), "{command}");
+        assert!(output.stdout.is_empty(), "{command}");
+        let text = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(text.contains("no backend chosen"), "{text}");
+        assert!(text.contains("--stub"), "{text}");
+        assert!(text.contains("DGR_BACKEND"), "{text}");
+    }
+}
+
+/// `version` needs no backend and no configuration: it prints the tool, the library and what each backend was tested
+/// with, as JSON when piped. It stands outside `shell`.
+// TEST:cli[version_prints_the_tool_the_library_and_the_tested_backends]
+#[test]
+fn version_prints_the_tool_the_library_and_the_tested_backends() {
+    let value = json(&run(&["version"]));
+    assert_eq!(value["tool"]["name"], "dgr");
+    assert_eq!(value["tool"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(value["library"]["name"], "dogr-shell");
+    let tested = value["tested"].as_array().unwrap();
+    let kinds: Vec<_> = tested.iter().map(|entry| entry["kind"].clone()).collect();
+    assert_eq!(kinds, ["herdr", "rex"]);
+    assert_eq!(tested[0]["generation"], 1);
+    assert_eq!(tested[1]["revision"], 31);
+    assert!(tested.iter().all(|entry| entry["version"].is_string()));
+    // `--version` is the short form of the tool's own number.
+    let short = Command::new(env!("CARGO_BIN_EXE_dgr"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&short.stdout).starts_with("dgr "));
+}
+
+/// A backend command typed without `shell` is refused by the parser (status 2), and the error says where it went: the
+/// tip is printed for a word that `shell` has, and for no other word.
+// TEST:cli[a_backend_command_outside_shell_gets_a_tip]
+#[test]
+fn a_backend_command_outside_shell_gets_a_tip() {
+    let typed = |word: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_dgr"))
+            .arg(word)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{word}");
+        assert!(output.stdout.is_empty(), "{word}");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    for word in ["ls", "run", "info", "machine"] {
+        let text = typed(word);
+        assert!(text.contains(&format!("dgr shell {word}")), "{text}");
+    }
+    let text = typed("nonsense");
+    assert!(text.contains("unrecognized subcommand"), "{text}");
+    assert!(!text.contains("tip:"), "{text}");
+}
+
+/// Options of the program stay valid before `shell`; the source options belong to `shell` and are not accepted at the
+/// top, and the tool's own commands do not take a source of a backend they never talk to.
+// TEST:cli[source_options_belong_to_shell]
+#[test]
+fn source_options_belong_to_shell() {
+    let at_top = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dgr"))
+            .args(args)
+            .env(
+                "DGR_CONFIG_DIR",
+                concat!(env!("CARGO_TARGET_TMPDIR"), "/cli-empty-config"),
+            )
+            .output()
+            .unwrap()
+    };
+    // A source option is not an option of the program: it is typed after `shell`.
+    let output = at_top(&["--stub", "herdr", "shell", "info"]);
+    assert_eq!(output.status.code(), Some(2));
+    // `--json` and `--redact` are the program's own and may stand first.
+    let output = at_top(&["--json", "shell", "info", "--stub", "herdr"]);
+    assert!(output.status.success());
+    // The address options also stand after the command, as before.
+    let output = at_top(&["shell", "info", "--stub", "herdr"]);
+    assert!(output.status.success());
 }
 
 /// A world file written by `world` can be read back with `--fixture`.

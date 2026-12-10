@@ -16,6 +16,8 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod common;
+
 /// A program that stays when it is told to stop (it ignores the stop key and waits).
 const STAYS: &str = "trap '' INT; while :; do sleep 1; done";
 
@@ -31,7 +33,7 @@ fn config(name: &str) -> PathBuf {
 /// that the person who runs the test named.
 fn run(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_dgr"))
-        .args(args)
+        .args(common::behind_shell(args))
         .env("DGR_CONFIG_DIR", dir)
         .env_remove("DGR_BACKEND")
         .output()

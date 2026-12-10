@@ -218,10 +218,10 @@ pub fn started_table(started: &Started) -> String {
     );
     match &started.connection {
         Some(connection) => text.push_str(&format!(
-            "  saved as `{connection}` (current, changes allowed): `dgr ls`, `dgr run`, ...\n"
+            "  saved as `{connection}` (current, changes allowed): `dgr shell ls`, `dgr shell run`, ...\n"
         )),
         None => text.push_str(&format!(
-            "  use it    dgr {flag} {} ls\n",
+            "  use it    dgr shell {flag} {} ls\n",
             kept.socket.display()
         )),
     }
@@ -329,7 +329,7 @@ mod tests {
             connection: None,
         };
         let text = started_table(&started);
-        assert!(text.contains("dgr --socket /tmp/dgr-s7-hc/state/x.sock ls"));
+        assert!(text.contains("dgr shell --socket /tmp/dgr-s7-hc/state/x.sock ls"));
         assert!(text.contains("dgr scratch stop s7-hc"));
         assert_eq!(started_value(&started)["connection"], Value::Null);
 

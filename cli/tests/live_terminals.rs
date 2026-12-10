@@ -15,6 +15,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod common;
+
 use dogr_shell_cli::instance::{HC_VARIABLE, REX_VARIABLE, Scratch, resolve_program};
 use dogr_shell_cli::source::{RexAddress, Source};
 
@@ -93,12 +95,16 @@ impl Rig {
     /// * `flagged` - whether to add the flag that names the instance.
     fn go(&self, config: &Path, backend: Option<&str>, args: &[&str], flagged: bool) -> Answer {
         let mut command = Command::new(env!("CARGO_BIN_EXE_dgr"));
-        // The flag goes first: after `--` everything is the program that `run` starts.
+        // The flag goes first: after `--` everything is the program that `run` starts. The whole line goes behind
+        // `shell`, except a command of the tool's own such as `use`.
+        let mut line: Vec<&str> = Vec::new();
+        let (flag, path) = (self.flag(), self.path());
         if flagged {
-            command.arg(self.flag()).arg(self.path());
+            line.extend([flag, path.as_str()]);
         }
+        line.extend(args);
         command
-            .args(args)
+            .args(common::behind_shell(&line))
             .env("DGR_CONFIG_DIR", config)
             // The tool must not depend on the caller's environment.
             .env_remove("HC_SESSION")
@@ -122,10 +128,11 @@ impl Rig {
     fn cmd_with_input(&self, args: &[&str], input: &[u8]) -> Answer {
         use std::io::Write;
         use std::process::Stdio;
+        let path = self.path();
+        let mut line = vec![self.flag(), path.as_str()];
+        line.extend(args);
         let mut child = Command::new(env!("CARGO_BIN_EXE_dgr"))
-            .arg(self.flag())
-            .arg(self.path())
-            .args(args)
+            .args(common::behind_shell(&line))
             .env("DGR_CONFIG_DIR", &self.config)
             .env_remove("HC_SESSION")
             .env_remove("HC_SOCKET")

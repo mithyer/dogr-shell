@@ -135,7 +135,7 @@ pub fn check_edit_pairs(old: &[String], new: &[String]) -> Result<(), Error> {
 // TEST:term[a_terminal_command_with_no_backend_is_refused]
 pub fn no_backend() -> Error {
     invalid(format!(
-        "no backend chosen: use --socket or --rex, set {}, or save one with `dgr use <name> --socket|--rex <address>`",
+        "no backend chosen: use --socket or --rex (sample data is --stub or --fixture), set {}, or save one with `dgr use <name> --socket|--rex <address>`",
         saved::BACKEND_VARIABLE
     ))
 }
