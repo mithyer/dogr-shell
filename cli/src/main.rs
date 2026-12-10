@@ -214,6 +214,30 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Put a file beside a terminal, on the terminal's own machine, for its program to read (a picture, a patch).
+    /// It lands in a folder of its own that goes away with the terminal, a taken name gets a suffix, and nothing is
+    /// typed into the terminal. Prints the path to use. At most 8 MiB.
+    Put {
+        /// The terminal: an address from `ls`.
+        terminal: String,
+        /// The file on this computer.
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with = "stdin",
+            required_unless_present = "stdin"
+        )]
+        file: Option<String>,
+        /// Read the content from the standard input instead (it needs `--name`).
+        #[arg(long, requires = "name")]
+        stdin: bool,
+        /// The name the file gets there, without a folder; the file's own name when `--file` is given.
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Change a terminal that this tool did not make.
+        #[arg(long)]
+        force: bool,
+    },
     /// Press keys in a terminal, for example `ctrl+c` or `up enter`.
     Keys {
         /// The terminal: an address from `ls`.
@@ -356,6 +380,23 @@ impl Command {
                 R::Label {
                     terminal: one(terminal),
                     labels: labels.clone(),
+                },
+                *force,
+            ),
+            Command::Put {
+                terminal,
+                file,
+                stdin,
+                name,
+                force,
+            } => (
+                R::Put {
+                    terminal: one(terminal),
+                    file: file.clone(),
+                    stdin: *stdin,
+                    name: name.clone(),
+                    // `run` reads the file or the standard input before the connection.
+                    input: Vec::new(),
                 },
                 *force,
             ),
@@ -1211,6 +1252,26 @@ fn run(cli: &Cli, out: &mut impl Write, is_terminal: bool) -> Result<u8, Error> 
             term::Request::DocSet {
                 stdin: true, input, ..
             } => *input = read_input(&mut io::stdin().lock(), DOCUMENT_MAX_INPUT)?,
+            // A file comes from a path or from the pipe; the name defaults to the file's own.
+            term::Request::Put {
+                file,
+                stdin,
+                name,
+                input,
+                ..
+            } => {
+                if let Some(path) = file {
+                    *input = read_local_file(path, FILE_MAX_INPUT)?;
+                    if name.is_none() {
+                        *name = std::path::Path::new(path.as_str())
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(str::to_owned);
+                    }
+                } else if *stdin {
+                    *input = read_input(&mut io::stdin().lock(), FILE_MAX_INPUT)?;
+                }
+            }
             _ => {}
         }
         return run_terminal(cli, &request, force, out, is_terminal);
@@ -1302,7 +1363,11 @@ fn write_error(e: io::Error) -> Error {
 /// The most a document read from the standard input may be, in bytes: the core's own limit for a document.
 const DOCUMENT_MAX_INPUT: usize = 1 << 20;
 
-/// Reads the standard input that `exec --stdin` sends to a program or `doc set --stdin` takes as a value.
+/// The most a file for `put` may be, in bytes: the core's own limit for one put.
+const FILE_MAX_INPUT: usize = 8 << 20;
+
+/// Reads the standard input that `exec --stdin` sends to a program, `doc set --stdin` takes as a value or `put
+/// --stdin` saves as a file.
 ///
 /// * `reader` - where the bytes come from.
 /// * `limit` - the most bytes the command accepts.
@@ -1311,25 +1376,57 @@ const DOCUMENT_MAX_INPUT: usize = 1 << 20;
 /// too, so that a huge pipe is not read to its end), or when the input cannot be read.
 // TEST:cli_terminals[exec_reads_its_input_up_to_the_limit, doc_set_reads_its_value_up_to_the_limit]
 fn read_input(reader: &mut dyn io::Read, limit: usize) -> Result<Vec<u8>, Error> {
+    read_bounded(reader, limit, "the standard input")
+}
+
+/// Reads at most `limit` bytes, and refuses more.
+///
+/// * `reader` - where the bytes come from.
+/// * `limit` - the most bytes the command accepts.
+/// * `what` - what is read, for the messages ("the standard input", "the file").
+///
+/// Returns the bytes; `Err` (exit status 2) for more than `limit`, and a transport error when reading fails.
+fn read_bounded(reader: &mut dyn io::Read, limit: usize, what: &str) -> Result<Vec<u8>, Error> {
     use io::Read;
     let mut bytes = Vec::new();
     // One byte more than the limit is enough to know that it is exceeded.
     reader
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| {
-            Error::new(
-                ErrorKind::Transport,
-                format!("cannot read the standard input: {e}"),
-            )
-        })?;
+        .map_err(|e| Error::new(ErrorKind::Transport, format!("cannot read {what}: {e}")))?;
     if bytes.len() > limit {
         return Err(source_error(&format!(
-            "the standard input is longer than {} MiB; send less, or put the data in a file on the machine",
+            "{what} is longer than {} MiB; send less, or put the data in a file on the machine",
             limit >> 20
         )));
     }
     Ok(bytes)
+}
+
+/// Reads a file of this computer for `put --file`.
+///
+/// * `path` - the file.
+/// * `limit` - the most bytes the command accepts.
+///
+/// Returns the bytes; `Err` (exit status 2) for a path that is not a regular file (a folder or a pipe: use `--stdin`
+/// for a pipe), a file over the limit (said before it is read), or a file that cannot be read.
+// TEST:cli_terminals[put_reads_a_file_up_to_the_limit]
+fn read_local_file(path: &str, limit: usize) -> Result<Vec<u8>, Error> {
+    let cannot = |e: io::Error| source_error(&format!("cannot read {path}: {e}"));
+    let meta = std::fs::metadata(path).map_err(cannot)?;
+    if !meta.is_file() {
+        return Err(source_error(&format!(
+            "{path} is not a regular file; for a pipe, use --stdin"
+        )));
+    }
+    if meta.len() > limit as u64 {
+        return Err(source_error(&format!(
+            "{path} is {} bytes; at most {limit} (8 MiB) can be put at once",
+            meta.len()
+        )));
+    }
+    let mut file = std::fs::File::open(path).map_err(cannot)?;
+    read_bounded(&mut file, limit, "the file")
 }
 
 /// Runs a terminal command on the chosen backend and writes its envelope (or, on a terminal, the plain answer).
@@ -1370,6 +1467,12 @@ fn run_terminal(
     {
         return Err(source_error(
             "the text of a file or a document cannot be redacted; leave --redact out",
+        ));
+    }
+    // The path a put gives back is a folder of the person's machine.
+    if cli.redact && matches!(request, term::Request::Put { .. }) {
+        return Err(source_error(
+            "the path of a saved file cannot be redacted; leave --redact out",
         ));
     }
     // What a program wrote is the person's own too.

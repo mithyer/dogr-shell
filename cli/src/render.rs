@@ -380,6 +380,8 @@ pub fn reply_table(reply: &Reply) -> String {
         Reply::DocGet(document) => document_text(document),
         // The value is what the person just wrote; the new version is the news, and the next write must name it.
         Reply::DocSet(document) => format!("version {}\n", document.version),
+        // The path is the news: it is what a person pastes into the terminal's program.
+        Reply::Put(saved) => format!("{}\n", saved.path),
         // The output of the program as text, without a newline added: the person's program decides its own ending.
         // (The tool itself writes the exact bytes, see `write_exec` in the binary.)
         Reply::Exec(outcome) => outcome.stdout.clone(),

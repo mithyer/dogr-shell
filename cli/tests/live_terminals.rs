@@ -217,7 +217,7 @@ fn walk(kind: &str, name: &str) {
     // Both have a machine list (herdr-core's machines, Rex's host list); only herdr-core has file reads, documents and
     // programs run beside its terminals.
     assert!(commands.contains(&"machine_ls"), "{commands:?}");
-    for name in ["file_read", "doc_get", "doc_set", "exec"] {
+    for name in ["file_read", "doc_get", "doc_set", "exec", "put"] {
         assert_eq!(commands.contains(&name), labels, "{name}: {commands:?}");
     }
 
@@ -529,6 +529,80 @@ fn walk(kind: &str, name: &str) {
         assert_eq!(rig.cmd(&["exec"]).code, 2);
         assert_eq!(rig.cmd(&["exec", "--line", "true", "--", "true"]).code, 2);
         assert_eq!(rig.cmd(&["--redact", "exec", "--", "true"]).code, 2);
+
+        // `put` saves a file beside the terminal, on the terminal's own machine, and answers with its path.
+        let picture = rig.config.join("shot.bin");
+        let bytes: Vec<u8> = (0..=255u8).collect();
+        std::fs::write(&picture, &bytes).unwrap();
+        let put = rig.cmd(&["put", &address, "--file", picture.to_str().unwrap()]);
+        let saved = put.ok(kind, "put")["result"].clone();
+        assert_eq!(saved["bytes"], 256, "{saved}");
+        let saved_path = saved["path"].as_str().expect("a path").to_owned();
+        assert!(saved_path.ends_with("shot.bin"), "{saved_path}");
+        assert_eq!(std::fs::read(&saved_path).unwrap(), bytes);
+        // The same name again lands beside the first one under another name, and the first stays as it was.
+        let again = rig.cmd(&["put", &address, "--file", picture.to_str().unwrap()]);
+        let second = again.ok(kind, "put")["result"]["path"]
+            .as_str()
+            .expect("a path")
+            .to_owned();
+        assert_ne!(second, saved_path);
+        assert_eq!(std::fs::read(&saved_path).unwrap(), bytes);
+        // From the pipe, with a name of its own; the text form (on a terminal) is the path alone, which the JSON
+        // form's `result.path` also is.
+        let piped = rig.cmd_with_input(
+            &["put", &address, "--stdin", "--name", "piped.txt"],
+            b"from the pipe",
+        );
+        let piped_path = piped.ok(kind, "put")["result"]["path"]
+            .as_str()
+            .expect("a path")
+            .to_owned();
+        assert_eq!(std::fs::read(&piped_path).unwrap(), b"from the pipe");
+        // Nothing was typed into the terminal: its screen never shows the file's name.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let screen = rig.cmd(&["read", &address]);
+        let shown = screen.ok(kind, "read")["result"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(!shown.contains("piped.txt"), "{shown}");
+        // The empty file is a file too.
+        let empty = rig.cmd_with_input(&["put", &address, "--stdin", "--name", "empty"], b"");
+        let empty_path = empty.ok(kind, "put")["result"]["path"]
+            .as_str()
+            .expect("a path")
+            .to_owned();
+        assert!(std::fs::read(&empty_path).unwrap().is_empty());
+        // A name with a folder in it is the person's to change, before anything is sent.
+        let refused = rig.cmd_with_input(&["put", &address, "--stdin", "--name", "a/b"], b"x");
+        assert_eq!(refused.code, 2, "{}", refused.stderr);
+        // A person who did not make the terminal is refused, and `--force` allows it.
+        let refused = rig.go(
+            &stranger,
+            None,
+            &["put", &address, "--file", picture.to_str().unwrap()],
+            true,
+        );
+        assert_eq!(refused.code, 2, "{}", refused.stderr);
+        assert!(refused.stderr.contains("--force"), "{}", refused.stderr);
+        rig.go(
+            &stranger,
+            None,
+            &[
+                "put",
+                &address,
+                "--file",
+                picture.to_str().unwrap(),
+                "--force",
+            ],
+            true,
+        )
+        .ok(kind, "put");
+        assert_eq!(
+            rig.cmd(&["--redact", "put", &address, "--file", "x"]).code,
+            2
+        );
     } else {
         let machines = rig.go(&stranger, None, &["machine", "ls"], true);
         let list = machines.ok(kind, "machine_ls")["result"].clone();
@@ -548,6 +622,7 @@ fn walk(kind: &str, name: &str) {
             &["doc", "get", "notes"],
             &["doc", "set", "notes", "--version", "0", "--value", "1"],
             &["exec", "--", "true"],
+            &["put", &address, "--file", path],
         ] {
             rig.go(&stranger, None, args, true).failed(3, "unsupported");
         }

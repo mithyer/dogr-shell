@@ -349,6 +349,132 @@ fn doc_set_reads_its_value_up_to_the_limit() {
     );
 }
 
+/// The path a put gives back cannot be redacted, and the refusal comes before anything connects.
+// TEST:cli_terminals[put_refuses_redaction]
+#[test]
+fn put_refuses_redaction() {
+    let dir = config("redact-put");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, b"x").unwrap();
+    let output = run(
+        &dir,
+        &[
+            "--redact",
+            "put",
+            "herdr:t1",
+            "--file",
+            file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("cannot be redacted"));
+    assert!(output.stdout.is_empty());
+}
+
+/// A put needs exactly one place for the content, and a name when the content comes from the pipe; the command line
+/// refuses the rest before anything connects.
+// TEST:cli_terminals[put_needs_one_source_and_a_name_for_stdin]
+#[test]
+fn put_needs_one_source_and_a_name_for_stdin() {
+    let dir = config("put-usage");
+    for args in [
+        // No content at all.
+        &["put", "herdr:t1"][..],
+        // Two places for the content.
+        &[
+            "put", "herdr:t1", "--file", "a.txt", "--stdin", "--name", "a",
+        ][..],
+        // The pipe has no name of its own.
+        &["put", "herdr:t1", "--stdin"][..],
+    ] {
+        let output = run(&dir, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+}
+
+/// A file for `put --file` is held to the core's 8 MiB before any connection (said from its size, without reading it),
+/// a folder or a missing file is refused with its own words, and exactly 8 MiB passes this check and then meets the
+/// missing backend, which has its own message.
+// TEST:cli_terminals[put_reads_a_file_up_to_the_limit]
+#[test]
+fn put_reads_a_file_up_to_the_limit() {
+    let dir = config("put-file");
+    let limit = 8 << 20;
+    let put = |path: &Path| run(&dir, &["put", "herdr:t1", "--file", path.to_str().unwrap()]);
+
+    let long = dir.join("long.bin");
+    std::fs::write(&long, vec![0u8; limit + 1]).unwrap();
+    let output = put(&long);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("at most"), "{}", stderr(&output));
+
+    let output = put(&dir);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("not a regular file"),
+        "{}",
+        stderr(&output)
+    );
+
+    let output = put(&dir.join("missing.bin"));
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("cannot read"),
+        "{}",
+        stderr(&output)
+    );
+
+    let exact = dir.join("exact.bin");
+    std::fs::write(&exact, vec![0u8; limit]).unwrap();
+    let output = put(&exact);
+    assert_eq!(output.status.code(), Some(2));
+    let text = stderr(&output);
+    assert!(
+        text.contains("--socket") && !text.contains("8 MiB"),
+        "{text}"
+    );
+}
+
+/// The content that `put --stdin` reads is held to 8 MiB before any connection.
+// TEST:cli_terminals[put_reads_stdin_up_to_the_limit]
+#[test]
+fn put_reads_stdin_up_to_the_limit() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let dir = config("put-stdin");
+    let limit = 8 << 20;
+    let with_input = |size: usize| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_dgr"))
+            .args(["put", "herdr:t1", "--stdin", "--name", "a.bin"])
+            .env("DGR_CONFIG_DIR", &dir)
+            .env_remove("DGR_BACKEND")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the tool starts");
+        let mut input = child.stdin.take().unwrap();
+        // Written from a thread: the tool may stop reading, and a full pipe must not hold this test.
+        let writer = std::thread::spawn(move || {
+            let _ = input.write_all(&vec![b'x'; size]);
+        });
+        let output = child.wait_with_output().expect("the tool ends");
+        let _ = writer.join();
+        output
+    };
+    let long = with_input(limit + 1);
+    assert_eq!(long.status.code(), Some(2));
+    assert!(
+        stderr(&long).contains("longer than 8 MiB"),
+        "{}",
+        stderr(&long)
+    );
+    let exact = with_input(limit);
+    assert_eq!(exact.status.code(), Some(2));
+    assert!(stderr(&exact).contains("--socket"), "{}", stderr(&exact));
+}
+
 /// A connection is saved, listed, made current, given write permission and forgotten.
 // TEST:cli_terminals[a_connection_is_saved_selected_and_forgotten]
 #[test]

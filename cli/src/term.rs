@@ -176,6 +176,19 @@ pub enum Request {
         /// Press Enter after it.
         submit: bool,
     },
+    /// Put a file beside a terminal.
+    Put {
+        /// The terminal, as typed.
+        terminal: String,
+        /// The file on this computer, when its content is to be read from there.
+        file: Option<String>,
+        /// Whether the content is to be read from this tool's standard input.
+        stdin: bool,
+        /// The name the file gets; the caller fills it from `file` when it was not typed.
+        name: Option<String>,
+        /// The content; the caller reads it from `file` or the standard input before the connection is made.
+        input: Vec<u8>,
+    },
     /// Press keys.
     Keys {
         /// The terminal, as typed.
@@ -570,6 +583,18 @@ impl Request {
                 text: text.clone(),
                 submit: *submit,
             },
+            Request::Put {
+                terminal,
+                name,
+                input,
+                ..
+            } => {
+                let name = name
+                    .clone()
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| invalid("name the file with --name"))?;
+                Command::put(one(terminal)?, name, input)
+            }
             Request::Keys { terminal, keys } => {
                 if keys.is_empty() {
                     return Err(invalid("name at least one key, for example ctrl+c"));
@@ -768,6 +793,7 @@ fn targets(command: &Command) -> Vec<&Terminal> {
         | Command::Send { terminal, .. }
         | Command::Keys { terminal, .. }
         | Command::Interrupt { terminal }
+        | Command::Put { terminal, .. }
         | Command::Read { terminal, .. }
         | Command::Wait { terminal, .. } => vec![terminal],
         _ => Vec::new(),
@@ -909,6 +935,7 @@ pub fn run(
         Request::Label { .. } => CommandName::Label,
         Request::Keep { .. } => CommandName::Keep,
         Request::Send { .. } => CommandName::Send,
+        Request::Put { .. } => CommandName::Put,
         Request::Keys { .. } => CommandName::Keys,
         Request::Interrupt { .. } => CommandName::Interrupt,
         Request::Read { .. } => CommandName::Read,
@@ -1827,6 +1854,43 @@ mod tests {
         // Reading a terminal that is not ours is fine.
         let get = Command::Get { terminal };
         assert!(allow(&elsewhere, None, &get, false, &made).is_ok());
+    }
+
+    /// A put goes to a terminal this tool made, like a send; `--force` lets it reach another one.
+    // TEST:term[a_put_needs_a_terminal_this_tool_made]
+    #[test]
+    fn a_put_needs_a_terminal_this_tool_made() {
+        let chosen = chosen(true);
+        let terminal = parse("s/b").unwrap();
+        let put = Command::put(terminal.clone(), "a.png", b"x");
+        let mut made = Made::default();
+        let error = allow(&chosen, None, &put, false, &made).unwrap_err();
+        assert_eq!(exit_code(&error), 2);
+        assert!(error.message.contains("--force"), "{error}");
+        assert!(allow(&chosen, None, &put, true, &made).is_ok());
+        made.record(&chosen.key, &terminal.to_string(), 1);
+        assert!(allow(&chosen, None, &put, false, &made).is_ok());
+    }
+
+    /// A put request carries the name and the bytes the caller read, and is refused without a name.
+    // TEST:term[a_put_request_becomes_a_command]
+    #[test]
+    fn a_put_request_becomes_a_command() {
+        let request = |name: Option<&str>| Request::Put {
+            terminal: "s/b".into(),
+            file: None,
+            stdin: true,
+            name: name.map(str::to_owned),
+            input: vec![1, 2, 3],
+        };
+        assert_eq!(
+            request(Some("a.bin")).to_command(&parse).unwrap(),
+            Command::put(parse("s/b").unwrap(), "a.bin", &[1, 2, 3])
+        );
+        for name in [None, Some("")] {
+            let error = request(name).to_command(&parse).unwrap_err();
+            assert_eq!(exit_code(&error), 2, "{name:?}");
+        }
     }
 
     /// A change of the arrangement names several terminals, and every one of them must be ours; a terminal that is
