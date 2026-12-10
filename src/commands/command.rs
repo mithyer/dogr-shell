@@ -12,12 +12,14 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 
+use crate::base64;
 use crate::error::Error;
 use crate::live::{StartOptions, Terminal};
 use crate::model::{BackendKind, Pane, Redactor};
-use crate::services::{Document, FileText, MACHINE_DIAL_TIMEOUT, ReadFile};
+use crate::services::{Document, FILE_WRITE_TIMEOUT, FileText, MACHINE_DIAL_TIMEOUT, ReadFile};
 
 use super::exec::{ExecJob, ExecOutcome};
+use super::file::FileSaved;
 use super::key::Key;
 use super::layout::{LayoutAction, LayoutResult};
 use super::machine::{MachineAdd, MachineEntry};
@@ -77,11 +79,13 @@ pub enum CommandName {
     DocGet,
     /// Write a named document of a machine if nobody wrote it since it was read (herdr-core only).
     DocSet,
+    /// Put a file beside a terminal, on the terminal's own machine (herdr-core only).
+    Put,
 }
 
 impl CommandName {
     /// Every command, in the order the documentation lists them.
-    pub const ALL: [CommandName; 22] = [
+    pub const ALL: [CommandName; 23] = [
         CommandName::Ls,
         CommandName::Get,
         CommandName::Run,
@@ -104,6 +108,7 @@ impl CommandName {
         CommandName::FileRead,
         CommandName::DocGet,
         CommandName::DocSet,
+        CommandName::Put,
     ];
 
     /// The name as written in JSON and on the command line.
@@ -131,6 +136,7 @@ impl CommandName {
             CommandName::FileRead => "file_read",
             CommandName::DocGet => "doc_get",
             CommandName::DocSet => "doc_set",
+            CommandName::Put => "put",
         }
     }
 
@@ -306,6 +312,16 @@ pub enum Command {
         /// The new value: any JSON except `null` (a `null` would delete the document, which is not a command).
         value: Value,
     },
+    /// Put a file beside a terminal: it lands in a folder of its own on the terminal's machine, which goes away with
+    /// the terminal, and nothing is typed into the terminal.
+    Put {
+        /// The terminal; the file goes to its machine.
+        terminal: Terminal,
+        /// The file's name, without a folder; a taken name gets a suffix.
+        name: String,
+        /// The content as base64, at most 8 MiB of bytes.
+        data_base64: String,
+    },
 }
 
 /// The default of [`Command::Send::submit`].
@@ -314,6 +330,24 @@ fn yes() -> bool {
 }
 
 impl Command {
+    /// A `put` request for some bytes: the content is written as base64, as the JSON form wants it.
+    ///
+    /// # Parameters
+    /// - `terminal`: the terminal whose machine gets the file.
+    /// - `name`: the file's name, without a folder.
+    /// - `bytes`: the content.
+    ///
+    /// # Returns
+    /// The request. Nothing is checked here: the name and the size are checked when it is run.
+    // TEST:commands_model[a_put_request_carries_its_bytes_as_base64]
+    pub fn put(terminal: Terminal, name: impl Into<String>, bytes: &[u8]) -> Command {
+        Command::Put {
+            terminal,
+            name: name.into(),
+            data_base64: base64::encode(bytes),
+        }
+    }
+
     /// How long a call of this command may wait for the backend, when that is longer than the usual step.
     ///
     /// A program may run for minutes and a machine may need a login, so the caller's usual short deadline would cut
@@ -328,6 +362,7 @@ impl Command {
             Command::MachineAdd { .. } | Command::MachineConnect { .. } => {
                 Some(MACHINE_DIAL_TIMEOUT)
             }
+            Command::Put { .. } => Some(FILE_WRITE_TIMEOUT),
             _ => None,
         }
     }
@@ -357,6 +392,7 @@ impl Command {
             Command::FileRead { .. } => CommandName::FileRead,
             Command::DocGet { .. } => CommandName::DocGet,
             Command::DocSet { .. } => CommandName::DocSet,
+            Command::Put { .. } => CommandName::Put,
         }
     }
 }
@@ -470,6 +506,8 @@ pub enum Reply {
     DocGet(Document),
     /// The document as it is after the write: the new version and the value that was written.
     DocSet(Document),
+    /// Where the file landed on the terminal's machine, and how many bytes it holds.
+    Put(FileSaved),
 }
 
 impl Reply {
@@ -498,6 +536,7 @@ impl Reply {
             Reply::FileRead(_) => CommandName::FileRead,
             Reply::DocGet(_) => CommandName::DocGet,
             Reply::DocSet(_) => CommandName::DocSet,
+            Reply::Put(_) => CommandName::Put,
         }
     }
 }

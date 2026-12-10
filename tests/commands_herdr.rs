@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use common::{FakeCore, connect, std_hello};
 use dogr_shell::commands::{
-    Command, CommandName, ExecJob, Key, LayoutAction, MachineAdd, ReadKind, ReadScope, Reply,
-    Terminals, WaitReason, WaitSpec,
+    Command, CommandName, ExecJob, FileSaved, Key, LayoutAction, MachineAdd, ReadKind, ReadScope,
+    Reply, Terminals, WaitReason, WaitSpec,
 };
 use dogr_shell::herdr::HerdrLive;
 use dogr_shell::herdr::frame::{self, kind};
@@ -178,6 +178,11 @@ fn serve(core: &mut FakeCore, hello: Value, calls: &Mutex<Vec<(String, Value)>>)
                     "truncated": false, "timed_out": false, "ms": 4}),
             },
             "terminal.run" => json!({"address": "t9"}),
+            // The path is made from the name, so a test can tell what was asked from what came back.
+            "terminal.put" => json!({
+                "path": format!("/tmp/dogr/{}", params["name"].as_str().unwrap_or("")),
+                "bytes": 0,
+            }),
             "terminal.send" => json!({"turn": 1, "started": true}),
             "terminal.keys" => json!({"turn": 2}),
             "terminal.interrupt" => json!({"outcome": "stopped", "key": "ctrl+c"}),
@@ -816,6 +821,84 @@ fn a_core_without_file_read_is_unsupported_for_it_alone() {
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported);
     assert!(rig.of("file.read").is_empty());
+}
+
+/// A file is put beside a terminal as base64 in the core's own call, and the path that comes back is the answer. What
+/// cannot work is refused before anything is sent: damaged base64, a name with a folder, too many bytes, a Rex terminal.
+// TEST:commands_herdr[a_file_is_put_beside_a_terminal]
+#[test]
+fn a_file_is_put_beside_a_terminal() {
+    let (rig, live) = start(hello(&[]));
+    assert!(live.supports(CommandName::Put));
+    let t = t1(&live);
+    let put = |name: &str, data_base64: &str| Command::Put {
+        terminal: t.clone(),
+        name: name.into(),
+        data_base64: data_base64.into(),
+    };
+    // The six bytes 0, 1, 2, 3, 250, 251.
+    let Reply::Put(saved) = live.execute(&put("shot.png", "AAECA/r7"), quick()).unwrap() else {
+        panic!("not a saved file")
+    };
+    assert_eq!(
+        saved,
+        FileSaved {
+            path: "/tmp/dogr/shot.png".into(),
+            bytes: 6
+        }
+    );
+    assert_eq!(
+        rig.of("terminal.put"),
+        [json!({"terminal": "t1", "name": "shot.png", "data": "AAECA/r7"})]
+    );
+
+    // An empty file is allowed.
+    let Reply::Put(empty) = live.execute(&put("empty", ""), quick()).unwrap() else {
+        panic!("not a saved file")
+    };
+    assert_eq!(empty.bytes, 0);
+    assert_eq!(rig.of("terminal.put").len(), 2);
+
+    // Each of these is refused before the core is asked.
+    for (what, command) in [
+        ("damaged base64", put("a.png", "not base64!")),
+        ("no name", put("", "AAEC")),
+        ("a folder in the name", put("a/b.png", "AAEC")),
+    ] {
+        let error = live.execute(&command, quick()).unwrap_err();
+        assert_eq!(error.action, Some(ActionRequired::InvalidInput), "{what}");
+    }
+    let too_big = vec![0u8; (8 << 20) + 1];
+    let error = live.put(&t, "big.bin", &too_big, quick()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::LimitExceeded);
+    let rex = Terminal::Rex {
+        session: "session:1".into(),
+        block: "block:1".into(),
+    };
+    let error = live.put(&rex, "x", &[1], quick()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert_eq!(rig.of("terminal.put").len(), 2, "a refusal sent a call");
+}
+
+/// A core without `terminal.put` is unsupported for that command alone, and nothing is sent for it.
+// TEST:commands_herdr[a_core_without_put_is_unsupported_for_it_alone]
+#[test]
+fn a_core_without_put_is_unsupported_for_it_alone() {
+    let (rig, live) = start(hello(&["terminal.put"]));
+    assert!(!live.supports(CommandName::Put));
+    assert!(live.supports(CommandName::Send));
+    let error = live
+        .execute(
+            &Command::Put {
+                terminal: t1(&live),
+                name: "x".into(),
+                data_base64: "AAEC".into(),
+            },
+            quick(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(rig.of("terminal.put").is_empty());
 }
 
 /// A text address becomes the core's own address; another backend's address is refused.

@@ -284,6 +284,10 @@ pub const EXEC_SLACK: Duration = Duration::from_secs(3);
 /// a slow link takes a while.
 pub const MACHINE_DIAL_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// How long a call that sends a file (`terminal.put`, `file.write`, `file.edit`) may take: up to 8 MiB goes over the
+/// link in one request, and a slow ssh link needs more than the usual short step.
+pub const FILE_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
 impl ExecRequest {
     /// A request for a program with the default limit, no input, no extra environment and the machine's home.
     ///

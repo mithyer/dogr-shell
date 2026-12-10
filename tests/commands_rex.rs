@@ -622,8 +622,8 @@ fn the_host_list_is_the_machine_list() {
     assert!(entries[2].endpoints.is_empty());
 }
 
-/// Rex has no file reads, no documents (D34) and no programs run beside its terminals (D38): the commands say so, and
-/// nothing about them goes on the wire.
+/// Rex has no file reads, no documents (D34), no programs run beside its terminals (D38) and no file puts (D40): the
+/// commands say so, and nothing about them goes on the wire.
 // TEST:commands_rex[files_and_documents_are_unsupported]
 #[test]
 fn files_and_documents_are_unsupported() {
@@ -633,6 +633,7 @@ fn files_and_documents_are_unsupported() {
         CommandName::DocGet,
         CommandName::DocSet,
         CommandName::Exec,
+        CommandName::Put,
     ] {
         assert!(!live.supports(command), "{command}");
     }
@@ -663,6 +664,11 @@ fn files_and_documents_are_unsupported() {
             name: "notes".into(),
             version: 0,
             value: serde_json::json!({"a": 1}),
+        },
+        Command::Put {
+            terminal: terminal(&live),
+            name: "shot.png".into(),
+            data_base64: "AAEC".into(),
         },
     ];
     let before = fake.requests.lock().unwrap().len();

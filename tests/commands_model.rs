@@ -8,14 +8,14 @@ use std::time::Duration;
 
 use dogr_shell::commands::{
     BackendRef, Command, CommandName, DEFAULT_WAIT_MS, ENVELOPE_SCHEMA, Envelope, ExecJob,
-    ExecOutcome, Key, LayoutAction, LayoutPlacement, LayoutResult, LayoutSide, MachineAdd,
-    MachineEntry, ReadKind, ReadOutput, ReadScope, Reply, TerminalEntry, WaitOutcome, WaitReason,
-    WaitSpec, find_machine,
+    ExecOutcome, FileSaved, Key, LayoutAction, LayoutPlacement, LayoutResult, LayoutSide,
+    MachineAdd, MachineEntry, ReadKind, ReadOutput, ReadScope, Reply, TerminalEntry, WaitOutcome,
+    WaitReason, WaitSpec, find_machine,
 };
 use dogr_shell::live::{StartOptions, Terminal};
 use dogr_shell::{
     Activity, ActivityState, Axis, BackendKind, ConnectionId, Document, EXEC_DEFAULT_TIMEOUT,
-    EXEC_SLACK, Error, ErrorKind, ExecProgram, ExecReply, FileText, LinkState,
+    EXEC_SLACK, Error, ErrorKind, ExecProgram, ExecReply, FILE_WRITE_TIMEOUT, FileText, LinkState,
     MACHINE_DIAL_TIMEOUT, MachineId, Origin, Pane, PaneId, ReadFile, Route, RouteKind,
     ScopedMachineId, SizeOwner,
 };
@@ -157,6 +157,12 @@ fn every_command() -> Vec<Command> {
             version: 3,
             value: json!({"a": [1, 2]}),
         },
+        Command::Put {
+            terminal: terminal(),
+            name: "shot.png".into(),
+            // The bytes 0x89 0x50 0x4e 0x47 as base64.
+            data_base64: "iVBORw==".into(),
+        },
     ]
 }
 
@@ -215,6 +221,10 @@ fn reply_to(command: &Command) -> Reply {
         Command::DocSet { .. } => Reply::DocSet(Document {
             version: 4,
             value: json!({"a": [1, 2]}),
+        }),
+        Command::Put { .. } => Reply::Put(FileSaved {
+            path: "/home/u/.local/share/herdr/put/t1/shot.png".into(),
+            bytes: 4,
         }),
         _ => unreachable!("a new command needs an example here"),
     }
@@ -375,7 +385,8 @@ fn every_command_has_a_name_and_one_variant_each() {
             "exec",
             "file_read",
             "doc_get",
-            "doc_set"
+            "doc_set",
+            "put"
         ]
     );
     for command in &commands {
@@ -405,7 +416,8 @@ fn every_command_has_a_name_and_one_variant_each() {
             "machine_connect",
             "machine_rename",
             "exec",
-            "doc_set"
+            "doc_set",
+            "put"
         ]
     );
 }
@@ -1101,10 +1113,30 @@ fn a_command_that_waits_longer_says_so() {
         let expected = match command.name() {
             CommandName::Exec => continue,
             CommandName::MachineAdd | CommandName::MachineConnect => Some(MACHINE_DIAL_TIMEOUT),
+            CommandName::Put => Some(FILE_WRITE_TIMEOUT),
             _ => None,
         };
         assert_eq!(command.deadline(), expected, "{}", command.name().as_str());
     }
+}
+
+/// A put request written by the constructor carries its bytes as base64, which is the JSON form a script writes too.
+// TEST:commands_model[a_put_request_carries_its_bytes_as_base64]
+#[test]
+fn a_put_request_carries_its_bytes_as_base64() {
+    let put = Command::put(terminal(), "shot.png", &[0x89, 0x50, 0x4e, 0x47]);
+    assert_eq!(
+        serde_json::to_value(&put).unwrap(),
+        json!({
+            "command": "put",
+            "terminal": serde_json::to_value(terminal()).unwrap(),
+            "name": "shot.png",
+            "data_base64": "iVBORw=="
+        })
+    );
+    // The empty file is allowed and has an empty content.
+    let empty = Command::put(terminal(), "empty", &[]);
+    assert_eq!(serde_json::to_value(&empty).unwrap()["data_base64"], "");
 }
 
 /// A terminal has a JSON form that a script can pass back and a short text form for a command line.

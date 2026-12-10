@@ -54,8 +54,8 @@ pub use limits::{LimitKind, Limits};
 pub use model::*;
 pub use services::{
     AddMachine, Document, Documents, EXEC_DEFAULT_TIMEOUT, EXEC_MAX_INPUT, EXEC_SLACK, ExecProgram,
-    ExecReply, ExecRequest, FileAccess, FileText, FileTransfer, MACHINE_DIAL_TIMEOUT, MachineAdmin,
-    MachineExec, ReadFile, RunOptions, TerminalAdmin,
+    ExecReply, ExecRequest, FILE_WRITE_TIMEOUT, FileAccess, FileText, FileTransfer,
+    MACHINE_DIAL_TIMEOUT, MachineAdmin, MachineExec, ReadFile, RunOptions, TerminalAdmin,
 };
 pub use stream::{
     AckMode, AttachMode, AttachOptions, AttachmentCounters, AutomaticOutcome, ColorScheme,

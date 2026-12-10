@@ -165,6 +165,7 @@ fn every_command_works_on_a_real_server() {
             CommandName::FileRead,
             CommandName::DocGet,
             CommandName::DocSet,
+            CommandName::Put,
         ] {
             assert!(!live.supports(command), "{command}");
         }

@@ -10,6 +10,7 @@
 
 mod command;
 mod exec;
+mod file;
 mod key;
 mod layout;
 mod machine;
@@ -28,6 +29,7 @@ pub use command::{
     BackendRef, Command, CommandName, ENVELOPE_SCHEMA, Envelope, Reply, TerminalEntry,
 };
 pub use exec::{ExecJob, ExecOutcome};
+pub use file::FileSaved;
 pub use key::{Key, KeyCode};
 pub use layout::{LayoutAction, LayoutPlacement, LayoutResult, LayoutSide};
 pub use machine::{MachineAdd, MachineEntry, find as find_machine};
@@ -504,6 +506,36 @@ pub trait Terminals: Live {
         Err(self.unsupported("documents"))
     }
 
+    /// Puts a file beside a terminal, on the terminal's own machine, for its program to read; nothing is typed.
+    ///
+    /// The file lands in a folder of its own that the backend removes with the terminal, and a taken name gets a
+    /// suffix, so the returned path is the one to use.
+    ///
+    /// # Parameters
+    /// - `terminal`: the terminal; the file goes to its machine.
+    /// - `name`: the file's name, without a folder.
+    /// - `bytes`: the content, at most 8 MiB.
+    /// - `call`: deadline and cancellation; the call changes something.
+    ///
+    /// # Returns
+    /// The path as the terminal's machine sees it, and the number of bytes.
+    ///
+    /// # Errors
+    /// `Protocol` with `ActionRequired::InvalidInput` for an empty name or a name with a folder (nothing is sent);
+    /// `LimitExceeded` for content over the limit (nothing is sent); `NotFound` for a terminal that is not there;
+    /// `Unsupported` for a backend or a terminal of the other kind; `Transport`, `Timeout`, `OutcomeUnknown`.
+    // TEST:commands_herdr[a_file_is_put_beside_a_terminal]
+    fn put(
+        &self,
+        terminal: &Terminal,
+        name: &str,
+        bytes: &[u8],
+        call: CallOptions,
+    ) -> Result<FileSaved, Error> {
+        let _ = (terminal, name, bytes, call);
+        Err(self.unsupported("file puts"))
+    }
+
     /// The error of a command this backend does not have, in one place so every default says it the same way.
     ///
     /// * `what` - what the backend lacks, as a noun phrase.
@@ -601,6 +633,15 @@ pub trait Terminals: Live {
                 version,
                 value,
             } => Reply::DocSet(self.document_set(on.as_deref(), name, *version, value, call)?),
+            Command::Put {
+                terminal,
+                name,
+                data_base64,
+            } => {
+                // The content is decoded here, before the backend is asked, so damaged base64 reaches no one.
+                let bytes = file::decode_bytes(data_base64)?;
+                Reply::Put(self.put(terminal, name, &bytes, call)?)
+            }
         })
     }
 }

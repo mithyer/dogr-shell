@@ -7,16 +7,17 @@ use serde_json::{Value, json};
 
 use crate::cancel::CallOptions;
 use crate::commands::{
-    CommandName, ExecJob, ExecOutcome, Key, MachineAdd, MachineEntry, ReadKind, ReadOutput,
-    ReadScope, TerminalEntry, Terminals, WaitOutcome, WaitReason, WaitSpec, find_machine,
-    first_world, foreign,
+    CommandName, ExecJob, ExecOutcome, FileSaved, Key, MachineAdd, MachineEntry, ReadKind,
+    ReadOutput, ReadScope, TerminalEntry, Terminals, WaitOutcome, WaitReason, WaitSpec,
+    find_machine, first_world, foreign,
 };
 use crate::error::Error;
 use crate::error::ErrorKind;
 use crate::live::Terminal;
 use crate::model::{ActivityState, BackendInfo, MachineId, PaneId, ScopedMachineId};
 use crate::services::{
-    AddMachine, Document, Documents, FileAccess, FileText, MachineAdmin, MachineExec, ReadFile,
+    AddMachine, Document, Documents, FILE_WRITE_TIMEOUT, FileAccess, FileText, FileTransfer,
+    MachineAdmin, MachineExec, ReadFile,
 };
 
 use super::mapping::activity_state;
@@ -150,6 +151,7 @@ impl Terminals for HerdrLive {
             CommandName::FileRead => "file.read",
             CommandName::DocGet => "doc.get",
             CommandName::DocSet => "doc.set",
+            CommandName::Put => "terminal.put",
         };
         self.connection().has_method(method)
     }
@@ -271,6 +273,29 @@ impl Terminals for HerdrLive {
         let machine = self.machine_named(on)?;
         self.connection()
             .compare_set(&machine, name, version, value, call)
+    }
+
+    // TEST:commands_herdr[a_file_is_put_beside_a_terminal]
+    fn put(
+        &self,
+        terminal: &Terminal,
+        name: &str,
+        bytes: &[u8],
+        call: CallOptions,
+    ) -> Result<FileSaved, Error> {
+        let pane = self.pane(terminal)?;
+        // The library checks the name and the size before it sends; the reply has the path, and the count is the
+        // bytes that were given, which is what the core wrote.
+        let path = self.connection().put_file(
+            pane,
+            name,
+            bytes,
+            with_default(call, FILE_WRITE_TIMEOUT),
+        )?;
+        Ok(FileSaved {
+            path,
+            bytes: bytes.len() as u64,
+        })
     }
 
     // TEST:commands_herdr[a_terminal_address_is_read_from_text]

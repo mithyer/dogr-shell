@@ -448,6 +448,84 @@ fn machines_files_and_documents_work_on_a_real_core() {
     assert_eq!(core.shutdown(), Vec::<u32>::new(), "processes left behind");
 }
 
+/// A file is put beside a real terminal: the bytes land on disk exactly as sent (a byte that is not text included), a
+/// second file of the same name gets another path, and the folder goes away with the terminal.
+// TEST:commands_herdr_live[a_file_is_put_beside_a_real_terminal]
+#[test]
+#[ignore = "needs herdr-core: set DOGR_SHELL_HC"]
+fn a_file_is_put_beside_a_real_terminal() {
+    let core = IsolatedCore::start();
+    {
+        let live = open(&core);
+        let terminal = shell(&live, false);
+        let bytes: Vec<u8> = vec![0, 1, 2, 3, 250, 251, 255, b'\n'];
+        let put = |name: &str, bytes: &[u8]| {
+            live.put(&terminal, name, bytes, call())
+                .expect("put a file")
+        };
+        let first = put("shot.png", &bytes);
+        assert_eq!(first.bytes, bytes.len() as u64);
+        assert!(first.path.ends_with("shot.png"), "{}", first.path);
+        // The core is on this machine, so the path is a path here.
+        assert_eq!(std::fs::read(&first.path).expect("read it back"), bytes);
+        // The same name again: the first file stays, the second has a path of its own.
+        let second = put("shot.png", b"two");
+        assert_ne!(second.path, first.path);
+        assert_eq!(std::fs::read(&first.path).unwrap(), bytes);
+        assert_eq!(std::fs::read(&second.path).unwrap(), b"two");
+        // Through `execute`, as the command line sends it.
+        let Reply::Put(third) = live
+            .execute(
+                &Command::Put {
+                    terminal: terminal.clone(),
+                    name: "empty".into(),
+                    data_base64: String::new(),
+                },
+                call(),
+            )
+            .unwrap()
+        else {
+            panic!("not a saved file")
+        };
+        assert_eq!(third.bytes, 0);
+        assert_eq!(std::fs::read(&third.path).unwrap(), Vec::<u8>::new());
+        // A terminal the core does not have is not found, and nothing is written.
+        let missing = live.terminal("t404").unwrap();
+        let error = live.put(&missing, "x", b"x", call()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound, "{error}");
+        // The core removes the folder when it removes the terminal (`rm`, which needs the program to have ended).
+        live.execute(
+            &Command::Kill {
+                terminal: terminal.clone(),
+            },
+            call(),
+        )
+        .expect("kill");
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end
+            && live
+                .execute(
+                    &Command::Rm {
+                        terminal: terminal.clone(),
+                    },
+                    call(),
+                )
+                .is_err()
+        {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        while std::path::Path::new(&first.path).exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            !std::path::Path::new(&first.path).exists(),
+            "the file outlived its terminal"
+        );
+        live.close();
+    }
+    assert_eq!(core.shutdown(), Vec::<u32>::new(), "processes left behind");
+}
+
 /// A program is run on a real core: its output, folder, variables and input arrive as sent, a failing program is an
 /// answer with its code and its error text, bytes that are not text are kept, a program that runs past its limit is
 /// ended and says so, and a program the machine cannot start and a machine nobody has are refused by the core.
