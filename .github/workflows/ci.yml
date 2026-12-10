@@ -1,0 +1,84 @@
+# Checks for every push to main and every pull request (design.md, section 3.1 and D49).
+#
+# What it runs: format, clippy with warnings as errors, the tests that need no backend program, the documentation build
+# (broken links fail it), and the library in each feature set. It never starts herdr-core, Rex or `sshd`: the live
+# tests are `#[ignore]` and need programs that a runner does not have (README, "Development").
+#
+# The Rust version is not set here: `rust-toolchain.toml` is the one place that names it, and `rustup` installs it.
+# No third-party action is used except the official checkout, so nothing else can change what runs.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push to the same branch makes the older run pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# The jobs only read the repository.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Rustdoc warnings (broken links in the public documentation) are errors, as they are in the local check.
+  RUSTDOCFLAGS: -D warnings
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # One system failing must not hide the result of the other.
+      fail-fast: false
+      matrix:
+        # macOS is where Dogr Desktop runs today; Linux is the other Unix the library claims to support
+        # (the transport code is `cfg(unix)`). Windows is not supported yet (design.md, Q8).
+        os: [macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      # With no argument, `rustup toolchain install` installs what `rust-toolchain.toml` names, components included.
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install --profile minimal
+          cargo --version
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy, warnings are errors
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      # The `#[ignore]` live tests are skipped by default; this is the whole suite that needs no backend program.
+      - name: Tests
+        run: cargo test --locked --workspace
+
+      - name: Documentation
+        run: cargo doc --locked --workspace --no-deps
+
+  # The library must build, pass clippy and pass its tests with each backend alone and with none (milestone M2g).
+  features:
+    name: features (${{ matrix.features }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # An empty list is the library with no backend (types, fixtures and the SSH helpers only).
+        features: ["", "herdr", "rex", "herdr,rex"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install --profile minimal
+
+      # `--lib --tests` and not `--workspace`: the command-line tool needs both backends. The test files that need an
+      # adapter name it in `required-features` (Cargo.toml), so a set without it skips them.
+      - name: Clippy
+        run: cargo clippy --locked --lib --tests --no-default-features --features "${{ matrix.features }}" -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked --lib --tests --no-default-features --features "${{ matrix.features }}"
