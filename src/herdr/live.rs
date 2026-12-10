@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::attachment::Attachment;
 use crate::cancel::CallOptions;
 use crate::error::{Error, ErrorKind};
-use crate::live::{Live, Route, StartOptions, Terminal};
+use crate::live::{Live, Route, StartOptions, StartSupport, Terminal};
 use crate::model::{BackendKind, ConnectionId, Origin, ScopedMachineId, Size};
 use crate::services::{RunOptions, TerminalAdmin};
 use crate::stream::AttachOptions;
@@ -132,6 +132,11 @@ impl Live for HerdrLive {
         Ok(Box::new(Watch::start(&self.connection, config)?))
     }
 
+    fn start_support(&self) -> StartSupport {
+        // herdr-core's `terminal.run` takes every field.
+        StartSupport::ALL
+    }
+
     fn start(&self, options: &StartOptions, call: CallOptions) -> Result<Terminal, Error> {
         let target = options.machine.clone().unwrap_or_else(|| self.host.clone());
         let mut run = RunOptions::shell(target);
@@ -139,6 +144,7 @@ impl Live for HerdrLive {
         run.cwd = options.cwd.clone();
         run.labels = options.labels.clone();
         run.size = options.size;
+        run.env = options.env.clone();
         run.keep = options.keep;
         Ok(Terminal::Herdr(self.connection.run(&run, call)?))
     }

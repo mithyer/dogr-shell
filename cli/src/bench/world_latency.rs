@@ -357,6 +357,10 @@ mod tests {
             }))
         }
 
+        fn start_support(&self) -> dogr_shell::live::StartSupport {
+            dogr_shell::live::StartSupport::ALL
+        }
+
         fn start(&self, _options: &StartOptions, _call: CallOptions) -> Result<Terminal, Error> {
             let n = self.shared.started.fetch_add(1, Ordering::SeqCst);
             let native = format!("t-new-{n}");

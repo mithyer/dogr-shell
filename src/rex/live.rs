@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::attachment::Attachment;
 use crate::cancel::CallOptions;
 use crate::error::{Error, ErrorKind};
-use crate::live::{Live, Route, StartOptions, Terminal};
+use crate::live::{Live, Route, StartOptions, StartSupport, Terminal};
 use crate::model::{BackendKind, ConnectionId, Size};
 use crate::stream::AttachOptions;
 use crate::watch::WorldWatch;
@@ -154,6 +154,11 @@ impl Live for RexLive {
         Ok(Box::new(self.start_watch(epoch)?))
     }
 
+    fn start_support(&self) -> StartSupport {
+        // Rex starts its own shell; the check in `start` refuses every field this lists as `false`.
+        StartSupport::NONE
+    }
+
     fn start(&self, options: &StartOptions, call: CallOptions) -> Result<Terminal, Error> {
         // Nothing is dropped silently: a field Rex cannot apply is an error.
         let own_machine = options
@@ -169,11 +174,12 @@ impl Live for RexLive {
         if !options.argv.is_empty()
             || options.cwd.is_some()
             || !options.labels.is_empty()
+            || !options.env.is_empty()
             || options.keep
         {
             return Err(Error::new(
                 ErrorKind::Unsupported,
-                "Rex starts its own shell: a program, a folder, labels and keep are not supported",
+                "Rex starts its own shell: a program, a folder, labels, an environment and keep are not supported",
             ));
         }
         // A Rex terminal takes its size from the first controller that attaches, so `options.size` is not sent.

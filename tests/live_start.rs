@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use common::connect;
 use dogr_shell::herdr::HerdrLive;
-use dogr_shell::live::{Live, Route, StartOptions, Terminal};
+use dogr_shell::live::{Live, Route, StartOptions, StartSupport, Terminal};
 use dogr_shell::rex::RexLive;
 use dogr_shell::{
     AttachOptions, BackendKind, CallOptions, ConnectionId, ErrorKind, MachineId, PaneId,
@@ -58,6 +58,7 @@ fn a_herdr_terminal_is_started_and_stopped_through_live() {
         assert_eq!(
             params,
             json!({"argv": ["pi"], "cwd": "/w", "labels": {"a": "1"},
+                   "env": {"TERM": "xterm-256color"},
                    "size": {"cols": 100, "rows": 30}, "keep": true})
         );
         core.reply(id, json!({"address": "t1"}));
@@ -79,6 +80,7 @@ fn a_herdr_terminal_is_started_and_stopped_through_live() {
     options.argv = vec!["pi".into()];
     options.cwd = Some("/w".into());
     options.labels = vec![("a".into(), "1".into())];
+    options.env.insert("TERM".into(), "xterm-256color".into());
     options.size = Some(GRID);
     options.keep = true;
     let first = live.start(&options, quick()).unwrap();
@@ -245,6 +247,12 @@ fn a_start_with_a_field_rex_cannot_honor_is_refused() {
     assert_eq!(refuse(&|o| o.keep = true), ErrorKind::Unsupported);
     assert_eq!(
         refuse(&|o| {
+            o.env.insert("TERM".into(), "xterm-256color".into());
+        }),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        refuse(&|o| {
             o.machine = Some(ScopedMachineId::new(
                 ConnectionId::new("other"),
                 MachineId::new("host-1"),
@@ -257,4 +265,24 @@ fn a_start_with_a_field_rex_cannot_honor_is_refused() {
         fake.methods().iter().all(|m| !m.starts_with("session.")),
         "a refused start sends nothing"
     );
+}
+
+/// A backend says which start fields it applies without a call, and the answer matches what its start refuses: the
+/// fields herdr-core takes are all listed, and Rex lists none and refuses each one.
+// TEST:live_start[a_backend_says_which_start_fields_it_applies]
+#[test]
+fn a_backend_says_which_start_fields_it_applies() {
+    let (conn, fake) = open_with(|_, _| Answer::Ok(json!({})), dogr_shell::Limits::default());
+    let rex = RexLive::new(conn, connection_id());
+    assert_eq!(rex.start_support(), StartSupport::NONE);
+    rex.close();
+    drop(fake);
+    let (conn, core) = connect(|core| {
+        core.handshake();
+        core.drain();
+    });
+    let herdr = HerdrLive::with_host(conn, connection_id(), host(), Route::UNIX_SOCKET);
+    assert_eq!(herdr.start_support(), StartSupport::ALL);
+    herdr.close();
+    core.join().unwrap();
 }

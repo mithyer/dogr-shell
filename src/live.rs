@@ -5,6 +5,7 @@
 //! What only one backend has (herdr-core's machines, documents and file puts, Rex's layout) stays on the
 //! backend's own connection type; [`Live`] is deliberately the small part both can do today.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
@@ -107,9 +108,55 @@ pub struct StartOptions {
     /// viewer (Rex) does not use it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<Size>,
+    /// Environment variables that replace the backend's own for this terminal (herdr-core's `env`). Empty keeps the
+    /// backend's environment as it is.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     /// Replace a lost program with a shell in place instead of ending the terminal.
     #[serde(default)]
     pub keep: bool,
+}
+
+/// Which fields of [`StartOptions`] a backend applies, answered without a call, so that a client can leave out what it
+/// only wants as a default (an environment, labels, keep) and show what the person asked for (a program, a folder)
+/// only where it can be honored.
+///
+/// A field that is `false` makes [`Live::start`] fail with `Unsupported` when it is set; the machine and the size
+/// are never listed (a machine of another connection is always refused, and a size is only a hint).
+// TEST:live_start[a_backend_says_which_start_fields_it_applies]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StartSupport {
+    /// `argv`: a program other than the machine's own shell.
+    pub program: bool,
+    /// `cwd`: a working directory.
+    pub folder: bool,
+    /// `labels`.
+    pub labels: bool,
+    /// `env`.
+    pub env: bool,
+    /// `keep`.
+    pub keep: bool,
+}
+
+impl StartSupport {
+    /// Every field is applied (herdr-core).
+    pub const ALL: StartSupport = StartSupport {
+        program: true,
+        folder: true,
+        labels: true,
+        env: true,
+        keep: true,
+    };
+
+    /// No field is applied: the backend starts its own shell and nothing else (Rex).
+    pub const NONE: StartSupport = StartSupport {
+        program: false,
+        folder: false,
+        labels: false,
+        env: false,
+        keep: false,
+    };
 }
 
 /// Writes a list of label pairs as a JSON object and reads it back (a later pair with the same key wins, and the
@@ -154,6 +201,7 @@ impl StartOptions {
             cwd: None,
             labels: Vec::new(),
             size: None,
+            env: BTreeMap::new(),
             keep: false,
         }
     }
@@ -198,6 +246,10 @@ pub trait Live: Send + Sync {
     /// `Unsupported` for a field the backend cannot honor, `NotFound` for an unknown machine, `Transport`,
     /// `Timeout`, `OutcomeUnknown` (the terminal may exist: look at the world before starting another).
     fn start(&self, options: &StartOptions, call: CallOptions) -> Result<Terminal, Error>;
+
+    /// Which fields of [`StartOptions`] [`Live::start`] applies. A field that is not listed makes a start that sets it
+    /// fail with `Unsupported`; no call is made to find out.
+    fn start_support(&self) -> StartSupport;
 
     /// Attaches to a terminal.
     ///

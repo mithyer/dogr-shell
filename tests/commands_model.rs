@@ -54,6 +54,7 @@ fn every_command() -> Vec<Command> {
     options.argv = vec!["pi".into(), "--fast".into()];
     options.cwd = Some("/w".into());
     options.labels = vec![("a".into(), "1".into())];
+    options.env.insert("TERM".into(), "xterm-256color".into());
     options.keep = true;
     vec![
         Command::Ls,
