@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use common::{FakeCore, connect, std_hello};
 use dogr_shell::commands::{
-    Command, CommandName, Key, LayoutAction, ReadKind, ReadScope, Reply, Terminals, WaitReason,
-    WaitSpec,
+    Command, CommandName, Key, LayoutAction, MachineAdd, ReadKind, ReadScope, Reply, Terminals,
+    WaitReason, WaitSpec,
 };
 use dogr_shell::herdr::HerdrLive;
 use dogr_shell::herdr::frame::{self, kind};
@@ -24,7 +24,7 @@ use dogr_shell::live::{Route, StartOptions, Terminal};
 use dogr_shell::{
     ActivityState, CallOptions, ConnectionId, ErrorKind, MachineId, PaneId, ScopedMachineId,
 };
-use dogr_shell::{Origin, ReadFile};
+use dogr_shell::{LinkState, Origin, ReadFile};
 use serde_json::{Value, json};
 
 /// The first channel number the fake core gives to an event stream. Every later subscription gets the next number: a
@@ -140,6 +140,11 @@ fn serve(core: &mut FakeCore, hello: Value, calls: &Mutex<Vec<(String, Value)>>)
             // One added machine, so a list shows the host and one more.
             "machine.list" => json!({"machines": [{"name": "box", "id": "box-id",
                 "target": "me@box", "host": "boxhost", "state": "connected", "version": "1.2.3"}]}),
+            "machine.add" => json!({"name": "new", "id": "new-id", "target": "me@new",
+                "host": "newhost", "state": "connecting"}),
+            "machine.connect" => json!({"name": "box", "id": "box-id", "target": "me@box",
+                "host": "boxhost", "state": "connected", "version": "1.2.3"}),
+            "machine.rm" => json!({"removed": "box"}),
             "doc.get" if params["name"] == "notes" => json!({"value": {"a": 1}, "version": 3}),
             "doc.get" => json!({"value": null, "version": 1}),
             "file.read" => json!({"text": "a\nb\n", "first": 1, "last": 2, "lines": 5}),
@@ -778,4 +783,161 @@ fn a_foreign_or_missing_terminal_is_refused() {
         live.get(&missing, quick()).unwrap_err().kind,
         ErrorKind::NotFound
     );
+}
+
+/// A machine is added by an ssh destination, then connected and removed by the name or the id that `machine ls` shows;
+/// each is one call of the core's own, and the host machine is refused for both of the last two.
+// TEST:commands_herdr[a_machine_is_added_connected_and_removed]
+#[test]
+fn a_machine_is_added_connected_and_removed() {
+    let (rig, live) = start(hello(&[]));
+    assert!(live.supports(CommandName::MachineAdd));
+    assert!(live.supports(CommandName::MachineRm));
+    assert!(live.supports(CommandName::MachineConnect));
+    let run = |command: Command| live.execute(&command, quick()).unwrap();
+
+    // The request reaches the core with only the fields that were set, and the answer is a machine entry.
+    let Reply::MachineAdd(added) = run(Command::MachineAdd {
+        add: MachineAdd {
+            target: Some("me@new".into()),
+            name: Some("new".into()),
+            session: Some("work".into()),
+            temporary: true,
+            ..MachineAdd::default()
+        },
+    }) else {
+        panic!("not an add")
+    };
+    assert_eq!((added.name.as_str(), added.id.as_str()), ("new", "new-id"));
+    assert_eq!(added.origin, Origin::Proxied);
+    assert_eq!(
+        rig.of("machine.add"),
+        [json!({"target": "me@new", "name": "new", "session": "work", "temporary": true})]
+    );
+
+    // The name that `machine ls` shows and the id both find the machine; the core is asked by its name.
+    let Reply::MachineConnect(connected) = run(Command::MachineConnect {
+        machine: "box".into(),
+    }) else {
+        panic!("not a connect")
+    };
+    assert_eq!(connected.link, Some(LinkState::Connected));
+    assert!(matches!(
+        run(Command::MachineRm {
+            machine: "box-id".into()
+        }),
+        Reply::MachineRm
+    ));
+    assert_eq!(rig.of("machine.connect"), [json!({"machine": "box"})]);
+    assert_eq!(rig.of("machine.rm"), [json!({"machine": "box"})]);
+
+    // The core's own machine is not an added one; a machine nobody has is not found. Neither reaches the core.
+    for (text, kind) in [
+        ("fake", ErrorKind::Unsupported),
+        ("nobody", ErrorKind::NotFound),
+    ] {
+        for command in [
+            Command::MachineRm {
+                machine: text.into(),
+            },
+            Command::MachineConnect {
+                machine: text.into(),
+            },
+        ] {
+            let error = live.execute(&command, quick()).unwrap_err();
+            assert_eq!(error.kind, kind, "{text}: {error}");
+        }
+    }
+    assert_eq!(rig.of("machine.rm").len(), 1);
+    assert_eq!(rig.of("machine.connect").len(), 1);
+}
+
+/// A request that gives no way, two ways, an empty text or a field of Rex is refused before the core hears of it, and
+/// each refusal asks the person to change the request.
+// TEST:commands_herdr[a_machine_request_with_a_field_of_the_other_backend_is_refused]
+#[test]
+fn a_machine_request_with_a_field_of_the_other_backend_is_refused() {
+    let (rig, live) = start(hello(&[]));
+    let target = || MachineAdd {
+        target: Some("me@new".into()),
+        ..MachineAdd::default()
+    };
+    for (add, why) in [
+        (MachineAdd::default(), "neither way"),
+        (
+            MachineAdd {
+                via: Some("provider ssh".into()),
+                ..target()
+            },
+            "both ways",
+        ),
+        (
+            MachineAdd {
+                via: Some("provider ssh".into()),
+                target: None,
+                ..MachineAdd::default()
+            },
+            "a command without a name",
+        ),
+        (
+            MachineAdd {
+                endpoints: vec!["studio.example.test".into()],
+                ..target()
+            },
+            "an address of Rex",
+        ),
+        (
+            MachineAdd {
+                target: Some(String::new()),
+                ..MachineAdd::default()
+            },
+            "an empty target",
+        ),
+    ] {
+        let error = live.machine_add(&add, quick()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Protocol, "{why}: {error}");
+        assert_eq!(
+            error.action,
+            Some(dogr_shell::ActionRequired::InvalidInput),
+            "{why}"
+        );
+    }
+    assert!(rig.of("machine.add").is_empty(), "nothing was sent");
+
+    // A command with a name goes through.
+    live.machine_add(
+        &MachineAdd {
+            via: Some("provider ssh".into()),
+            name: Some("sandbox".into()),
+            ..MachineAdd::default()
+        },
+        quick(),
+    )
+    .unwrap();
+    assert_eq!(
+        rig.of("machine.add"),
+        [json!({"via": "provider ssh", "name": "sandbox"})]
+    );
+}
+
+/// A core that does not list `machine.add` is unsupported for the add alone, and nothing is sent.
+// TEST:commands_herdr[a_core_without_machine_add_is_unsupported_for_it_alone]
+#[test]
+fn a_core_without_machine_add_is_unsupported_for_it_alone() {
+    let (rig, live) = start(hello(&["machine.add"]));
+    assert!(!live.supports(CommandName::MachineAdd));
+    assert!(live.supports(CommandName::MachineRm));
+    let error = live
+        .execute(
+            &Command::MachineAdd {
+                add: MachineAdd {
+                    target: Some("me@new".into()),
+                    ..MachineAdd::default()
+                },
+            },
+            quick(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(rig.of("machine.add").is_empty());
 }

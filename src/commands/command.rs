@@ -18,7 +18,7 @@ use crate::services::{Document, FileText, ReadFile};
 
 use super::key::Key;
 use super::layout::{LayoutAction, LayoutResult};
-use super::machine::MachineEntry;
+use super::machine::{MachineAdd, MachineEntry};
 use super::read::{ReadOutput, ReadScope};
 use super::wait::{WaitOutcome, WaitSpec};
 
@@ -57,8 +57,14 @@ pub enum CommandName {
     Wait,
     /// Change how the terminals of a window are arranged (Rex only).
     Layout,
-    /// List the machines a backend reaches (herdr-core only).
+    /// List the machines a backend reaches.
     MachineLs,
+    /// Add a machine to the backend.
+    MachineAdd,
+    /// Remove an added machine; its terminals there keep running.
+    MachineRm,
+    /// Dial an added machine again now (herdr-core only).
+    MachineConnect,
     /// Read lines of a text file on a machine (herdr-core only).
     FileRead,
     /// Read a named document of a machine (herdr-core only).
@@ -67,7 +73,7 @@ pub enum CommandName {
 
 impl CommandName {
     /// Every command, in the order the documentation lists them.
-    pub const ALL: [CommandName; 16] = [
+    pub const ALL: [CommandName; 19] = [
         CommandName::Ls,
         CommandName::Get,
         CommandName::Run,
@@ -82,6 +88,9 @@ impl CommandName {
         CommandName::Wait,
         CommandName::Layout,
         CommandName::MachineLs,
+        CommandName::MachineAdd,
+        CommandName::MachineRm,
+        CommandName::MachineConnect,
         CommandName::FileRead,
         CommandName::DocGet,
     ];
@@ -103,6 +112,9 @@ impl CommandName {
             CommandName::Wait => "wait",
             CommandName::Layout => "layout",
             CommandName::MachineLs => "machine_ls",
+            CommandName::MachineAdd => "machine_add",
+            CommandName::MachineRm => "machine_rm",
+            CommandName::MachineConnect => "machine_connect",
             CommandName::FileRead => "file_read",
             CommandName::DocGet => "doc_get",
         }
@@ -220,6 +232,21 @@ pub enum Command {
     },
     /// List the machines the backend reaches.
     MachineLs,
+    /// Add a machine.
+    MachineAdd {
+        /// How to reach it; which fields count depends on the backend (see [`MachineAdd`]).
+        add: MachineAdd,
+    },
+    /// Remove an added machine.
+    MachineRm {
+        /// The machine: its id or name as `machine_ls` shows it.
+        machine: String,
+    },
+    /// Dial an added machine again now.
+    MachineConnect {
+        /// The machine, as for `MachineRm`.
+        machine: String,
+    },
     /// Read lines of a text file.
     FileRead {
         /// The machine that holds the file: its name or id as `machine_ls` shows it; the backend's own machine when
@@ -262,6 +289,9 @@ impl Command {
             Command::Wait { .. } => CommandName::Wait,
             Command::Layout { .. } => CommandName::Layout,
             Command::MachineLs => CommandName::MachineLs,
+            Command::MachineAdd { .. } => CommandName::MachineAdd,
+            Command::MachineRm { .. } => CommandName::MachineRm,
+            Command::MachineConnect { .. } => CommandName::MachineConnect,
             Command::FileRead { .. } => CommandName::FileRead,
             Command::DocGet { .. } => CommandName::DocGet,
         }
@@ -361,6 +391,12 @@ pub enum Reply {
     Layout(LayoutResult),
     /// The machines.
     MachineLs(Vec<MachineEntry>),
+    /// The machine as the backend saved it.
+    MachineAdd(MachineEntry),
+    /// The machine was removed.
+    MachineRm,
+    /// The machine as it is after the attempt to connect it.
+    MachineConnect(MachineEntry),
     /// The lines of a file.
     FileRead(FileText),
     /// The document and its version.
@@ -385,6 +421,9 @@ impl Reply {
             Reply::Wait(_) => CommandName::Wait,
             Reply::Layout(_) => CommandName::Layout,
             Reply::MachineLs(_) => CommandName::MachineLs,
+            Reply::MachineAdd(_) => CommandName::MachineAdd,
+            Reply::MachineRm => CommandName::MachineRm,
+            Reply::MachineConnect(_) => CommandName::MachineConnect,
             Reply::FileRead(_) => CommandName::FileRead,
             Reply::DocGet(_) => CommandName::DocGet,
         }

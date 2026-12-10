@@ -27,7 +27,7 @@ pub use command::{
 };
 pub use key::{Key, KeyCode};
 pub use layout::{LayoutAction, LayoutPlacement, LayoutResult, LayoutSide};
-pub use machine::MachineEntry;
+pub use machine::{MachineAdd, MachineEntry, find as find_machine};
 pub use read::{ReadKind, ReadOutput, ReadScope};
 pub use wait::{DEFAULT_WAIT_MS, WaitOutcome, WaitReason, WaitSpec};
 
@@ -319,6 +319,62 @@ pub trait Terminals: Live {
         Err(self.unsupported("a machine list"))
     }
 
+    /// Adds a machine to the backend (design D36). It can take a while on herdr-core, which connects to the machine
+    /// before it answers.
+    ///
+    /// # Parameters
+    /// - `add`: how to reach the machine; each backend takes its own fields and refuses the others before it sends
+    ///   anything (see [`MachineAdd`]).
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// The machine as the backend saved it.
+    ///
+    /// # Errors
+    /// `Protocol` with `ActionRequired::InvalidInput` for a request that names no way, two ways, an empty text or a
+    /// field the backend does not have; `Conflict` with `NameTaken` or `AlreadyAdded`; `Transport` or `Unsupported`
+    /// with an action a person may fix (herdr-core: a login, a host key, a missing program on the machine);
+    /// `OutcomeUnknown` when the answer was lost.
+    // TEST:commands_herdr[a_machine_is_added_connected_and_removed]
+    // TEST:commands_rex[a_host_is_added_and_removed]
+    fn machine_add(&self, add: &MachineAdd, call: CallOptions) -> Result<MachineEntry, Error> {
+        let _ = (add, call);
+        Err(self.unsupported("way to add a machine"))
+    }
+
+    /// Removes an added machine. Its terminals there keep running; only this backend forgets the machine.
+    ///
+    /// # Parameters
+    /// - `machine`: the machine's id or name as [`Terminals::machines`] shows it (an id wins over a name).
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Errors
+    /// `Protocol` with `InvalidInput` for an empty text; `NotFound` when no machine has that id or name;
+    /// `Unsupported` for the backend's own machine, which is not an added one.
+    // TEST:commands_herdr[a_machine_is_added_connected_and_removed]
+    // TEST:commands_rex[a_host_is_added_and_removed]
+    fn machine_rm(&self, machine: &str, call: CallOptions) -> Result<(), Error> {
+        let _ = (machine, call);
+        Err(self.unsupported("way to remove a machine"))
+    }
+
+    /// Dials an added machine again now (after a login, or a network that came back) and waits for the answer.
+    ///
+    /// # Parameters
+    /// - `machine`: the machine, as for [`Terminals::machine_rm`].
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// The machine with its link state after the attempt.
+    ///
+    /// # Errors
+    /// As [`Terminals::machine_rm`]; `Unsupported` on a backend where the client dials by itself (Rex).
+    // TEST:commands_herdr[a_machine_is_added_connected_and_removed]
+    fn machine_connect(&self, machine: &str, call: CallOptions) -> Result<MachineEntry, Error> {
+        let _ = (machine, call);
+        Err(self.unsupported("way to connect a machine"))
+    }
+
     /// Reads lines of a text file on a machine.
     ///
     /// # Parameters
@@ -434,6 +490,14 @@ pub trait Terminals: Live {
             Command::Wait { terminal, spec } => Reply::Wait(self.wait(terminal, spec, call)?),
             Command::Layout { action } => Reply::Layout(self.layout(action, call)?),
             Command::MachineLs => Reply::MachineLs(self.machines(call)?),
+            Command::MachineAdd { add } => Reply::MachineAdd(self.machine_add(add, call)?),
+            Command::MachineRm { machine } => {
+                self.machine_rm(machine, call)?;
+                Reply::MachineRm
+            }
+            Command::MachineConnect { machine } => {
+                Reply::MachineConnect(self.machine_connect(machine, call)?)
+            }
             Command::FileRead { on, file } => {
                 Reply::FileRead(self.read_file(on.as_deref(), file, call)?)
             }

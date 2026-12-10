@@ -7,14 +7,16 @@ use serde_json::{Value, json};
 
 use crate::cancel::CallOptions;
 use crate::commands::{
-    CommandName, Key, MachineEntry, ReadKind, ReadOutput, ReadScope, TerminalEntry, Terminals,
-    WaitOutcome, WaitReason, WaitSpec, first_world, foreign,
+    CommandName, Key, MachineAdd, MachineEntry, ReadKind, ReadOutput, ReadScope, TerminalEntry,
+    Terminals, WaitOutcome, WaitReason, WaitSpec, find_machine, first_world, foreign,
 };
 use crate::error::Error;
 use crate::error::ErrorKind;
 use crate::live::Terminal;
 use crate::model::{ActivityState, BackendInfo, MachineId, PaneId, ScopedMachineId};
-use crate::services::{Document, Documents, FileAccess, FileText, MachineAdmin, ReadFile};
+use crate::services::{
+    AddMachine, Document, Documents, FileAccess, FileText, MachineAdmin, ReadFile,
+};
 
 use super::mapping::activity_state;
 
@@ -68,6 +70,24 @@ impl HerdrLive {
         }
     }
 
+    /// Finds an added machine by the text a person typed, in the core's own list.
+    ///
+    /// * `text` - the id or name as `machine ls` shows it.
+    /// * `call` - deadline and cancellation of the list call (it only reads, whatever the caller's call is).
+    ///
+    /// # Errors
+    /// What [`find_machine`] says, and the errors of the list.
+    fn added_machine(&self, text: &str, call: &CallOptions) -> Result<ScopedMachineId, Error> {
+        let mut read = call.clone();
+        read.mutating = false;
+        let list = self.machines(read)?;
+        let entry = find_machine(&list, text)?;
+        Ok(ScopedMachineId::new(
+            self.connection_id().clone(),
+            MachineId::new(entry.id.as_str()),
+        ))
+    }
+
     /// Calls a method that takes only the terminal, and ignores the answer.
     ///
     /// * `method` - the method; the call fails with `Unsupported` when the core does not list it.
@@ -117,6 +137,9 @@ impl Terminals for HerdrLive {
             // The layout of herdr-core is a document the client writes, not something the core edits for it (D29).
             CommandName::Layout => return false,
             CommandName::MachineLs => "machine.list",
+            CommandName::MachineAdd => "machine.add",
+            CommandName::MachineRm => "machine.rm",
+            CommandName::MachineConnect => "machine.connect",
             CommandName::FileRead => "file.read",
             CommandName::DocGet => "doc.get",
         };
@@ -127,6 +150,50 @@ impl Terminals for HerdrLive {
     fn machines(&self, call: CallOptions) -> Result<Vec<MachineEntry>, Error> {
         let machines = self.connection().list(self.connection_id(), call)?;
         Ok(machines.iter().map(MachineEntry::from_machine).collect())
+    }
+
+    // TEST:commands_herdr[a_machine_is_added_connected_and_removed, a_machine_request_with_a_field_of_the_other_backend_is_refused]
+    fn machine_add(&self, add: &MachineAdd, call: CallOptions) -> Result<MachineEntry, Error> {
+        add.check_texts()?;
+        // The core takes an ssh destination or a command, never both and never neither; its own refusal would say it
+        // too, but only after the connection is asked, and it knows nothing of Rex's addresses.
+        if !add.endpoints.is_empty() {
+            return Err(invalid(
+                "endpoints belong to a Rex host; herdr-core takes --ssh or --via",
+            ));
+        }
+        if add.target.is_some() == add.via.is_some() {
+            return Err(invalid(
+                "give either an ssh destination or a command to reach the machine, not both and not neither",
+            ));
+        }
+        if add.via.is_some() && add.name.is_none() {
+            return Err(invalid("a machine added by a command needs a name"));
+        }
+        let request = AddMachine {
+            target: add.target.clone(),
+            via: add.via.clone(),
+            name: add.name.clone(),
+            session: add.session.clone(),
+            temporary: add.temporary,
+        };
+        let machine = self
+            .connection()
+            .add(self.connection_id(), &request, call)?;
+        Ok(MachineEntry::from_machine(&machine))
+    }
+
+    // TEST:commands_herdr[a_machine_is_added_connected_and_removed]
+    fn machine_rm(&self, machine: &str, call: CallOptions) -> Result<(), Error> {
+        let id = self.added_machine(machine, &call)?;
+        self.connection().remove(&id, call)
+    }
+
+    // TEST:commands_herdr[a_machine_is_added_connected_and_removed]
+    fn machine_connect(&self, machine: &str, call: CallOptions) -> Result<MachineEntry, Error> {
+        let id = self.added_machine(machine, &call)?;
+        let machine = self.connection().connect(&id, call)?;
+        Ok(MachineEntry::from_machine(&machine))
     }
 
     // TEST:commands_herdr[machines_files_and_documents_are_read]

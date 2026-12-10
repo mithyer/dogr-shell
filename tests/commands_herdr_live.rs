@@ -18,13 +18,13 @@ use std::time::{Duration, Instant};
 
 use common::isolated::IsolatedCore;
 use dogr_shell::commands::{
-    Command, Key, ReadKind, ReadScope, Reply, Terminals, WaitReason, WaitSpec,
+    Command, Key, MachineAdd, ReadKind, ReadScope, Reply, Terminals, WaitReason, WaitSpec,
 };
 use dogr_shell::herdr::HerdrLive;
 use dogr_shell::live::{Live, Route, StartOptions, Terminal};
 use dogr_shell::{
-    AckMode, ActionRequired, AttachOptions, Attachment, CallOptions, ErrorKind, Origin, ReadFile,
-    Size, StreamItem,
+    AckMode, ActionRequired, AttachOptions, Attachment, CallOptions, ErrorKind, LinkState, Origin,
+    ReadFile, Size, StreamItem,
 };
 
 /// How long a step may take before a test gives up.
@@ -403,6 +403,95 @@ fn machines_files_and_documents_work_on_a_real_core() {
             live.execute(&Command::MachineLs, call()).unwrap(),
             Reply::MachineLs(list) if list.len() == machines.len()
         ));
+        live.close();
+    }
+    assert_eq!(core.shutdown(), Vec::<u32>::new(), "processes left behind");
+}
+
+/// A machine is added, connected and removed on a real core by the commands, by the name that `machine ls` shows. The
+/// "other machine" is a second scratch session reached through `sh -c` (`via`), so no network and no real computer
+/// are touched; the core's own host is refused for the removal and the connection.
+// TEST:commands_herdr_live[a_machine_is_added_connected_and_removed_on_a_real_core]
+#[test]
+#[ignore = "needs herdr-core: set DOGR_SHELL_HC"]
+fn a_machine_is_added_connected_and_removed_on_a_real_core() {
+    let core = IsolatedCore::start();
+    let other = format!("other-{}", std::process::id());
+    core.adopt_peer(&other);
+    {
+        let live = open(&core);
+        let host = live.machines(call()).expect("machine ls")[0].clone();
+        let add = Command::MachineAdd {
+            add: MachineAdd {
+                name: Some("loop".into()),
+                via: Some("sh -c".into()),
+                session: Some(other.clone()),
+                ..MachineAdd::default()
+            },
+        };
+        let Reply::MachineAdd(added) = live.execute(&add, call()).expect("machine add") else {
+            panic!("not an add")
+        };
+        assert_eq!(added.name, "loop");
+        assert_eq!(added.origin, Origin::Proxied);
+
+        // The new machine is in the list, found by its name and by its id, and connects.
+        let list = live.machines(call()).unwrap();
+        assert_eq!(list.len(), 2, "{list:?}");
+        for text in ["loop", added.id.as_str()] {
+            let Reply::MachineConnect(machine) = live
+                .execute(
+                    &Command::MachineConnect {
+                        machine: text.into(),
+                    },
+                    call(),
+                )
+                .unwrap_or_else(|e| panic!("connect {text}: {e}"))
+            else {
+                panic!("not a connect")
+            };
+            assert_eq!(machine.link, Some(LinkState::Connected), "{machine:?}");
+        }
+
+        // The same name twice is refused with words a person can act on; the host cannot be removed or connected.
+        let again = live.execute(&add, call()).unwrap_err();
+        assert!(
+            matches!(
+                again.action,
+                Some(ActionRequired::NameTaken | ActionRequired::AlreadyAdded)
+            ),
+            "{again:?}"
+        );
+        for command in [
+            Command::MachineRm {
+                machine: host.name.clone(),
+            },
+            Command::MachineConnect {
+                machine: host.id.clone(),
+            },
+        ] {
+            assert_eq!(
+                live.execute(&command, call()).unwrap_err().kind,
+                ErrorKind::Unsupported,
+                "{command:?}"
+            );
+        }
+
+        assert_eq!(
+            live.execute(
+                &Command::MachineRm {
+                    machine: "loop".into()
+                },
+                call()
+            )
+            .unwrap(),
+            Reply::MachineRm
+        );
+        assert_eq!(live.machines(call()).unwrap().len(), 1);
+        let gone = live
+            .machine_rm("loop", call())
+            .expect_err("it was removed already");
+        assert_eq!(gone.kind, ErrorKind::NotFound);
         live.close();
     }
     assert_eq!(core.shutdown(), Vec::<u32>::new(), "processes left behind");

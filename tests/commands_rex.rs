@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use dogr_shell::commands::{
     Command, CommandName, Key, KeyCode, LayoutAction, LayoutPlacement, LayoutResult, LayoutSide,
-    ReadKind, ReadScope, Reply, Terminals, WaitReason, WaitSpec,
+    MachineAdd, ReadKind, ReadScope, Reply, Terminals, WaitReason, WaitSpec,
 };
 use dogr_shell::live::{StartOptions, Terminal};
 use dogr_shell::rex::RexLive;
@@ -78,6 +78,19 @@ fn start() -> (FakeRex, Blocks, RexLive) {
                 {"id": "host:me", "label": "this one", "host_id": "host-1", "endpoints": ["127.0.0.1"]},
                 {"id": "host:c", "label": "unset", "endpoints": null}
             ], "hash": "h1"})),
+            // Adding a host: a label that is taken is a conflict (the real server compares ignoring case), and the
+            // answer is the stored record with the id the server made.
+            "hosts.put" if payload["host"]["label"].as_str() == Some("studio") => Answer::Err {
+                status: 409,
+                code: "conflict",
+                message: "the label \"studio\" is already used by the host at studio.example.test",
+            },
+            "hosts.put" => Answer::Ok(json!({"host": {
+                "label": payload["host"]["label"], "endpoints": payload["host"]["endpoints"],
+                "id": "host:new"}, "hash": "h2"})),
+            // Removing a host: one that went in the meantime is `removed: false`, not an error.
+            "hosts.remove" => Answer::Ok(json!({
+                "removed": payload["id"] != "host:c", "hash": "h3"})),
             "session.list_blocks" => {
                 let held = answers.lock().unwrap();
                 let mut entries: Vec<Value> = held.iter().map(|id| block(id)).collect();
@@ -845,4 +858,169 @@ fn layout_refuses_what_cannot_be_arranged_before_any_call() {
     ] {
         assert!(sent(&fake, method).is_empty(), "{method}");
     }
+}
+
+/// A host is added by name and addresses and removed by the name or the id that `machine ls` shows: `hosts.put` never
+/// carries an id (so it cannot overwrite), a taken label is a conflict of the kind `NameTaken`, a host that vanished
+/// between the list and the removal is not found, and the server's own entry is refused.
+// TEST:commands_rex[a_host_is_added_and_removed]
+#[test]
+fn a_host_is_added_and_removed() {
+    let (fake, _blocks, live) = start();
+    assert!(live.supports(CommandName::MachineAdd));
+    assert!(live.supports(CommandName::MachineRm));
+    assert!(
+        !live.supports(CommandName::MachineConnect),
+        "a Rex client dials a host itself"
+    );
+
+    let Reply::MachineAdd(added) = live
+        .execute(
+            &Command::MachineAdd {
+                add: MachineAdd {
+                    name: Some("lab".into()),
+                    endpoints: vec!["lab.example.test".into(), "10.0.0.7".into()],
+                    ..MachineAdd::default()
+                },
+            },
+            quick(),
+        )
+        .unwrap()
+    else {
+        panic!("not an add")
+    };
+    assert_eq!(
+        (added.id.as_str(), added.name.as_str()),
+        ("host:new", "lab")
+    );
+    assert_eq!(added.origin, Origin::AddressBook);
+    assert_eq!(added.endpoints, ["lab.example.test", "10.0.0.7"]);
+    assert_eq!(
+        sent(&fake, "hosts.put"),
+        [json!({"host": {"label": "lab", "endpoints": ["lab.example.test", "10.0.0.7"]}})],
+        "no id goes with a new host, so the server cannot take it for a replacement"
+    );
+
+    // A label that is in use stays a conflict and says which kind.
+    let taken = live
+        .machine_add(
+            &MachineAdd {
+                name: Some("studio".into()),
+                endpoints: vec!["x.example.test".into()],
+                ..MachineAdd::default()
+            },
+            quick(),
+        )
+        .unwrap_err();
+    assert_eq!(taken.kind, ErrorKind::Conflict);
+    assert_eq!(taken.action, Some(dogr_shell::ActionRequired::NameTaken));
+
+    // A host goes by its name or its id; the call carries the id.
+    live.machine_rm("studio", quick()).unwrap();
+    live.machine_rm("host:a", quick()).unwrap();
+    assert_eq!(
+        sent(&fake, "hosts.remove"),
+        [json!({"id": "host:a"}), json!({"id": "host:a"})]
+    );
+    // `removed: false` is a host that is no longer there.
+    let gone = live.machine_rm("unset", quick()).unwrap_err();
+    assert_eq!(gone.kind, ErrorKind::NotFound);
+    // The server itself, and a host nobody listed, never reach `hosts.remove`.
+    let before = sent(&fake, "hosts.remove").len();
+    assert_eq!(
+        live.machine_rm("host-1", quick()).unwrap_err().kind,
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        live.machine_rm("nobody", quick()).unwrap_err().kind,
+        ErrorKind::NotFound
+    );
+    assert_eq!(sent(&fake, "hosts.remove").len(), before);
+    // `connect` is not a Rex command.
+    assert_eq!(
+        live.machine_connect("studio", quick()).unwrap_err().kind,
+        ErrorKind::Unsupported
+    );
+}
+
+/// A request with a field of herdr-core, no name, a name that is too long or no address is refused before the wire.
+// TEST:commands_rex[a_host_request_with_a_field_of_herdr_core_is_refused]
+#[test]
+fn a_host_request_with_a_field_of_herdr_core_is_refused() {
+    let (fake, _blocks, live) = start();
+    let good = || MachineAdd {
+        name: Some("lab".into()),
+        endpoints: vec!["lab.example.test".into()],
+        ..MachineAdd::default()
+    };
+    for (add, why) in [
+        (
+            MachineAdd {
+                target: Some("me@lab".into()),
+                ..good()
+            },
+            "an ssh destination",
+        ),
+        (
+            MachineAdd {
+                via: Some("provider".into()),
+                ..good()
+            },
+            "a command",
+        ),
+        (
+            MachineAdd {
+                session: Some("s".into()),
+                ..good()
+            },
+            "a session",
+        ),
+        (
+            MachineAdd {
+                temporary: true,
+                ..good()
+            },
+            "a temporary host",
+        ),
+        (
+            MachineAdd {
+                name: None,
+                ..good()
+            },
+            "no name",
+        ),
+        (
+            MachineAdd {
+                name: Some("n".repeat(65)),
+                ..good()
+            },
+            "a name of 65 characters",
+        ),
+        (
+            MachineAdd {
+                endpoints: Vec::new(),
+                ..good()
+            },
+            "no address",
+        ),
+    ] {
+        let error = live.machine_add(&add, quick()).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Protocol, "{why}: {error}");
+        assert_eq!(
+            error.action,
+            Some(dogr_shell::ActionRequired::InvalidInput),
+            "{why}"
+        );
+    }
+    assert!(sent(&fake, "hosts.put").is_empty(), "nothing was sent");
+    // 64 characters is the limit and still goes through.
+    live.machine_add(
+        &MachineAdd {
+            name: Some("n".repeat(64)),
+            ..good()
+        },
+        quick(),
+    )
+    .unwrap();
+    assert_eq!(sent(&fake, "hosts.put").len(), 1);
 }

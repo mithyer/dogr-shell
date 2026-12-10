@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use dogr_shell::commands::{
     BackendRef, Command, CommandName, DEFAULT_WAIT_MS, ENVELOPE_SCHEMA, Envelope, Key,
-    LayoutAction, LayoutPlacement, LayoutResult, LayoutSide, MachineEntry, ReadKind, ReadOutput,
-    ReadScope, Reply, TerminalEntry, WaitOutcome, WaitReason, WaitSpec,
+    LayoutAction, LayoutPlacement, LayoutResult, LayoutSide, MachineAdd, MachineEntry, ReadKind,
+    ReadOutput, ReadScope, Reply, TerminalEntry, WaitOutcome, WaitReason, WaitSpec, find_machine,
 };
 use dogr_shell::live::{StartOptions, Terminal};
 use dogr_shell::{
@@ -107,6 +107,19 @@ fn every_command() -> Vec<Command> {
             },
         },
         Command::MachineLs,
+        Command::MachineAdd {
+            add: MachineAdd {
+                name: Some("box".into()),
+                target: Some("me@box.example.test".into()),
+                ..MachineAdd::default()
+            },
+        },
+        Command::MachineRm {
+            machine: "box".into(),
+        },
+        Command::MachineConnect {
+            machine: "box".into(),
+        },
         Command::FileRead {
             on: Some("box".into()),
             file: ReadFile {
@@ -155,6 +168,9 @@ fn reply_to(command: &Command) -> Reply {
             terminal: terminal(),
         }),
         Command::MachineLs => Reply::MachineLs(vec![machine_entry()]),
+        Command::MachineAdd { .. } => Reply::MachineAdd(machine_entry()),
+        Command::MachineRm { .. } => Reply::MachineRm,
+        Command::MachineConnect { .. } => Reply::MachineConnect(machine_entry()),
         Command::FileRead { .. } => Reply::FileRead(FileText {
             text: "a\nb\n".into(),
             first: 2,
@@ -317,6 +333,9 @@ fn every_command_has_a_name_and_one_variant_each() {
             "wait",
             "layout",
             "machine_ls",
+            "machine_add",
+            "machine_rm",
+            "machine_connect",
             "file_read",
             "doc_get"
         ]
@@ -342,7 +361,10 @@ fn every_command_has_a_name_and_one_variant_each() {
             "send",
             "keys",
             "interrupt",
-            "layout"
+            "layout",
+            "machine_add",
+            "machine_rm",
+            "machine_connect"
         ]
     );
 }
@@ -1040,4 +1062,110 @@ fn a_failed_envelope_carries_the_error() {
     let mut no_error = value;
     no_error.as_object_mut().unwrap().remove("error");
     assert!(serde_json::from_value::<Envelope>(no_error).is_err());
+}
+
+/// A request to add a machine is a plain object that leaves out what is not set, reads back as the same value, and
+/// a script may write only the fields it needs. An empty text is refused before any backend sees it.
+// TEST:commands_model[a_machine_add_request_is_plain_and_leaves_out_what_is_not_set]
+#[test]
+fn a_machine_add_request_is_plain_and_leaves_out_what_is_not_set() {
+    let add = Command::MachineAdd {
+        add: MachineAdd {
+            name: Some("box".into()),
+            target: Some("me@box.example.test".into()),
+            ..MachineAdd::default()
+        },
+    };
+    let value = serde_json::to_value(&add).unwrap();
+    assert_eq!(
+        value,
+        json!({"command": "machine_add", "add": {"name": "box", "target": "me@box.example.test"}})
+    );
+    assert_eq!(serde_json::from_value::<Command>(value).unwrap(), add);
+
+    // A Rex request names its addresses; a script can leave out every other field.
+    let rex: Command = serde_json::from_value(json!({
+        "command": "machine_add",
+        "add": {"name": "studio", "endpoints": ["a.example.test", "b.example.test"]}
+    }))
+    .unwrap();
+    let Command::MachineAdd { add } = rex else {
+        panic!("not an add")
+    };
+    assert_eq!(add.endpoints.len(), 2);
+    assert!(add.target.is_none() && !add.temporary);
+
+    // A text that is there and empty is a mistake, and the message names the field.
+    for (request, field) in [
+        (
+            MachineAdd {
+                name: Some(" ".into()),
+                ..MachineAdd::default()
+            },
+            "name",
+        ),
+        (
+            MachineAdd {
+                target: Some(String::new()),
+                ..MachineAdd::default()
+            },
+            "ssh target",
+        ),
+        (
+            MachineAdd {
+                endpoints: vec!["a".into(), String::new()],
+                ..MachineAdd::default()
+            },
+            "endpoint",
+        ),
+    ] {
+        let error = request.check_texts().unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Protocol);
+        assert_eq!(error.action, Some(dogr_shell::ActionRequired::InvalidInput));
+        assert!(error.message.contains(field), "{error}");
+    }
+    assert!(MachineAdd::default().check_texts().is_ok());
+}
+
+/// A machine is found by its id before its name; the backend's own host and a text nobody has are refused, each with
+/// its own kind of error.
+// TEST:commands_model[a_machine_is_found_by_id_then_by_name]
+#[test]
+fn a_machine_is_found_by_id_then_by_name() {
+    let entry = |id: &str, name: &str, origin: Origin| MachineEntry {
+        id: id.into(),
+        name: name.into(),
+        host: None,
+        origin,
+        route: None,
+        endpoints: Vec::new(),
+        link: None,
+        link_detail: None,
+        version: None,
+        temporary: false,
+    };
+    // `b` is the id of the second machine and the name of the third: the id wins.
+    let list = [
+        entry("core", "home", Origin::Host),
+        entry("b", "first", Origin::Proxied),
+        entry("c", "b", Origin::Proxied),
+    ];
+    assert_eq!(find_machine(&list, "b").unwrap().name, "first");
+    assert_eq!(find_machine(&list, "first").unwrap().id, "b");
+
+    let unknown = find_machine(&list, "nobody").unwrap_err();
+    assert_eq!(unknown.kind, ErrorKind::NotFound);
+    assert!(
+        unknown.message.contains("machine ls"),
+        "the refusal says where to look: {unknown}"
+    );
+    // The host is found, then refused: it is not an added machine.
+    for text in ["core", "home"] {
+        assert_eq!(
+            find_machine(&list, text).unwrap_err().kind,
+            ErrorKind::Unsupported
+        );
+    }
+    let empty = find_machine(&list, "").unwrap_err();
+    assert_eq!(empty.action, Some(dogr_shell::ActionRequired::InvalidInput));
 }

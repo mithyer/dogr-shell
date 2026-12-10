@@ -18,8 +18,8 @@ mod rexcommon;
 use std::time::{Duration, Instant};
 
 use dogr_shell::commands::{
-    Command, CommandName, Key, LayoutAction, LayoutPlacement, LayoutResult, LayoutSide, ReadKind,
-    ReadScope, Reply, Terminals, WaitReason, WaitSpec,
+    Command, CommandName, Key, LayoutAction, LayoutPlacement, LayoutResult, LayoutSide, MachineAdd,
+    ReadKind, ReadScope, Reply, Terminals, WaitReason, WaitSpec,
 };
 use dogr_shell::live::{Live, StartOptions, Terminal};
 use dogr_shell::rex::RexLive;
@@ -186,26 +186,66 @@ fn every_command_works_on_a_real_server() {
         assert_eq!(alone.len(), 1, "{alone:?}");
         assert_eq!(alone[0].origin, Origin::Host);
         assert_eq!(alone[0].link, Some(LinkState::Connected));
-        live.connection()
-            .call(
-                "hosts.put",
-                serde_json::json!({"host": {"label": "dgr-made-up", "endpoints": ["made-up.example.test"]}}),
-                call(),
-            )
-            .expect("hosts.put");
+        // `machine_add` stores a host by name and addresses; the answer is the stored entry with the id the server made.
+        let add = |name: &str, endpoint: &str| Command::MachineAdd {
+            add: MachineAdd {
+                name: Some(name.into()),
+                endpoints: vec![endpoint.into()],
+                ..MachineAdd::default()
+            },
+        };
+        let Reply::MachineAdd(stored) = live
+            .execute(&add("dgr-made-up", "made-up.example.test"), call())
+            .unwrap()
+        else {
+            panic!("not an add")
+        };
+        assert!(stored.id.starts_with("host:"), "{stored:?}");
         let listed_hosts = machines(&live);
         assert_eq!(listed_hosts.len(), 2, "{listed_hosts:?}");
         assert_eq!(listed_hosts[1].name, "dgr-made-up");
+        assert_eq!(listed_hosts[1].id, stored.id);
         assert_eq!(listed_hosts[1].origin, Origin::AddressBook);
         assert_eq!(listed_hosts[1].link, None);
         assert_eq!(listed_hosts[1].endpoints, ["made-up.example.test"]);
-        live.connection()
-            .call(
-                "hosts.remove",
-                serde_json::json!({"id": listed_hosts[1].id}),
-                call(),
+        // The server compares labels ignoring case: a second add must not overwrite the first, and the refusal is a
+        // name-taken conflict.
+        let taken = live
+            .execute(&add("DGR-MADE-UP", "other.example.test"), call())
+            .unwrap_err();
+        assert_eq!(taken.kind, ErrorKind::Conflict, "{taken}");
+        assert_eq!(taken.action, Some(ActionRequired::NameTaken));
+        assert_eq!(machines(&live)[1].endpoints, ["made-up.example.test"]);
+        // A bad request is refused by the library, and one the library lets through is refused by the server.
+        let long = live
+            .execute(&add(&"n".repeat(65), "x.example.test"), call())
+            .unwrap_err();
+        assert_eq!(long.action, Some(ActionRequired::InvalidInput));
+        // The name works for the removal; the second removal does not find it, and the server itself is not removable.
+        assert_eq!(
+            live.execute(
+                &Command::MachineRm {
+                    machine: "dgr-made-up".into()
+                },
+                call()
             )
-            .expect("hosts.remove");
+            .unwrap(),
+            Reply::MachineRm
+        );
+        for (text, kind) in [
+            ("dgr-made-up", ErrorKind::NotFound),
+            (alone[0].id.as_str(), ErrorKind::Unsupported),
+        ] {
+            let error = live
+                .execute(
+                    &Command::MachineRm {
+                        machine: text.into(),
+                    },
+                    call(),
+                )
+                .unwrap_err();
+            assert_eq!(error.kind, kind, "{text}: {error}");
+        }
         assert_eq!(machines(&live).len(), 1);
 
         let terminal = shell(&live);

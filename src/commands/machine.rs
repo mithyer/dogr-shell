@@ -6,9 +6,13 @@
 //! Two backends fill it differently. herdr-core connects every machine of its list itself, so each entry has a link
 //! state and may have a route. A Rex server only keeps a list of addresses (its host list) and a client opens its own
 //! connection to each, so those entries are [`Origin::AddressBook`] with the addresses in `endpoints` and no link.
+//!
+//! The same module has the request of `machine_add` ([`MachineAdd`], D36) and the lookup of a machine by the text a
+//! person typed ([`find`]), which `machine_rm` and `machine_connect` share.
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::{ActionRequired, Error, ErrorKind};
 use crate::model::{
     ConnectionId, LinkState, Machine, MachineId, Origin, Redactor, Route, ScopedMachineId,
 };
@@ -110,4 +114,115 @@ impl MachineEntry {
             })
             .collect()
     }
+}
+
+/// The request of `machine_add`: the same type for both backends, with the fields of each (design D36).
+///
+/// herdr-core takes an ssh destination or a command, and connects the machine itself. Rex takes a label and the
+/// addresses to try, and only stores them: it does not connect a listed host. A backend refuses, before it sends
+/// anything, a field that is not its own.
+// TEST:commands_model[a_machine_add_request_is_plain_and_leaves_out_what_is_not_set]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineAdd {
+    /// The name to show. herdr-core derives one from the target when it is absent (a `via` machine needs one); Rex
+    /// needs it, because the label is how a host is named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// herdr-core: an ssh destination (`user@host`, `user@host:port`, a name from the ssh configuration).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// herdr-core: a command that runs a shell line on the machine, given as its last argument.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// herdr-core: the session on that machine (its default one when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// herdr-core: a short-lived machine, which a client may show apart.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub temporary: bool,
+    /// Rex: the addresses that reach the host, in the order to try them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<String>,
+}
+
+/// For `skip_serializing_if`: a flag that is off is not written.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl MachineAdd {
+    /// Refuses a text field that is present and empty: the person almost certainly did not mean it, and a backend
+    /// would answer with a vaguer error.
+    ///
+    /// # Errors
+    /// `Protocol` with `ActionRequired::InvalidInput`, naming the field.
+    // TEST:commands_model[a_machine_add_request_is_plain_and_leaves_out_what_is_not_set]
+    pub fn check_texts(&self) -> Result<(), Error> {
+        let fields = [
+            ("name", self.name.as_deref()),
+            ("ssh target", self.target.as_deref()),
+            ("via command", self.via.as_deref()),
+            ("session", self.session.as_deref()),
+        ];
+        for (what, text) in fields {
+            if text.is_some_and(|text| text.trim().is_empty()) {
+                return Err(invalid(format!("the machine's {what} is empty")));
+            }
+        }
+        if self
+            .endpoints
+            .iter()
+            .any(|address| address.trim().is_empty())
+        {
+            return Err(invalid("an endpoint is empty"));
+        }
+        Ok(())
+    }
+}
+
+/// The error of a request the person must change.
+///
+/// * `message` - what is wrong.
+pub(crate) fn invalid(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::Protocol, message).with_action(ActionRequired::InvalidInput)
+}
+
+/// Finds the machine a person named, in a list that `machine_ls` gave.
+///
+/// The text is an id or a name, as `machine_ls` shows them; an id wins, because an id never points at another machine
+/// and a name can be edited and reused. Both backends use this one rule, so `machine rm` and `machine connect` mean
+/// the same on either.
+///
+/// * `entries` - the list, host first.
+/// * `text` - what the person typed.
+///
+/// Returns the entry that was named.
+///
+/// # Errors
+/// `Protocol` with `InvalidInput` for an empty text; `NotFound` when no entry has that id or name; `Unsupported` when
+/// it names the backend's own host, which is not an added machine and cannot be removed or connected.
+// TEST:commands_model[a_machine_is_found_by_id_then_by_name]
+pub fn find<'a>(entries: &'a [MachineEntry], text: &str) -> Result<&'a MachineEntry, Error> {
+    if text.is_empty() {
+        return Err(invalid("the machine's name or id is empty"));
+    }
+    let entry = entries
+        .iter()
+        .find(|entry| entry.id == text)
+        .or_else(|| entries.iter().find(|entry| entry.name == text))
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::NotFound,
+                format!("no machine has the name or id {text:?}; `machine ls` lists them"),
+            )
+        })?;
+    if entry.origin == Origin::Host {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "{text:?} is the machine this connection runs on, not an added one; it cannot be removed or connected"
+            ),
+        ));
+    }
+    Ok(entry)
 }

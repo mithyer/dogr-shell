@@ -10,9 +10,9 @@ use serde_json::{Value, json};
 
 use crate::cancel::CallOptions;
 use crate::commands::{
-    CommandName, Key, KeyCode, LayoutAction, LayoutPlacement, LayoutResult, LayoutSide,
+    CommandName, Key, KeyCode, LayoutAction, LayoutPlacement, LayoutResult, LayoutSide, MachineAdd,
     MachineEntry, ReadKind, ReadOutput, ReadScope, TerminalEntry, Terminals, WaitOutcome,
-    WaitReason, WaitSpec, first_world, foreign,
+    WaitReason, WaitSpec, find_machine, first_world, foreign,
 };
 use crate::error::{ActionRequired, Error, ErrorKind};
 use crate::live::Terminal;
@@ -129,6 +129,8 @@ impl Terminals for RexLive {
             CommandName::Label
                 | CommandName::Keep
                 | CommandName::Interrupt
+                // The client dials a host itself; the server only keeps its address (D36).
+                | CommandName::MachineConnect
                 // Rex has no call that reads the lines of a file, and no documents (D34). Its host list is its
                 // machine list (D35), so `machine_ls` is supported.
                 | CommandName::FileRead
@@ -144,6 +146,43 @@ impl Terminals for RexLive {
         let mut list = vec![hosts::own(facts, self.machine_name())];
         list.extend(hosts::address_book(&reply, &facts.host_id)?);
         Ok(list)
+    }
+
+    // TEST:commands_rex[a_host_is_added_and_removed, a_host_request_with_a_field_of_herdr_core_is_refused]
+    fn machine_add(&self, add: &MachineAdd, call: CallOptions) -> Result<MachineEntry, Error> {
+        let params = hosts::put_params(add)?;
+        let reply = self
+            .connection()
+            .call("hosts.put", params, call.mutating())
+            // A label that is taken comes back as a plain conflict; say which kind, as herdr-core does.
+            .map_err(|error| {
+                if error.kind == ErrorKind::Conflict && error.action.is_none() {
+                    error.with_action(ActionRequired::NameTaken)
+                } else {
+                    error
+                }
+            })?;
+        hosts::added(&reply)
+    }
+
+    // TEST:commands_rex[a_host_is_added_and_removed]
+    fn machine_rm(&self, machine: &str, call: CallOptions) -> Result<(), Error> {
+        let mut read = call.clone();
+        read.mutating = false;
+        let list = self.machines(read)?;
+        let entry = find_machine(&list, machine)?;
+        let reply =
+            self.connection()
+                .call("hosts.remove", json!({ "id": entry.id }), call.mutating())?;
+        // Rex answers `removed: false` for an id that is not in the list (it went between the two calls).
+        if hosts::was_removed(&reply) {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorKind::NotFound,
+                format!("the server no longer lists the host {machine:?}"),
+            ))
+        }
     }
 
     // TEST:commands_rex[a_terminal_address_is_read_from_text]
