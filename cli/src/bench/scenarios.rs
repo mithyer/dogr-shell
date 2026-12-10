@@ -90,7 +90,7 @@ impl Scenario {
             Scenario::EchoLatency => 200,
             // Eight cases, each in a terminal of its own: ten samples show whether a result is steady.
             Scenario::InputIntegrity => 10,
-            // Three cases that move up to 16 MiB each, in a terminal of their own every time.
+            // Four cases that move up to 16 MiB each, in a terminal of their own every time.
             Scenario::Flood => 5,
             _ => 30,
         }

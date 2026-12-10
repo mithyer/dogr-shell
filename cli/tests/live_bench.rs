@@ -280,9 +280,10 @@ fn input_integrity_runs_on_both_backends() {
 }
 
 /// Flood runs on both backends: every case has its own series, every counted sample ends in the end line, and a
-/// caller that reads at once loses nothing. What a caller that does not read loses is a finding of the run (herdr-core
-/// repaints the screen instead of keeping a backlog more than 4 MiB behind, design section 6), so the test does not
-/// fix it, but the record must say what was generated, what came and where the numbers jump.
+/// caller that reads at once, or falls behind with the desktop's extra credit, loses nothing. What a caller that falls
+/// behind with no extra credit loses is a finding of the run (herdr-core repaints the screen instead of keeping a
+/// backlog more than 4 MiB behind, design section 6), so the test does not fix it, but the record must say what was
+/// generated, what came and where the numbers jump.
 // TEST:live_bench[flood_runs_on_both_backends]
 #[test]
 #[ignore = "needs hc and a Rex server: set DOGR_SHELL_HC and DOGR_SHELL_REX"]
@@ -293,6 +294,7 @@ fn flood_runs_on_both_backends() {
             ("fast_1mib", 16_384u64),
             ("fast_16mib", 262_144),
             ("stalled_16mib", 262_144),
+            ("stalled_16mib_credit", 262_144),
         ] {
             let summary = run.summary(case);
             assert_eq!(summary["unit"], "us", "{backend} {case}");
@@ -318,14 +320,16 @@ fn flood_runs_on_both_backends() {
                     "{backend} {case}: {sample}"
                 );
             }
+            // Only a caller that falls behind with no extra credit may lose records (herdr-core repaints instead of
+            // keeping the backlog); with the desktop's 32 MiB of credit, or when it reads at once, nothing is lost.
             if case != "stalled_16mib" {
-                // A caller that reads at once loses nothing, on either backend.
                 assert_eq!(
                     summary["loss"]["sent"], summary["loss"]["received"],
                     "{backend} {case}: {summary}"
                 );
                 assert!(samples.iter().all(|s| s["extra"]["breaks"] == 0));
-            } else {
+            }
+            if case.starts_with("stalled") {
                 // The stalled caller waited, so the time is at least the stall and no rate is given.
                 assert!(
                     samples

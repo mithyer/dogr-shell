@@ -12,6 +12,7 @@
 //! | `fast_1mib` | 1 MiB | the benchmark's usual extra 32 MiB | reads at once |
 //! | `fast_16mib` | 16 MiB | the same | reads at once; above the size at which herdr-core may paint afresh instead (design section 6) |
 //! | `stalled_16mib` | 16 MiB | none beyond the backend's own window | reads nothing for 2 s after asking, then reads on |
+//! | `stalled_16mib_credit` | 16 MiB | the benchmark's usual extra 32 MiB | the same stall: what the desktop's profile gives a caller that falls behind |
 //!
 //! Each case has its own series (the metric is the case's name; the unit is microseconds). A sample is the time from
 //! just before the request to the moment the item that holds the end line was taken from the stream, so the stalled
@@ -108,6 +109,12 @@ pub fn specs() -> Vec<Spec> {
             name: "stalled_16mib",
             bytes: 16 << 20,
             credit: Credit::Backend,
+            stall: Duration::from_secs(2),
+        },
+        Spec {
+            name: "stalled_16mib_credit",
+            bytes: 16 << 20,
+            credit: Credit::Desktop,
             stall: Duration::from_secs(2),
         },
     ]
@@ -335,14 +342,28 @@ mod tests {
     fn the_flood_cases_are_what_the_design_says() {
         let all = specs();
         let names: Vec<_> = all.iter().map(|s| s.name).collect();
-        assert_eq!(names, ["fast_1mib", "fast_16mib", "stalled_16mib"]);
+        assert_eq!(
+            names,
+            [
+                "fast_1mib",
+                "fast_16mib",
+                "stalled_16mib",
+                "stalled_16mib_credit"
+            ]
+        );
         assert!(all.iter().all(|s| s.bytes % (FLOOD_RECORD + 2) == 0));
         assert_eq!(all[1].bytes, 16 << 20);
         assert_eq!(flood_records(all[1].bytes), 262_144);
+        // Two cases stall, with and without the extra credit, so the one change that matters is the credit.
         let stalled: Vec<_> = all.iter().filter(|s| !s.stall.is_zero()).collect();
-        assert_eq!(stalled.len(), 1);
+        assert_eq!(stalled.len(), 2);
         assert_eq!(stalled[0].credit, Credit::Backend);
         assert_eq!(stalled[0].credit.extra(), 0);
+        assert_eq!(stalled[1].credit, Credit::Desktop);
+        assert_eq!(
+            (stalled[0].bytes, stalled[0].stall),
+            (stalled[1].bytes, stalled[1].stall)
+        );
         assert_eq!(all[0].credit.extra(), EXTRA_CREDIT);
     }
 
