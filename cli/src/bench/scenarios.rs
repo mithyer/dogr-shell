@@ -1,4 +1,4 @@
-//! The five scenarios (design section 12) and the loop that runs them over a list of history sizes.
+//! The scenarios (design section 12) and the loop that runs them over a list of history sizes.
 //!
 //! | Scenario | What is measured |
 //! |---|---|
@@ -7,6 +7,7 @@
 //! | `ready_offset` | Rex only: how many bytes of the restore snapshot come before the screen can be drawn. |
 //! | `echo_latency` | From typing a request to its reply, on one steady attachment. |
 //! | `resize_settle` | From asking for a new size to the `Resize` item, and to the probe's size line. |
+//! | `world_latency` | From starting or ending a terminal to a world of a steady watch that shows the change (module `world_latency`). |
 //!
 //! A sample that waits longer than [`SAMPLE_TIMEOUT`](super::harness::SAMPLE_TIMEOUT) is written as censored at the time
 //! it waited, so a slow backend cannot look faster by timing out.
@@ -27,6 +28,7 @@ use super::harness::{
     Attached, Case, End, Flow, SAMPLE_TIMEOUT, SETTLE, Scanner, pump, send_request, settle, usage,
 };
 use super::record::{Header, Loss, Outcome, Recorder, Sample, Series, new_run_id};
+use super::world_latency;
 use crate::live::{self, Live};
 use crate::probe;
 
@@ -52,6 +54,9 @@ pub enum Scenario {
     /// The time a size change takes to arrive.
     #[value(name = "resize_settle", alias = "resize-settle")]
     ResizeSettle,
+    /// The time a started or ended terminal takes to show in the world of a steady watch.
+    #[value(name = "world_latency", alias = "world-latency")]
+    WorldLatency,
 }
 
 impl Scenario {
@@ -63,6 +68,7 @@ impl Scenario {
             Scenario::ReadyOffset => "ready_offset",
             Scenario::EchoLatency => "echo_latency",
             Scenario::ResizeSettle => "resize_settle",
+            Scenario::WorldLatency => world_latency::NAME,
         }
     }
 
@@ -87,7 +93,8 @@ impl Scenario {
         match self {
             Scenario::FirstByte => vec![0, 10_000],
             Scenario::LiveReady | Scenario::ReadyOffset => vec![0, 10_000, 100_000],
-            Scenario::EchoLatency | Scenario::ResizeSettle => vec![0],
+            // The history does not matter to the last two: the first needs a probe's screen, the second no screen.
+            Scenario::EchoLatency | Scenario::ResizeSettle | Scenario::WorldLatency => vec![0],
         }
     }
 }
@@ -167,6 +174,13 @@ pub fn run(
             format!("cannot write output: {}", e.kind()),
         )
     };
+    // The one scenario that starts no probe terminal: it runs once, whatever the history sizes say.
+    if plan.scenario == Scenario::WorldLatency {
+        let mut series = Vec::new();
+        let result = world_latency::run(live, plan, SAMPLE_TIMEOUT, &mut series);
+        flush(&mut recorder, &series, notes)?;
+        return result;
+    }
     for &history in &plan.histories {
         if plan.scenario == Scenario::ReadyOffset && live.kind() == BackendKind::Herdr {
             let skipped = Series::new("ready_offset", "ready_offset", "bytes", history);
@@ -183,19 +197,43 @@ pub fn run(
         let result = Case::open(live, plan.grid, history, &plan.probe_exe)
             .and_then(|mut case| run_case(&mut case, plan, &mut series));
         // What was measured is kept even when the case failed half way.
-        for finished in &series {
-            if let Some(reason) = &finished.skipped {
-                recorder.write_skipped(finished, reason).map_err(io_err)?;
-                let _ = writeln!(notes, "{}: skipped ({reason})", series_name(finished));
-                continue;
-            }
-            if finished.samples.is_empty() {
-                continue;
-            }
-            recorder.write_series(finished).map_err(io_err)?;
-            let _ = writeln!(notes, "{}", human_line(finished));
-        }
+        flush(&mut recorder, &series, notes)?;
         result?;
+    }
+    Ok(())
+}
+
+/// Writes the finished series of a run and a short line for a person about each.
+///
+/// A series that is skipped is written with its reason, and a series with no samples is left out.
+///
+/// * `recorder` - where the records go.
+/// * `series` - the finished series.
+/// * `notes` - where the short human summary goes.
+///
+/// Returns an error when the output cannot be written.
+fn flush(
+    recorder: &mut Recorder<'_>,
+    series: &[Series],
+    notes: &mut dyn Write,
+) -> Result<(), Error> {
+    let io_err = |e: std::io::Error| {
+        Error::new(
+            ErrorKind::Transport,
+            format!("cannot write output: {}", e.kind()),
+        )
+    };
+    for finished in series {
+        if let Some(reason) = &finished.skipped {
+            recorder.write_skipped(finished, reason).map_err(io_err)?;
+            let _ = writeln!(notes, "{}: skipped ({reason})", series_name(finished));
+            continue;
+        }
+        if finished.samples.is_empty() {
+            continue;
+        }
+        recorder.write_series(finished).map_err(io_err)?;
+        let _ = writeln!(notes, "{}", human_line(finished));
     }
     Ok(())
 }
@@ -212,6 +250,8 @@ fn run_case(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> Resul
         Scenario::ReadyOffset => ready_offset(case, plan, series),
         Scenario::EchoLatency => echo_latency(case, plan, series),
         Scenario::ResizeSettle => resize_settle(case, plan, series),
+        // Run by `run` itself: it starts no probe terminal to attach to.
+        Scenario::WorldLatency => Err(usage("world_latency runs without a terminal to attach to")),
     }
 }
 
@@ -225,7 +265,7 @@ fn total(plan: &Plan) -> usize {
 /// Microseconds of a duration, never zero (a zero would read as missing).
 ///
 /// * `d` - the duration.
-fn micros(d: Duration) -> u64 {
+pub(super) fn micros(d: Duration) -> u64 {
     (d.as_micros() as u64).max(1)
 }
 

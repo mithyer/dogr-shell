@@ -214,6 +214,20 @@ fn resize_settle_runs_on_both_backends() {
     }
 }
 
+/// World latency runs on both backends: every round starts a terminal and ends it, and each change shows in the
+/// world of a steady watch. Nothing is attached to, so no probe runs and the terminal is gone at the end.
+// TEST:live_bench[world_latency_runs_on_both_backends]
+#[test]
+#[ignore = "needs hc and a Rex server: set DOGR_SHELL_HC and DOGR_SHELL_REX"]
+fn world_latency_runs_on_both_backends() {
+    for backend in ["herdr", "rex"] {
+        let run = bench(backend, "world-latency", &[]);
+        for metric in ["start_call", "create_visible", "stop_call", "close_visible"] {
+            assert_clean(&run, metric, "us");
+        }
+    }
+}
+
 /// A run on a backend that is already running is refused without `--allow-attach`, before anything is attached to,
 /// and the refusal is the person's mistake (exit status 2). Uses a scratch instance only to have a real socket.
 // TEST:live_bench[a_running_backend_needs_allow_attach]

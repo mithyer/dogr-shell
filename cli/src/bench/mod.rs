@@ -10,6 +10,7 @@ pub mod launch;
 pub mod record;
 pub mod scenarios;
 pub mod stats;
+pub mod world_latency;
 
 pub use launch::{BackendChoice, Target, parse_grid, run_target};
 pub use scenarios::{Plan, Scenario, run};
