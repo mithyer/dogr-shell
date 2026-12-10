@@ -29,6 +29,41 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 # The tests of the Rex adapter run a fake WebSocket server in the test process.
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
+# These test files use an adapter directly and would not compile without it, so `cargo test --no-default-features`
+# (and `--features rex` or `--features herdr` alone) skips them instead of failing. The other test files compile in every
+# feature set (they are empty or gated inside). Checked by the workflow's feature matrix (.github/workflows/ci.yml).
+[[test]]
+name = "herdr_attach"
+required-features = ["herdr"]
+
+[[test]]
+name = "herdr_live"
+required-features = ["herdr"]
+
+[[test]]
+name = "herdr_services"
+required-features = ["herdr"]
+
+[[test]]
+name = "herdr_watch"
+required-features = ["herdr"]
+
+[[test]]
+name = "herdr_wire"
+required-features = ["herdr"]
+
+[[test]]
+name = "rex_data"
+required-features = ["rex"]
+
+[[test]]
+name = "rex_watch"
+required-features = ["rex"]
+
+[[test]]
+name = "rex_wire"
+required-features = ["rex"]
+
 # Keep this crate rooted here, even when it is nested in another Cargo workspace.
 # `bench` is the command-line tool of design decision D1; the library never depends on it.
 [workspace]

@@ -30,6 +30,8 @@ pub use command::{
 };
 pub use exec::{ExecJob, ExecOutcome};
 pub use file::FileSaved;
+// Only the herdr adapter checks a file path before sending it (Rex has no file calls), so the rex-only build leaves it out.
+#[cfg(feature = "herdr")]
 pub(crate) use file::needs_a_start;
 pub use key::{Key, KeyCode};
 pub use layout::{LayoutAction, LayoutPlacement, LayoutResult, LayoutSide};

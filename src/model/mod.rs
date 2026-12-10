@@ -11,6 +11,8 @@ mod world;
 
 pub use capability::{BackendInfo, BackendKind, Capability, CapabilityScope, ScopedCapability};
 pub use ids::{ConnectionId, MachineId, ObjectId, PaneId, ScopedMachineId, TabId, WorkspaceId};
+// Only the command layer (herdr or rex feature) hides secrets; a build without a backend has no user of it.
+#[cfg(any(feature = "herdr", feature = "rex"))]
 pub(crate) use redact::Redactor;
 pub use validate::ValidationProblem;
 pub use world::{

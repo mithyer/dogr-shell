@@ -31,6 +31,7 @@ pub(crate) fn decode_bytes(text: &str) -> Result<Vec<u8>, Error> {
 /// Fails with `Protocol` and `ActionRequired::InvalidInput` for a relative path without `cwd` (nothing is sent) and
 /// for an empty path or empty `cwd`.
 // TEST:commands_herdr[a_file_is_edited_by_exact_text]
+#[cfg(feature = "herdr")]
 pub(crate) fn needs_a_start(path: &str, cwd: Option<&str>) -> Result<(), Error> {
     if path.is_empty() {
         return Err(invalid("the file needs a path"));
