@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use common::{FakeCore, connect, std_hello};
 use dogr_shell::commands::{
-    Command, CommandName, Key, LayoutAction, MachineAdd, ReadKind, ReadScope, Reply, Terminals,
-    WaitReason, WaitSpec,
+    Command, CommandName, ExecJob, Key, LayoutAction, MachineAdd, ReadKind, ReadScope, Reply,
+    Terminals, WaitReason, WaitSpec,
 };
 use dogr_shell::herdr::HerdrLive;
 use dogr_shell::herdr::frame::{self, kind};
@@ -158,6 +158,16 @@ fn serve(core: &mut FakeCore, hello: Value, calls: &Mutex<Vec<(String, Value)>>)
             "doc.get" if params["name"] == "notes" => json!({"value": {"a": 1}, "version": 3}),
             "doc.get" => json!({"value": null, "version": 1}),
             "file.read" => json!({"text": "a\nb\n", "first": 1, "last": 2, "lines": 5}),
+            // What the program wrote depends on its first word, so a test can pick the ending it wants (the streams
+            // are base64: "hi\n", "oops" and one byte that is not text).
+            "machine.exec" => match params["argv"][0].as_str() {
+                Some("bad") => json!({"code": 2, "stdout": "", "stderr": "b29wcw==",
+                    "truncated": false, "timed_out": false, "ms": 5}),
+                Some("raw") => json!({"code": 0, "stdout": "/w==", "stderr": "",
+                    "truncated": true, "timed_out": false, "ms": 6}),
+                _ => json!({"code": 0, "stdout": "aGkK", "stderr": "",
+                    "truncated": false, "timed_out": false, "ms": 4}),
+            },
             "terminal.run" => json!({"address": "t9"}),
             "terminal.send" => json!({"turn": 1, "started": true}),
             "terminal.keys" => json!({"turn": 2}),
@@ -1018,4 +1028,105 @@ fn a_core_without_machine_rename_is_unsupported_for_it_alone() {
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported, "{error}");
     assert!(rig.of("machine.rename").is_empty());
+}
+
+/// A program is run on the core's own machine or on one by name: the job is checked first, the core gets it in its own
+/// words, what the program wrote comes back as text with the exact bytes beside it when they are not text, and a
+/// program that fails is an answer, not an error.
+// TEST:commands_herdr[a_program_is_run_on_a_machine]
+#[test]
+fn a_program_is_run_on_a_machine() {
+    let (rig, live) = start(hello(&[]));
+    assert!(live.supports(CommandName::Exec));
+    let exec = |on: Option<&str>, job: ExecJob| {
+        live.execute(
+            &Command::Exec {
+                on: on.map(str::to_owned),
+                job,
+            },
+            quick(),
+        )
+    };
+    let argv = |items: &[&str]| ExecJob {
+        argv: items.iter().map(|s| (*s).to_owned()).collect(),
+        ..ExecJob::default()
+    };
+
+    // On the core's own machine there is no `on`; the answer is the program's text and its time.
+    let Reply::Exec(plain) = exec(None, argv(&["echo", "hi"])).unwrap() else {
+        panic!("not an exec")
+    };
+    assert_eq!((plain.stdout.as_str(), plain.code), ("hi\n", Some(0)));
+    assert!(plain.success() && plain.stdout_base64.is_none());
+    assert_eq!(plain.elapsed_ms, 4);
+    assert_eq!(
+        rig.of("machine.exec"),
+        [json!({"argv": ["echo", "hi"], "timeout": 60.0})]
+    );
+
+    // On a machine by name: the core names its machines by that name, and gets the folder, the variables and the input.
+    let mut job = argv(&["echo", "hi"]);
+    job.cwd = Some("/work".into());
+    job.env.insert("A".into(), "1".into());
+    job.set_input(b"hi\n");
+    job.timeout_ms = Some(2_500);
+    exec(Some("box"), job).unwrap();
+    assert_eq!(
+        rig.of("machine.exec")[1],
+        json!({"argv": ["echo", "hi"], "timeout": 2.5, "on": "box", "cwd": "/work",
+               "env": {"A": "1"}, "input": "aGkK"})
+    );
+
+    // A program that fails is a result: the code and what it wrote are the person's to read.
+    let Reply::Exec(bad) = exec(None, argv(&["bad"])).unwrap() else {
+        panic!("not an exec")
+    };
+    assert_eq!((bad.code, bad.stderr.as_str()), (Some(2), "oops"));
+    assert!(!bad.success());
+
+    // Bytes that are not text and a cut output are kept and reported, not hidden.
+    let Reply::Exec(raw) = exec(None, argv(&["raw"])).unwrap() else {
+        panic!("not an exec")
+    };
+    assert_eq!(raw.stdout_bytes().unwrap(), vec![0xff]);
+    assert_eq!(raw.stdout_base64.as_deref(), Some("/w=="));
+    assert!(raw.truncated);
+
+    // Refused before the core hears of it: no program, both forms, and an empty machine name.
+    let calls = rig.of("machine.exec").len();
+    let neither = exec(None, ExecJob::default()).unwrap_err();
+    assert_eq!(neither.action, Some(ActionRequired::InvalidInput));
+    let mut both = argv(&["ls"]);
+    both.line = Some("ls".into());
+    assert_eq!(
+        exec(None, both).unwrap_err().action,
+        Some(ActionRequired::InvalidInput)
+    );
+    // (A machine the core does not know is the core's to refuse, as for `file read`: the live test checks its words.)
+    let empty = exec(Some(""), argv(&["ls"])).unwrap_err();
+    assert_eq!(empty.action, Some(ActionRequired::InvalidInput));
+    assert_eq!(rig.of("machine.exec").len(), calls);
+}
+
+/// A core without `machine.exec` is unsupported for running a program alone, and nothing is sent.
+// TEST:commands_herdr[a_program_is_run_on_a_machine]
+#[test]
+fn a_core_without_machine_exec_is_unsupported_for_it_alone() {
+    let (rig, live) = start(hello(&["machine.exec"]));
+    assert!(!live.supports(CommandName::Exec));
+    assert!(live.supports(CommandName::FileRead));
+    let error = live
+        .execute(
+            &Command::Exec {
+                on: None,
+                job: ExecJob {
+                    argv: vec!["true".into()],
+                    ..ExecJob::default()
+                },
+            },
+            quick(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported, "{error}");
+    assert!(rig.of("machine.exec").is_empty());
 }

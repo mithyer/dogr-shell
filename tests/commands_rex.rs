@@ -10,8 +10,8 @@ mod rexcommon;
 use std::time::Duration;
 
 use dogr_shell::commands::{
-    Command, CommandName, Key, KeyCode, LayoutAction, LayoutPlacement, LayoutResult, LayoutSide,
-    MachineAdd, ReadKind, ReadScope, Reply, Terminals, WaitReason, WaitSpec,
+    Command, CommandName, ExecJob, Key, KeyCode, LayoutAction, LayoutPlacement, LayoutResult,
+    LayoutSide, MachineAdd, ReadKind, ReadScope, Reply, Terminals, WaitReason, WaitSpec,
 };
 use dogr_shell::live::{StartOptions, Terminal};
 use dogr_shell::rex::RexLive;
@@ -622,15 +622,28 @@ fn the_host_list_is_the_machine_list() {
     assert!(entries[2].endpoints.is_empty());
 }
 
-/// Rex has no file reads and no documents (D34): the two commands say so, and nothing about them goes on the wire.
+/// Rex has no file reads, no documents (D34) and no programs run beside its terminals (D38): the commands say so, and
+/// nothing about them goes on the wire.
 // TEST:commands_rex[files_and_documents_are_unsupported]
 #[test]
 fn files_and_documents_are_unsupported() {
     let (fake, _blocks, live) = start();
-    for command in [CommandName::FileRead, CommandName::DocGet] {
+    for command in [
+        CommandName::FileRead,
+        CommandName::DocGet,
+        CommandName::Exec,
+    ] {
         assert!(!live.supports(command), "{command}");
     }
     let calls = [
+        // Rex runs programs only inside its terminals, so a program run beside them has no way (D38).
+        Command::Exec {
+            on: None,
+            job: ExecJob {
+                argv: vec!["true".into()],
+                ..ExecJob::default()
+            },
+        },
         Command::FileRead {
             on: None,
             file: ReadFile {

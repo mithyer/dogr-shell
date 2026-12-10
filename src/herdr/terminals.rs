@@ -7,15 +7,16 @@ use serde_json::{Value, json};
 
 use crate::cancel::CallOptions;
 use crate::commands::{
-    CommandName, Key, MachineAdd, MachineEntry, ReadKind, ReadOutput, ReadScope, TerminalEntry,
-    Terminals, WaitOutcome, WaitReason, WaitSpec, find_machine, first_world, foreign,
+    CommandName, ExecJob, ExecOutcome, Key, MachineAdd, MachineEntry, ReadKind, ReadOutput,
+    ReadScope, TerminalEntry, Terminals, WaitOutcome, WaitReason, WaitSpec, find_machine,
+    first_world, foreign,
 };
 use crate::error::Error;
 use crate::error::ErrorKind;
 use crate::live::Terminal;
 use crate::model::{ActivityState, BackendInfo, MachineId, PaneId, ScopedMachineId};
 use crate::services::{
-    AddMachine, Document, Documents, FileAccess, FileText, MachineAdmin, ReadFile,
+    AddMachine, Document, Documents, FileAccess, FileText, MachineAdmin, MachineExec, ReadFile,
 };
 
 use super::mapping::activity_state;
@@ -141,6 +142,7 @@ impl Terminals for HerdrLive {
             CommandName::MachineRm => "machine.rm",
             CommandName::MachineConnect => "machine.connect",
             CommandName::MachineRename => "machine.rename",
+            CommandName::Exec => "machine.exec",
             CommandName::FileRead => "file.read",
             CommandName::DocGet => "doc.get",
         };
@@ -207,6 +209,20 @@ impl Terminals for HerdrLive {
         let id = self.added_machine(machine, &call)?;
         let renamed = self.connection().rename(&id, name, call)?;
         Ok(MachineEntry::from_machine(&renamed))
+    }
+
+    // TEST:commands_herdr[a_program_is_run_on_a_machine]
+    fn exec(
+        &self,
+        on: Option<&str>,
+        job: &ExecJob,
+        call: CallOptions,
+    ) -> Result<ExecOutcome, Error> {
+        // The request is checked before the machine is looked at, so a bad job never reaches the core.
+        let request = job.to_request()?;
+        let machine = self.machine_named(on)?;
+        let reply = self.connection().exec_with(&machine, &request, call)?;
+        Ok(ExecOutcome::from_reply(&reply))
     }
 
     // TEST:commands_herdr[machines_files_and_documents_are_read]

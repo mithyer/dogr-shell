@@ -5,7 +5,6 @@
 //! DOGR: derived from herdr-app `src/hc.rs` at 2d1464e (Apache-2.0); see NOTICE.
 
 mod attachment;
-mod base64;
 pub mod channel;
 pub mod connection;
 pub mod errors;

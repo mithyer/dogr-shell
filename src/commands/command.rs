@@ -5,6 +5,7 @@
 //! JSON a script reads is exactly the Rust value a program would see. Nothing here is specific to one backend.
 
 use std::fmt;
+use std::time::Duration;
 
 use serde::de::Error as _;
 use serde::ser::SerializeMap;
@@ -14,8 +15,9 @@ use serde_json::{Value, json};
 use crate::error::Error;
 use crate::live::{StartOptions, Terminal};
 use crate::model::{BackendKind, Pane, Redactor};
-use crate::services::{Document, FileText, ReadFile};
+use crate::services::{Document, FileText, MACHINE_DIAL_TIMEOUT, ReadFile};
 
+use super::exec::{ExecJob, ExecOutcome};
 use super::key::Key;
 use super::layout::{LayoutAction, LayoutResult};
 use super::machine::{MachineAdd, MachineEntry};
@@ -67,6 +69,8 @@ pub enum CommandName {
     MachineConnect,
     /// Give an added machine a new name.
     MachineRename,
+    /// Run a program on a machine without a terminal and collect its output.
+    Exec,
     /// Read lines of a text file on a machine (herdr-core only).
     FileRead,
     /// Read a named document of a machine (herdr-core only).
@@ -75,7 +79,7 @@ pub enum CommandName {
 
 impl CommandName {
     /// Every command, in the order the documentation lists them.
-    pub const ALL: [CommandName; 20] = [
+    pub const ALL: [CommandName; 21] = [
         CommandName::Ls,
         CommandName::Get,
         CommandName::Run,
@@ -94,6 +98,7 @@ impl CommandName {
         CommandName::MachineRm,
         CommandName::MachineConnect,
         CommandName::MachineRename,
+        CommandName::Exec,
         CommandName::FileRead,
         CommandName::DocGet,
     ];
@@ -119,6 +124,7 @@ impl CommandName {
             CommandName::MachineRm => "machine_rm",
             CommandName::MachineConnect => "machine_connect",
             CommandName::MachineRename => "machine_rename",
+            CommandName::Exec => "exec",
             CommandName::FileRead => "file_read",
             CommandName::DocGet => "doc_get",
         }
@@ -258,6 +264,14 @@ pub enum Command {
         /// Its new name. Addresses that use the old one stop working.
         name: String,
     },
+    /// Run a program on a machine without a terminal and collect its output.
+    Exec {
+        /// The machine to run it on: its name or id as `machine_ls` shows it; the backend's own machine when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<String>,
+        /// What to run, with its directory, variables, input and limit.
+        job: ExecJob,
+    },
     /// Read lines of a text file.
     FileRead {
         /// The machine that holds the file: its name or id as `machine_ls` shows it; the backend's own machine when
@@ -283,6 +297,24 @@ fn yes() -> bool {
 }
 
 impl Command {
+    /// How long a call of this command may wait for the backend, when that is longer than the usual step.
+    ///
+    /// A program may run for minutes and a machine may need a login, so the caller's usual short deadline would cut
+    /// the call before the backend has answered; the call is not repeated, so cutting it loses the answer for good.
+    ///
+    /// # Returns
+    /// The deadline the command needs, or `None` when the caller's own is enough.
+    // TEST:commands_model[a_command_that_waits_longer_says_so]
+    pub fn deadline(&self) -> Option<Duration> {
+        match self {
+            Command::Exec { job, .. } => Some(job.deadline()),
+            Command::MachineAdd { .. } | Command::MachineConnect { .. } => {
+                Some(MACHINE_DIAL_TIMEOUT)
+            }
+            _ => None,
+        }
+    }
+
     /// The name of the command.
     pub fn name(&self) -> CommandName {
         match self {
@@ -304,6 +336,7 @@ impl Command {
             Command::MachineRm { .. } => CommandName::MachineRm,
             Command::MachineConnect { .. } => CommandName::MachineConnect,
             Command::MachineRename { .. } => CommandName::MachineRename,
+            Command::Exec { .. } => CommandName::Exec,
             Command::FileRead { .. } => CommandName::FileRead,
             Command::DocGet { .. } => CommandName::DocGet,
         }
@@ -411,6 +444,8 @@ pub enum Reply {
     MachineConnect(MachineEntry),
     /// The machine under its new name.
     MachineRename(MachineEntry),
+    /// What the program left behind (also when it failed: the program's own failure is a result, not an error).
+    Exec(ExecOutcome),
     /// The lines of a file.
     FileRead(FileText),
     /// The document and its version.
@@ -439,6 +474,7 @@ impl Reply {
             Reply::MachineRm => CommandName::MachineRm,
             Reply::MachineConnect(_) => CommandName::MachineConnect,
             Reply::MachineRename(_) => CommandName::MachineRename,
+            Reply::Exec(_) => CommandName::Exec,
             Reply::FileRead(_) => CommandName::FileRead,
             Reply::DocGet(_) => CommandName::DocGet,
         }

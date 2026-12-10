@@ -9,6 +9,7 @@
 //! (and [`Terminals::supports`] says so beforehand) instead of doing something a little different.
 
 mod command;
+mod exec;
 mod key;
 mod layout;
 mod machine;
@@ -25,6 +26,7 @@ use crate::watch::{WatchState, WorldWatch};
 pub use command::{
     BackendRef, Command, CommandName, ENVELOPE_SCHEMA, Envelope, Reply, TerminalEntry,
 };
+pub use exec::{ExecJob, ExecOutcome};
 pub use key::{Key, KeyCode};
 pub use layout::{LayoutAction, LayoutPlacement, LayoutResult, LayoutSide};
 pub use machine::{MachineAdd, MachineEntry, find as find_machine};
@@ -402,6 +404,34 @@ pub trait Terminals: Live {
         Err(self.unsupported("way to rename a machine"))
     }
 
+    /// Runs a program on a machine without a terminal and collects its output.
+    ///
+    /// The call changes things (a program may do anything), so a lost answer is `OutcomeUnknown` and the program is
+    /// never run twice. A program that ends with a failing exit code, a signal or the time limit is an answer, not an
+    /// error: read [`ExecOutcome::success`].
+    ///
+    /// # Parameters
+    /// - `on`: the machine's name or id as [`Terminals::machines`] shows it; the backend's own host when `None`.
+    /// - `job`: what to run.
+    /// - `call`: deadline and cancellation; [`Command::deadline`] says how long this job needs.
+    ///
+    /// # Returns
+    /// What the program left behind.
+    ///
+    /// # Errors
+    /// `Protocol` with `ActionRequired::InvalidInput` for a job that is not usable (nothing is sent); `NotFound` for a
+    /// machine that is not there; `Unsupported`; `Transport`, `Timeout`, `OutcomeUnknown`.
+    // TEST:commands_herdr[a_program_is_run_on_a_machine]
+    fn exec(
+        &self,
+        on: Option<&str>,
+        job: &ExecJob,
+        call: CallOptions,
+    ) -> Result<ExecOutcome, Error> {
+        let _ = (on, job, call);
+        Err(self.unsupported("way to run a program on a machine"))
+    }
+
     /// Reads lines of a text file on a machine.
     ///
     /// # Parameters
@@ -528,6 +558,7 @@ pub trait Terminals: Live {
             Command::MachineRename { machine, name } => {
                 Reply::MachineRename(self.machine_rename(machine, name, call)?)
             }
+            Command::Exec { on, job } => Reply::Exec(self.exec(on.as_deref(), job, call)?),
             Command::FileRead { on, file } => {
                 Reply::FileRead(self.read_file(on.as_deref(), file, call)?)
             }

@@ -14,26 +14,24 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 use super::attachment::display_json;
-use super::base64;
 use super::connection::Connection;
 use super::mapping::{self, MapInput};
+use crate::base64;
 use crate::cancel::CallOptions;
 use crate::error::{ActionRequired, Error, ErrorKind};
 use crate::limits::LimitKind;
 use crate::model::{ConnectionId, Machine, PaneId, ScopedMachineId};
 use crate::services::{
-    AddMachine, Document, Documents, ExecReply, FileAccess, FileText, FileTransfer, MachineAdmin,
-    MachineExec, ReadFile, RunOptions, TerminalAdmin,
+    AddMachine, Document, Documents, EXEC_SLACK, ExecProgram, ExecReply, ExecRequest, FileAccess,
+    FileText, FileTransfer, MACHINE_DIAL_TIMEOUT, MachineAdmin, MachineExec, ReadFile, RunOptions,
+    TerminalAdmin,
 };
 
 /// How long `machine.add` may take: it dials the machine, and a machine that needs a login or a slow link takes a
 /// while.
-const ADD_TIMEOUT: Duration = Duration::from_secs(90);
+const ADD_TIMEOUT: Duration = MACHINE_DIAL_TIMEOUT;
 /// How long `machine.connect` may take: it waits for the dial.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
-/// How much longer than the program's own limit `machine.exec` waits for the core's answer (the core needs a
-/// moment to end the program and to send the result over a slow link).
-const EXEC_SLACK: Duration = Duration::from_secs(3);
+const CONNECT_TIMEOUT: Duration = MACHINE_DIAL_TIMEOUT;
 /// The core's own limit for one file put (`terminal.put`), in bytes.
 const PUT_LIMIT: usize = 8 << 20;
 
@@ -305,23 +303,32 @@ impl MachineAdmin for Connection {
 }
 
 impl MachineExec for Connection {
-    // TEST:herdr_services[a_program_is_run_and_its_output_is_read]
-    fn exec(
+    // TEST:herdr_services[a_program_is_run_and_its_output_is_read, a_program_is_run_with_input_and_environment]
+    fn exec_with(
         &self,
         machine: &ScopedMachineId,
-        argv: &[String],
-        cwd: Option<&str>,
-        program_timeout: Duration,
+        request: &ExecRequest,
         options: CallOptions,
     ) -> Result<ExecReply, Error> {
         require(self, "machine.exec")?;
-        if argv.is_empty() {
-            return Err(invalid("a program to run is needed"));
-        }
-        let mut params = json!({ "argv": argv, "timeout": program_timeout.as_secs_f64() });
+        request.check()?;
+        let program_timeout = request.timeout;
+        // The core takes `argv` or `line`, never both; the keys it does not need are left out, so a plain run sends
+        // what it always did.
+        let mut params = match &request.program {
+            ExecProgram::Argv(argv) => json!({ "argv": argv }),
+            ExecProgram::Line(line) => json!({ "line": line }),
+        };
+        params["timeout"] = program_timeout.as_secs_f64().into();
         route(self, &mut params, machine);
-        if let Some(cwd) = cwd {
-            params["cwd"] = cwd.into();
+        if let Some(cwd) = &request.cwd {
+            params["cwd"] = cwd.as_str().into();
+        }
+        if !request.env.is_empty() {
+            params["env"] = json!(request.env);
+        }
+        if !request.input.is_empty() {
+            params["input"] = base64::encode(&request.input).into();
         }
         let options = with_default(options, program_timeout + EXEC_SLACK).mutating();
         let reply = self.call("machine.exec", params, options)?;

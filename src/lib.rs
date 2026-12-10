@@ -15,6 +15,9 @@
 
 pub mod attachment;
 pub mod backend;
+// Base64 for the herdr-core wire and for the bytes a command carries in JSON; a build without any adapter has no caller.
+#[cfg(any(feature = "herdr", feature = "rex"))]
+pub(crate) mod base64;
 pub mod cancel;
 pub mod change;
 // The terminal commands (`ls`, `send`, `keys`, ...) both adapters answer; a build without any has no caller.
@@ -50,7 +53,8 @@ pub use fixture::FixtureBackend;
 pub use limits::{LimitKind, Limits};
 pub use model::*;
 pub use services::{
-    AddMachine, Document, Documents, ExecReply, FileAccess, FileText, FileTransfer, MachineAdmin,
+    AddMachine, Document, Documents, EXEC_DEFAULT_TIMEOUT, EXEC_MAX_INPUT, EXEC_SLACK, ExecProgram,
+    ExecReply, ExecRequest, FileAccess, FileText, FileTransfer, MACHINE_DIAL_TIMEOUT, MachineAdmin,
     MachineExec, ReadFile, RunOptions, TerminalAdmin,
 };
 pub use stream::{

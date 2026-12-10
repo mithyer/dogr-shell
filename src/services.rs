@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cancel::CallOptions;
-use crate::error::{Error, ErrorKind};
+use crate::error::{ActionRequired, Error, ErrorKind};
 use crate::model::{ConnectionId, Machine, PaneId, ScopedMachineId, Size};
 use crate::stream::DisplayFacts;
 
@@ -240,21 +240,150 @@ impl ExecReply {
     }
 }
 
+/// What to run: a program with its arguments, or one line for the machine's shell.
+// TEST:herdr_services[a_program_is_run_with_input_and_environment]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecProgram {
+    /// A program and its arguments, passed as they are (never joined into a shell line, so nothing needs quoting).
+    Argv(Vec<String>),
+    /// One line the machine's own shell runs (`sh -c`), for a caller that wants pipes, globs or variables.
+    Line(String),
+}
+
+/// A request to run one program on a machine without a terminal.
+///
+/// Build one with [`ExecRequest::new`] and set the fields that differ from the defaults. The library checks the
+/// request before it sends anything ([`ExecRequest::check`]).
+// TEST:herdr_services[a_program_is_run_with_input_and_environment]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecRequest {
+    /// What to run.
+    pub program: ExecProgram,
+    /// The working directory there; the machine's home when absent.
+    pub cwd: Option<String>,
+    /// Environment variables added to the program's environment. A value is visible to anyone who can list that
+    /// machine's processes, so a secret goes in [`ExecRequest::input`] instead.
+    pub env: BTreeMap<String, String>,
+    /// Bytes written to the program's standard input, which is then closed (at most [`EXEC_MAX_INPUT`]).
+    pub input: Vec<u8>,
+    /// How long the program may run before the backend ends it; the backend keeps its own upper limit.
+    pub timeout: Duration,
+}
+
+/// How much standard input one [`ExecRequest`] may carry, in bytes (the core's own limit).
+pub const EXEC_MAX_INPUT: usize = 8 << 20;
+
+/// How long a program may run when the caller names no limit.
+pub const EXEC_DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How much longer than a program's own limit a call waits for the backend's answer (the backend needs a moment to
+/// end the program and to send the result over a slow link).
+pub const EXEC_SLACK: Duration = Duration::from_secs(3);
+
+/// How long a call that dials a machine (`machine.add`, `machine.connect`) may take: a machine that needs a login or
+/// a slow link takes a while.
+pub const MACHINE_DIAL_TIMEOUT: Duration = Duration::from_secs(90);
+
+impl ExecRequest {
+    /// A request for a program with the default limit, no input, no extra environment and the machine's home.
+    ///
+    /// * `program` - what to run.
+    pub fn new(program: ExecProgram) -> ExecRequest {
+        ExecRequest {
+            program,
+            cwd: None,
+            env: BTreeMap::new(),
+            input: Vec::new(),
+            timeout: EXEC_DEFAULT_TIMEOUT,
+        }
+    }
+
+    /// Checks what the library can check without asking the backend.
+    ///
+    /// # Errors
+    /// `Protocol` with `InvalidInput` for a program list that is empty or starts with an empty program, an empty
+    /// line, an empty working directory, a variable name that is empty or contains `=`, input larger than
+    /// [`EXEC_MAX_INPUT`], or a limit of zero. Nothing is sent then.
+    // TEST:herdr_services[a_program_is_run_with_input_and_environment]
+    pub fn check(&self) -> Result<(), Error> {
+        let invalid = |text: &str| {
+            Error::new(ErrorKind::Protocol, text).with_action(ActionRequired::InvalidInput)
+        };
+        match &self.program {
+            ExecProgram::Argv(argv) => {
+                if argv.first().is_none_or(|program| program.is_empty()) {
+                    return Err(invalid("a program to run is needed"));
+                }
+            }
+            ExecProgram::Line(line) => {
+                if line.trim().is_empty() {
+                    return Err(invalid("a line to run is needed"));
+                }
+            }
+        }
+        if self.cwd.as_deref() == Some("") {
+            return Err(invalid("the working directory is empty"));
+        }
+        if self
+            .env
+            .keys()
+            .any(|name| name.is_empty() || name.contains('='))
+        {
+            return Err(invalid(
+                "an environment variable needs a name that is not empty and has no `=`",
+            ));
+        }
+        if self.input.len() > EXEC_MAX_INPUT {
+            return Err(invalid(&format!(
+                "the input is {} bytes; at most {EXEC_MAX_INPUT} can be sent",
+                self.input.len()
+            )));
+        }
+        if self.timeout.is_zero() {
+            return Err(invalid("the time limit of the program is zero"));
+        }
+        Ok(())
+    }
+}
+
 /// Runs a program on a machine without a terminal and collects its output (git facts, a probe, an installer).
 pub trait MachineExec {
     /// Runs a program and waits for it to end.
     ///
-    /// The arguments are passed as they are, never joined into a shell line, so nothing in them needs quoting.
     /// The call is sent as a mutating call: a program may have effects, so a lost reply is `OutcomeUnknown` and
     /// the library never runs it again.
+    ///
+    /// # Parameters
+    /// - `machine`: where to run it.
+    /// - `request`: what to run, with its directory, environment, input and time limit.
+    /// - `options`: deadline and cancellation of the call. Its default wait is the request's limit plus a few
+    ///   seconds, so a program that runs to its limit still reports.
+    ///
+    /// # Returns
+    /// What the program left behind, also when it failed or timed out.
+    ///
+    /// # Errors
+    /// What [`ExecRequest::check`] says (nothing is sent); `Unsupported`, `NotFound`, `Transport`, `Timeout`,
+    /// `OutcomeUnknown`.
+    // TEST:herdr_services[a_program_is_run_with_input_and_environment]
+    fn exec_with(
+        &self,
+        machine: &ScopedMachineId,
+        request: &ExecRequest,
+        options: CallOptions,
+    ) -> Result<ExecReply, Error>;
+
+    /// Runs a program given as a list, with nothing but a directory and a limit: [`MachineExec::exec_with`] for the
+    /// common case.
+    ///
+    /// The arguments are passed as they are, never joined into a shell line, so nothing in them needs quoting.
     ///
     /// # Parameters
     /// - `machine`: where to run it.
     /// - `argv`: the program and its arguments; not empty.
     /// - `cwd`: the working directory there (the machine's home when absent).
     /// - `program_timeout`: how long the program may run before the backend ends it.
-    /// - `options`: deadline and cancellation of the call. Its default wait is `program_timeout` plus a few
-    ///   seconds, so a program that runs to its limit still reports.
+    /// - `options`: deadline and cancellation of the call, as for [`MachineExec::exec_with`].
     ///
     /// # Returns
     /// What the program left behind, also when it failed or timed out.
@@ -262,6 +391,7 @@ pub trait MachineExec {
     /// # Errors
     /// `Protocol` with `InvalidInput` for an empty `argv`; `Unsupported`, `NotFound`, `Transport`, `Timeout`,
     /// `OutcomeUnknown`.
+    // TEST:herdr_services[a_program_is_run_and_its_output_is_read]
     fn exec(
         &self,
         machine: &ScopedMachineId,
@@ -269,7 +399,12 @@ pub trait MachineExec {
         cwd: Option<&str>,
         program_timeout: Duration,
         options: CallOptions,
-    ) -> Result<ExecReply, Error>;
+    ) -> Result<ExecReply, Error> {
+        let mut request = ExecRequest::new(ExecProgram::Argv(argv.to_vec()));
+        request.cwd = cwd.map(str::to_owned);
+        request.timeout = program_timeout;
+        self.exec_with(machine, &request, options)
+    }
 }
 
 /// How to start a terminal.

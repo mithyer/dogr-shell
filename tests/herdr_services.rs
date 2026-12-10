@@ -12,9 +12,10 @@ use std::time::Duration;
 use common::{connect, connect_with};
 use dogr_shell::herdr::Connection;
 use dogr_shell::{
-    ActionRequired, AddMachine, CallOptions, ConnectionId, DisplayFacts, Documents, ErrorKind,
-    FileAccess, FileTransfer, LimitKind, Limits, LinkState, MachineAdmin, MachineExec, MachineId,
-    Origin, PaneId, ReadFile, RouteKind, RunOptions, ScopedMachineId, Size, TerminalAdmin,
+    ActionRequired, AddMachine, CallOptions, ConnectionId, DisplayFacts, Documents, EXEC_MAX_INPUT,
+    ErrorKind, ExecProgram, ExecRequest, FileAccess, FileTransfer, LimitKind, Limits, LinkState,
+    MachineAdmin, MachineExec, MachineId, Origin, PaneId, ReadFile, RouteKind, RunOptions,
+    ScopedMachineId, Size, TerminalAdmin,
 };
 use serde_json::json;
 
@@ -445,6 +446,71 @@ fn a_program_is_run_and_its_output_is_read() {
         .exec(&host(), &[], None, Duration::from_secs(1), quick())
         .unwrap_err();
     assert_eq!(empty.action, Some(ActionRequired::InvalidInput));
+    finish(conn, core);
+}
+
+/// A request with a shell line, a directory, variables and input is sent in the core's own words: `line` instead of
+/// `argv`, the input as base64, and only the keys that were set. A request the library can see is wrong is refused
+/// before any call.
+// TEST:herdr_services[a_program_is_run_with_input_and_environment]
+#[test]
+fn a_program_is_run_with_input_and_environment() {
+    let (conn, core) = connect(|core| {
+        core.handshake();
+        let (id, method, params) = core.request();
+        assert_eq!(method, "machine.exec");
+        // "hi\n" in base64; the line form has no `argv`, and the variables go as an object.
+        assert_eq!(
+            params,
+            json!({"line": "cat | wc -c", "timeout": 60.0, "on": "box-id", "cwd": "/work",
+                   "env": {"A": "1", "B": ""}, "input": "aGkK"})
+        );
+        core.reply(
+            id,
+            json!({"code": 3, "stdout": "", "stderr": "", "truncated": false, "timed_out": false, "ms": 7}),
+        );
+        // Without variables and input the call is as plain as before: no `env` and no `input` keys.
+        let (id, _, params) = core.request();
+        assert_eq!(params, json!({"argv": ["true"], "timeout": 60.0}));
+        core.reply(
+            id,
+            json!({"code": 0, "stdout": "", "stderr": "", "truncated": false, "timed_out": false, "ms": 1}),
+        );
+        core.drain();
+    });
+    let mut request = ExecRequest::new(ExecProgram::Line("cat | wc -c".into()));
+    request.cwd = Some("/work".into());
+    request.env = BTreeMap::from([("A".into(), "1".into()), ("B".into(), String::new())]);
+    request.input = b"hi\n".to_vec();
+    let failed = conn.exec_with(&boxed(), &request, quick()).unwrap();
+    // A program that ends with a code is a result, not an error.
+    assert_eq!((failed.code, failed.success()), (Some(3), false));
+    let plain = ExecRequest::new(ExecProgram::Argv(vec!["true".into()]));
+    assert!(conn.exec_with(&host(), &plain, quick()).unwrap().success());
+
+    // Refused before any call, each with the action that says the request is the caller's to change.
+    let with = |change: &dyn Fn(&mut ExecRequest)| {
+        let mut bad = ExecRequest::new(ExecProgram::Argv(vec!["true".into()]));
+        change(&mut bad);
+        conn.exec_with(&host(), &bad, quick()).unwrap_err()
+    };
+    let refusals = [
+        with(&|r| r.program = ExecProgram::Argv(Vec::new())),
+        with(&|r| r.program = ExecProgram::Argv(vec![String::new()])),
+        with(&|r| r.program = ExecProgram::Line("  ".into())),
+        with(&|r| r.cwd = Some(String::new())),
+        with(&|r| r.env = BTreeMap::from([(String::new(), "x".into())])),
+        with(&|r| r.env = BTreeMap::from([("A=B".into(), "x".into())])),
+        with(&|r| r.input = vec![0; EXEC_MAX_INPUT + 1]),
+        with(&|r| r.timeout = Duration::ZERO),
+    ];
+    for error in &refusals {
+        assert_eq!(error.action, Some(ActionRequired::InvalidInput), "{error}");
+    }
+    // Exactly the limit is allowed.
+    let mut limit = ExecRequest::new(ExecProgram::Argv(vec!["true".into()]));
+    limit.input = vec![0; EXEC_MAX_INPUT];
+    assert!(limit.check().is_ok());
     finish(conn, core);
 }
 

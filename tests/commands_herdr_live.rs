@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use common::isolated::IsolatedCore;
 use dogr_shell::commands::{
-    Command, Key, MachineAdd, ReadKind, ReadScope, Reply, Terminals, WaitReason, WaitSpec,
+    Command, ExecJob, Key, MachineAdd, ReadKind, ReadScope, Reply, Terminals, WaitReason, WaitSpec,
 };
 use dogr_shell::herdr::HerdrLive;
 use dogr_shell::live::{Live, Route, StartOptions, Terminal};
@@ -403,6 +403,103 @@ fn machines_files_and_documents_work_on_a_real_core() {
             live.execute(&Command::MachineLs, call()).unwrap(),
             Reply::MachineLs(list) if list.len() == machines.len()
         ));
+        live.close();
+    }
+    assert_eq!(core.shutdown(), Vec::<u32>::new(), "processes left behind");
+}
+
+/// A program is run on a real core: its output, folder, variables and input arrive as sent, a failing program is an
+/// answer with its code and its error text, bytes that are not text are kept, a program that runs past its limit is
+/// ended and says so, and a program the machine cannot start and a machine nobody has are refused by the core.
+// TEST:commands_herdr_live[a_program_is_run_on_a_real_core]
+#[test]
+#[ignore = "needs herdr-core: set DOGR_SHELL_HC"]
+fn a_program_is_run_on_a_real_core() {
+    let core = IsolatedCore::start();
+    {
+        let live = open(&core);
+        let machines = live.machines(call()).expect("machine ls");
+        // The command's own deadline, as the command line uses it, so a program may run as long as it asked.
+        let exec = |on: Option<&str>, job: ExecJob| {
+            let command = Command::Exec {
+                on: on.map(str::to_owned),
+                job,
+            };
+            let options = command
+                .deadline()
+                .map_or_else(call, CallOptions::with_timeout);
+            live.execute(&command, options).map(|reply| match reply {
+                Reply::Exec(outcome) => outcome,
+                other => panic!("not an exec: {other:?}"),
+            })
+        };
+        let argv = |items: &[&str]| ExecJob {
+            argv: items.iter().map(|s| (*s).to_owned()).collect(),
+            ..ExecJob::default()
+        };
+        let line = |text: &str| ExecJob {
+            line: Some(text.to_owned()),
+            ..ExecJob::default()
+        };
+
+        // A plain program, on the host and by the host's own name.
+        let hi = exec(None, argv(&["echo", "hi"])).expect("echo");
+        assert_eq!((hi.stdout.as_str(), hi.code), ("hi\n", Some(0)));
+        assert!(hi.success() && !hi.truncated && !hi.timed_out);
+        let by_name = exec(Some(&machines[0].name), argv(&["echo", "named"])).expect("by name");
+        assert_eq!(by_name.stdout, "named\n");
+
+        // The folder and the variables reach a shell line, which can use a pipe and a variable.
+        let mut job = line("echo \"$DOGR_A/$DOGR_B\"; pwd -P");
+        job.cwd = Some(core.root.to_str().unwrap().to_owned());
+        job.env.insert("DOGR_A".into(), "one".into());
+        job.env.insert("DOGR_B".into(), String::new());
+        let shell = exec(None, job).expect("line");
+        let folder = std::fs::canonicalize(&core.root).unwrap();
+        assert_eq!(
+            shell.stdout,
+            format!("one/\n{}\n", folder.display()),
+            "{shell:?}"
+        );
+
+        // The input is the program's standard input and is closed after it, so `cat` ends.
+        let mut job = argv(&["cat"]);
+        job.set_input(b"hello\n\0world");
+        let echoed = exec(None, job).expect("cat");
+        assert_eq!(echoed.stdout_bytes().unwrap(), b"hello\n\0world");
+
+        // A program that fails is an answer: its code and its error text, not an error of the command.
+        let failed = exec(None, line("echo oops >&2; exit 3")).expect("failing program");
+        assert_eq!((failed.code, failed.stderr.as_str()), (Some(3), "oops\n"));
+        assert!(!failed.success() && failed.stdout.is_empty());
+
+        // Bytes that are not text: the text has the replacement character, the exact bytes are beside it.
+        let raw = exec(None, argv(&["printf", "\\377"])).expect("printf");
+        assert_eq!(raw.stdout_bytes().unwrap(), vec![0xff]);
+        assert_eq!(raw.stdout_base64.as_deref(), Some("/w=="));
+
+        // A program that runs past its limit is ended, and the answer says so well before the program would end.
+        let started = Instant::now();
+        let mut job = argv(&["sleep", "20"]);
+        job.timeout_ms = Some(500);
+        let slow = exec(None, job).expect("timeout");
+        assert!(slow.timed_out && !slow.success(), "{slow:?}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{slow:?}");
+
+        // A program the machine cannot start is the core's refusal, in its own words (it never ran, so there is no
+        // code); and a machine nobody has is not found.
+        let missing = exec(None, argv(&["dogr-no-such-program"])).unwrap_err();
+        assert_eq!(
+            missing.backend_kind.as_deref(),
+            Some("spawn_failed"),
+            "{missing}"
+        );
+        assert!(
+            missing.message.contains("dogr-no-such-program"),
+            "{missing}"
+        );
+        let error = exec(Some("no-such-machine"), argv(&["true"])).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound, "{error}");
         live.close();
     }
     assert_eq!(core.shutdown(), Vec::<u32>::new(), "processes left behind");

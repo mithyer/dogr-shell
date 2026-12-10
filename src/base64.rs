@@ -1,4 +1,5 @@
-//! Standard base64 (RFC 4648, with padding), which herdr-core uses for file bytes and program output.
+//! Standard base64 (RFC 4648, with padding), which herdr-core uses for file bytes and program output and which the
+//! commands use for bytes inside JSON.
 //!
 //! Small enough to keep here instead of a dependency. The decoder is strict: a character outside the alphabet, a
 //! wrong length or padding in the middle is an error, so a damaged reply is reported and never half read.
@@ -13,7 +14,7 @@ const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 ///
 /// # Returns
 /// The text, four characters for every three bytes (rounded up).
-// TEST:herdr::base64::tests[round_trips_and_matches_the_rfc_vectors]
+// TEST:base64::tests[round_trips_and_matches_the_rfc_vectors]
 pub(crate) fn encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -55,7 +56,7 @@ fn value(c: u8) -> Option<u32> {
 /// # Returns
 /// The bytes, or `None` for any damage: a foreign character, a bad length, padding anywhere but the end, or
 /// leftover bits that are not zero.
-// TEST:herdr::base64::tests[refuses_every_kind_of_damage]
+// TEST:base64::tests[refuses_every_kind_of_damage]
 pub(crate) fn decode(text: &str) -> Option<Vec<u8>> {
     let bytes = text.as_bytes();
     if !bytes.len().is_multiple_of(4) {
@@ -92,7 +93,7 @@ mod tests {
     use super::{decode, encode};
 
     /// The vectors of RFC 4648 section 10 encode and decode both ways, and every length round-trips.
-    // TEST:herdr::base64::tests[round_trips_and_matches_the_rfc_vectors]
+    // TEST:base64::tests[round_trips_and_matches_the_rfc_vectors]
     #[test]
     fn round_trips_and_matches_the_rfc_vectors() {
         for (plain, text) in [
@@ -116,7 +117,7 @@ mod tests {
     }
 
     /// Damaged text is refused as a whole, never half read.
-    // TEST:herdr::base64::tests[refuses_every_kind_of_damage]
+    // TEST:base64::tests[refuses_every_kind_of_damage]
     #[test]
     fn refuses_every_kind_of_damage() {
         for bad in [

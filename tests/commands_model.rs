@@ -4,17 +4,20 @@
 #![cfg(any(feature = "herdr", feature = "rex"))]
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use dogr_shell::commands::{
-    BackendRef, Command, CommandName, DEFAULT_WAIT_MS, ENVELOPE_SCHEMA, Envelope, Key,
-    LayoutAction, LayoutPlacement, LayoutResult, LayoutSide, MachineAdd, MachineEntry, ReadKind,
-    ReadOutput, ReadScope, Reply, TerminalEntry, WaitOutcome, WaitReason, WaitSpec, find_machine,
+    BackendRef, Command, CommandName, DEFAULT_WAIT_MS, ENVELOPE_SCHEMA, Envelope, ExecJob,
+    ExecOutcome, Key, LayoutAction, LayoutPlacement, LayoutResult, LayoutSide, MachineAdd,
+    MachineEntry, ReadKind, ReadOutput, ReadScope, Reply, TerminalEntry, WaitOutcome, WaitReason,
+    WaitSpec, find_machine,
 };
 use dogr_shell::live::{StartOptions, Terminal};
 use dogr_shell::{
-    Activity, ActivityState, Axis, BackendKind, ConnectionId, Document, Error, ErrorKind, FileText,
-    LinkState, MachineId, Origin, Pane, PaneId, ReadFile, Route, RouteKind, ScopedMachineId,
-    SizeOwner,
+    Activity, ActivityState, Axis, BackendKind, ConnectionId, Document, EXEC_DEFAULT_TIMEOUT,
+    EXEC_SLACK, Error, ErrorKind, ExecProgram, ExecReply, FileText, LinkState,
+    MACHINE_DIAL_TIMEOUT, MachineId, Origin, Pane, PaneId, ReadFile, Route, RouteKind,
+    ScopedMachineId, SizeOwner,
 };
 use serde_json::{Value, json};
 
@@ -124,6 +127,17 @@ fn every_command() -> Vec<Command> {
             machine: "box".into(),
             name: "shelf".into(),
         },
+        Command::Exec {
+            on: Some("box".into()),
+            job: ExecJob {
+                argv: vec!["git".into(), "status".into()],
+                cwd: Some("/w".into()),
+                env: BTreeMap::from([("A".to_owned(), "1".to_owned())]),
+                input_base64: Some("aGk=".into()),
+                timeout_ms: Some(5_000),
+                ..ExecJob::default()
+            },
+        },
         Command::FileRead {
             on: Some("box".into()),
             file: ReadFile {
@@ -176,6 +190,12 @@ fn reply_to(command: &Command) -> Reply {
         Command::MachineRm { .. } => Reply::MachineRm,
         Command::MachineConnect { .. } => Reply::MachineConnect(machine_entry()),
         Command::MachineRename { .. } => Reply::MachineRename(machine_entry()),
+        Command::Exec { .. } => Reply::Exec(ExecOutcome {
+            code: Some(0),
+            stdout: "ok\n".into(),
+            elapsed_ms: 12,
+            ..ExecOutcome::default()
+        }),
         Command::FileRead { .. } => Reply::FileRead(FileText {
             text: "a\nb\n".into(),
             first: 2,
@@ -342,6 +362,7 @@ fn every_command_has_a_name_and_one_variant_each() {
             "machine_rm",
             "machine_connect",
             "machine_rename",
+            "exec",
             "file_read",
             "doc_get"
         ]
@@ -371,7 +392,8 @@ fn every_command_has_a_name_and_one_variant_each() {
             "machine_add",
             "machine_rm",
             "machine_connect",
-            "machine_rename"
+            "machine_rename",
+            "exec"
         ]
     );
 }
@@ -898,6 +920,179 @@ fn a_file_and_a_document_request_are_plain_objects() {
         serde_json::from_value::<Reply>(serde_json::to_value(&never).unwrap()).unwrap(),
         never
     );
+}
+
+/// A job becomes the library's request with every field carried over, and what cannot be a request is refused
+/// before anything is sent.
+// TEST:commands_model[an_exec_job_becomes_a_request_or_is_refused]
+#[test]
+fn an_exec_job_becomes_a_request_or_is_refused() {
+    let job = ExecJob {
+        argv: vec!["git".into(), "status".into()],
+        cwd: Some("/w".into()),
+        env: BTreeMap::from([("A".to_owned(), "1".to_owned())]),
+        input_base64: Some("aGk=".into()),
+        timeout_ms: Some(5_000),
+        ..ExecJob::default()
+    };
+    let request = job.to_request().unwrap();
+    assert_eq!(
+        request.program,
+        ExecProgram::Argv(vec!["git".into(), "status".into()])
+    );
+    assert_eq!(request.cwd.as_deref(), Some("/w"));
+    assert_eq!(request.env.get("A").map(String::as_str), Some("1"));
+    assert_eq!(request.input, b"hi");
+    assert_eq!(request.timeout, Duration::from_secs(5));
+    // A line stands for the shell's own `sh -c`.
+    let line = ExecJob {
+        line: Some("ls | wc -l".into()),
+        ..ExecJob::default()
+    };
+    let request = line.to_request().unwrap();
+    assert_eq!(request.program, ExecProgram::Line("ls | wc -l".into()));
+    assert_eq!(request.timeout, EXEC_DEFAULT_TIMEOUT);
+    // `set_input` is the way to put bytes in: it writes the base64 a script would have written.
+    let mut with_input = ExecJob::default();
+    with_input.set_input(b"hi");
+    assert_eq!(with_input.input_base64.as_deref(), Some("aGk="));
+    // Every one of these is a request the person must change; the library names them as invalid input.
+    let argv = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let bad = [
+        ExecJob::default(),
+        ExecJob {
+            argv: argv(&["ls"]),
+            line: Some("ls".into()),
+            ..ExecJob::default()
+        },
+        ExecJob {
+            argv: argv(&[""]),
+            ..ExecJob::default()
+        },
+        ExecJob {
+            line: Some("  ".into()),
+            ..ExecJob::default()
+        },
+        ExecJob {
+            argv: argv(&["ls"]),
+            input_base64: Some("not base64!".into()),
+            ..ExecJob::default()
+        },
+        ExecJob {
+            argv: argv(&["ls"]),
+            timeout_ms: Some(0),
+            ..ExecJob::default()
+        },
+        ExecJob {
+            argv: argv(&["ls"]),
+            env: BTreeMap::from([("A=B".to_owned(), "1".to_owned())]),
+            ..ExecJob::default()
+        },
+        ExecJob {
+            argv: argv(&["ls"]),
+            cwd: Some(String::new()),
+            ..ExecJob::default()
+        },
+    ];
+    for job in bad {
+        let error = job.to_request().unwrap_err();
+        assert_eq!(
+            error.action,
+            Some(dogr_shell::ActionRequired::InvalidInput),
+            "{job:?}: {error:?}"
+        );
+    }
+}
+
+/// An exec request is a plain object a script can write by hand, and the answer keeps the exact bytes only when the
+/// text would lose something.
+// TEST:commands_model[an_exec_outcome_keeps_bytes_that_are_not_text]
+#[test]
+fn an_exec_outcome_keeps_bytes_that_are_not_text() {
+    let command: Command =
+        serde_json::from_value(json!({"command": "exec", "job": {"argv": ["echo", "hi"]}}))
+            .unwrap();
+    assert_eq!(
+        command,
+        Command::Exec {
+            on: None,
+            job: ExecJob {
+                argv: vec!["echo".into(), "hi".into()],
+                ..ExecJob::default()
+            },
+        }
+    );
+    // Text goes through as text, and no base64 copy is written next to it.
+    let plain = ExecOutcome::from_reply(&ExecReply {
+        code: Some(0),
+        stdout: "héllo\n".into(),
+        elapsed: Duration::from_millis(12),
+        ..ExecReply::default()
+    });
+    assert_eq!(plain.stdout, "héllo\n");
+    assert!(plain.stdout_base64.is_none() && plain.stderr_base64.is_none());
+    assert!(plain.success());
+    assert_eq!(plain.elapsed_ms, 12);
+    let value = serde_json::to_value(&plain).unwrap();
+    assert!(value.get("stdout_base64").is_none() && value.get("code").is_some());
+    // A byte that is not text is replaced in the text and kept exactly beside it.
+    let raw = ExecOutcome::from_reply(&ExecReply {
+        code: Some(1),
+        stdout: vec![b'a', 0xff, b'b'],
+        stderr: b"bad".to_vec(),
+        ..ExecReply::default()
+    });
+    assert_eq!(raw.stdout, "a\u{fffd}b");
+    assert_eq!(raw.stdout_base64.as_deref(), Some("Yf9i"));
+    assert!(raw.stderr_base64.is_none());
+    assert_eq!(raw.stdout_bytes().unwrap(), vec![b'a', 0xff, b'b']);
+    assert_eq!(raw.stderr_bytes().unwrap(), b"bad");
+    assert!(!raw.success());
+    // Damaged base64 (a file edited by hand) is reported as no bytes, never as half of them.
+    let damaged = ExecOutcome {
+        stdout_base64: Some("***".into()),
+        ..ExecOutcome::default()
+    };
+    assert!(damaged.stdout_bytes().is_none());
+    // Neither a code nor a time limit ended it: not a success.
+    assert!(!ExecOutcome::default().success());
+    let timed = ExecOutcome {
+        code: Some(0),
+        timed_out: true,
+        ..ExecOutcome::default()
+    };
+    assert!(!timed.success());
+}
+
+/// A command that may take longer than the usual step says how long it needs: a program waits for its own limit and a
+/// little more, a machine that is dialled for 90 seconds, the rest for nothing special.
+// TEST:commands_model[a_command_that_waits_longer_says_so]
+#[test]
+fn a_command_that_waits_longer_says_so() {
+    let job = |timeout_ms| Command::Exec {
+        on: None,
+        job: ExecJob {
+            argv: vec!["sleep".into(), "1".into()],
+            timeout_ms,
+            ..ExecJob::default()
+        },
+    };
+    assert_eq!(
+        job(None).deadline(),
+        Some(EXEC_DEFAULT_TIMEOUT + EXEC_SLACK)
+    );
+    assert_eq!(
+        job(Some(120_000)).deadline(),
+        Some(Duration::from_secs(120) + EXEC_SLACK)
+    );
+    for command in every_command() {
+        let expected = match command.name() {
+            CommandName::Exec => continue,
+            CommandName::MachineAdd | CommandName::MachineConnect => Some(MACHINE_DIAL_TIMEOUT),
+            _ => None,
+        };
+        assert_eq!(command.deadline(), expected, "{}", command.name().as_str());
+    }
 }
 
 /// A terminal has a JSON form that a script can pass back and a short text form for a command line.

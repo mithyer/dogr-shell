@@ -131,6 +131,8 @@ impl Terminals for RexLive {
                 | CommandName::Interrupt
                 // The client dials a host itself; the server only keeps its address (D36).
                 | CommandName::MachineConnect
+                // Rex runs programs only inside its terminals; it has no call that runs one beside them (D38).
+                | CommandName::Exec
                 // Rex has no call that reads the lines of a file, and no documents (D34). Its host list is its
                 // machine list (D35), so `machine_ls` is supported.
                 | CommandName::FileRead
