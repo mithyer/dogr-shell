@@ -138,6 +138,26 @@ fn bind_when_ready(dir: &Path) -> std::thread::JoinHandle<(UnixListener, PathBuf
     })
 }
 
+/// Reads the fake ssh's record once it holds at least `runs` runs, or when five seconds have passed.
+///
+/// # Parameters
+/// - `scratch`: the test's scratch folder.
+/// - `runs`: how many `--run--` records to wait for.
+///
+/// # Returns
+/// The record as it is at the end of the wait.
+// TEST:rex_tunnel[the_forward_opens_and_closes]
+fn wait_for_runs(scratch: &Scratch, runs: usize) -> String {
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        let log = std::fs::read_to_string(scratch.file("argv.log")).unwrap_or_default();
+        if log.matches("--run--\n").count() >= runs || Instant::now() >= end {
+            return log;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Whether a process with this pid is running.
 fn alive(pid: u32) -> bool {
     Command::new("kill")
@@ -161,7 +181,9 @@ fn the_forward_opens_and_closes() {
     assert!(tunnel.is_up());
 
     // The two runs: first the question (no forward, forwards cleared), then the forward.
-    let log = std::fs::read_to_string(scratch.file("argv.log")).unwrap();
+    // The tunnel is up as soon as the local socket answers, which the test's binder makes happen as soon as the
+    // folder exists, so the fake ssh of the forward may not have written its own record yet: wait for it.
+    let log = wait_for_runs(&scratch, 2);
     let runs: Vec<Vec<&str>> = log
         .split("--run--\n")
         .filter(|r| !r.is_empty())
