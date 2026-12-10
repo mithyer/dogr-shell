@@ -15,9 +15,9 @@ use dogr_shell::commands::{
 use dogr_shell::live::{StartOptions, Terminal};
 use dogr_shell::{
     Activity, ActivityState, Axis, BackendKind, ConnectionId, Document, EXEC_DEFAULT_TIMEOUT,
-    EXEC_SLACK, Error, ErrorKind, ExecProgram, ExecReply, FILE_WRITE_TIMEOUT, FileText, LinkState,
-    MACHINE_DIAL_TIMEOUT, MachineId, Origin, Pane, PaneId, ReadFile, Route, RouteKind,
-    ScopedMachineId, SizeOwner,
+    EXEC_SLACK, EditFile, Error, ErrorKind, ExecProgram, ExecReply, FILE_WRITE_TIMEOUT, FileText,
+    LinkState, MACHINE_DIAL_TIMEOUT, MachineId, Origin, Pane, PaneId, ReadFile, Route, RouteKind,
+    ScopedMachineId, SizeOwner, TextEdit,
 };
 use serde_json::{Value, json};
 
@@ -163,6 +163,23 @@ fn every_command() -> Vec<Command> {
             // The bytes 0x89 0x50 0x4e 0x47 as base64.
             data_base64: "iVBORw==".into(),
         },
+        Command::FileEdit {
+            on: Some("box".into()),
+            edit: EditFile {
+                path: "notes.txt".into(),
+                cwd: Some("/srv/app".into()),
+                edits: vec![
+                    TextEdit {
+                        old: "a".into(),
+                        new: "b".into(),
+                    },
+                    TextEdit {
+                        old: "gone\n".into(),
+                        new: String::new(),
+                    },
+                ],
+            },
+        },
     ]
 }
 
@@ -221,6 +238,10 @@ fn reply_to(command: &Command) -> Reply {
         Command::DocSet { .. } => Reply::DocSet(Document {
             version: 4,
             value: json!({"a": [1, 2]}),
+        }),
+        Command::FileEdit { .. } => Reply::FileEdit(FileSaved {
+            path: "/srv/app/notes.txt".into(),
+            bytes: 12,
         }),
         Command::Put { .. } => Reply::Put(FileSaved {
             path: "/home/u/.local/share/herdr/put/t1/shot.png".into(),
@@ -386,7 +407,8 @@ fn every_command_has_a_name_and_one_variant_each() {
             "file_read",
             "doc_get",
             "doc_set",
-            "put"
+            "put",
+            "file_edit"
         ]
     );
     for command in &commands {
@@ -417,7 +439,8 @@ fn every_command_has_a_name_and_one_variant_each() {
             "machine_rename",
             "exec",
             "doc_set",
-            "put"
+            "put",
+            "file_edit"
         ]
     );
 }
@@ -1113,7 +1136,7 @@ fn a_command_that_waits_longer_says_so() {
         let expected = match command.name() {
             CommandName::Exec => continue,
             CommandName::MachineAdd | CommandName::MachineConnect => Some(MACHINE_DIAL_TIMEOUT),
-            CommandName::Put => Some(FILE_WRITE_TIMEOUT),
+            CommandName::Put | CommandName::FileEdit => Some(FILE_WRITE_TIMEOUT),
             _ => None,
         };
         assert_eq!(command.deadline(), expected, "{}", command.name().as_str());
@@ -1414,4 +1437,61 @@ fn a_machine_is_found_by_id_then_by_name() {
     }
     let empty = find_machine(&list, "").unwrap_err();
     assert_eq!(empty.action, Some(dogr_shell::ActionRequired::InvalidInput));
+}
+
+/// A file edit is one object with the file and its replacements, and an edit that leaves `cwd` out does not write it.
+// TEST:commands_model[a_file_edit_request_is_one_object_with_its_replacements]
+#[test]
+fn a_file_edit_request_is_one_object_with_its_replacements() {
+    let edit: Command = serde_json::from_value(json!({
+        "command": "file_edit",
+        "edit": {"path": "/etc/motd", "edits": [{"old": "a", "new": "b"}]}
+    }))
+    .unwrap();
+    assert_eq!(
+        edit,
+        Command::FileEdit {
+            on: None,
+            edit: EditFile {
+                path: "/etc/motd".into(),
+                cwd: None,
+                edits: vec![TextEdit {
+                    old: "a".into(),
+                    new: "b".into()
+                }],
+            },
+        }
+    );
+    // Written back, the optional parts are left out.
+    assert_eq!(
+        serde_json::to_value(&edit).unwrap(),
+        json!({
+            "command": "file_edit",
+            "edit": {"path": "/etc/motd", "edits": [{"old": "a", "new": "b"}]}
+        })
+    );
+    // A replacement without its old text is not a replacement; the list itself is required.
+    assert!(
+        serde_json::from_value::<Command>(json!({
+            "command": "file_edit",
+            "edit": {"path": "x", "edits": [{"new": "b"}]}
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<Command>(json!({
+            "command": "file_edit", "edit": {"path": "x"}
+        }))
+        .is_err()
+    );
+    // The answer is the saved-file shape under its own name.
+    let reply = Reply::FileEdit(FileSaved {
+        path: "/etc/motd".into(),
+        bytes: 3,
+    });
+    assert_eq!(reply.name(), CommandName::FileEdit);
+    assert_eq!(
+        serde_json::to_value(&reply).unwrap(),
+        json!({"command": "file_edit", "result": {"path": "/etc/motd", "bytes": 3}})
+    );
 }

@@ -23,8 +23,8 @@ use dogr_shell::commands::{
 use dogr_shell::herdr::HerdrLive;
 use dogr_shell::live::{Live, Route, StartOptions, Terminal};
 use dogr_shell::{
-    AckMode, ActionRequired, AttachOptions, Attachment, CallOptions, ErrorKind, LinkState, Origin,
-    ReadFile, Size, StreamItem,
+    AckMode, ActionRequired, AttachOptions, Attachment, CallOptions, EditFile, ErrorKind,
+    LinkState, Origin, ReadFile, Size, StreamItem, TextEdit,
 };
 
 /// How long a step may take before a test gives up.
@@ -521,6 +521,167 @@ fn a_file_is_put_beside_a_real_terminal() {
             !std::path::Path::new(&first.path).exists(),
             "the file outlived its terminal"
         );
+        live.close();
+    }
+    assert_eq!(core.shutdown(), Vec::<u32>::new(), "processes left behind");
+}
+
+/// A text file is edited on a real core: the exact texts are replaced in one step, the file keeps its mode, a link
+/// stays a link, and every refusal (a text not found once, overlapping texts, a file that is not text, a folder, a
+/// missing file) leaves the file as it was.
+// TEST:commands_herdr_live[a_text_file_is_edited_on_a_real_core]
+#[test]
+#[ignore = "needs herdr-core: set DOGR_SHELL_HC"]
+fn a_text_file_is_edited_on_a_real_core() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let core = IsolatedCore::start();
+    {
+        let live = open(&core);
+        let dir = core.root.join("edit");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        let text = "alpha\nbeta\ngamma\nh\u{e9}llo\n";
+        std::fs::write(&file, text).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let edit = |path: &str, cwd: Option<&str>, pairs: &[(&str, &str)]| EditFile {
+            path: path.into(),
+            cwd: cwd.map(str::to_owned),
+            edits: pairs
+                .iter()
+                .map(|(old, new)| TextEdit {
+                    old: (*old).into(),
+                    new: (*new).into(),
+                })
+                .collect(),
+        };
+        let unchanged = |what: &str| {
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{what}");
+        };
+        let path = file.to_str().unwrap();
+
+        // Each of these is a conflict, and the file is as it was: all or none.
+        for (what, pairs) in [
+            ("not found", vec![("nowhere", "x")]),
+            ("found twice", vec![("a", "x")]),
+            (
+                "one good, one missing",
+                vec![("beta", "BETA"), ("nowhere", "x")],
+            ),
+            ("overlap", vec![("alpha\nbe", "x"), ("beta", "y")]),
+        ] {
+            let error = live
+                .edit_file(None, &edit(path, None, &pairs), call())
+                .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Conflict, "{what}: {error}");
+            assert_eq!(error.backend_kind.as_deref(), Some("edit_failed"), "{what}");
+            unchanged(what);
+        }
+
+        // Two replacements, one of them a deletion, each found in the file as it was; the multibyte text is kept.
+        let saved = live
+            .edit_file(
+                None,
+                &edit(path, None, &[("beta", "BETA"), ("gamma\n", "")]),
+                call(),
+            )
+            .expect("edit the file");
+        let after = "alpha\nBETA\nh\u{e9}llo\n";
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), after);
+        assert_eq!(saved.path, path);
+        assert_eq!(saved.bytes, after.len() as u64);
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "the mode changed");
+
+        // A relative path starts at `cwd`, through `execute` as the command line sends it.
+        let Reply::FileEdit(relative) = live
+            .execute(
+                &Command::FileEdit {
+                    on: None,
+                    edit: edit("notes.txt", dir.to_str(), &[("alpha", "ALPHA")]),
+                },
+                call(),
+            )
+            .unwrap()
+        else {
+            panic!("not a saved file")
+        };
+        assert_eq!(relative.path, path);
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .starts_with("ALPHA\n")
+        );
+        // A relative path with no start is refused by the library, before the core could use its own folder.
+        let error = live
+            .edit_file(None, &edit("notes.txt", None, &[("ALPHA", "x")]), call())
+            .unwrap_err();
+        assert_eq!(error.action, Some(ActionRequired::InvalidInput));
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .starts_with("ALPHA\n")
+        );
+
+        // An edit through a link changes the file the link points to, and the link stays a link.
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        live.edit_file(
+            None,
+            &edit(link.to_str().unwrap(), None, &[("ALPHA", "Alpha")]),
+            call(),
+        )
+        .expect("edit through a link");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .starts_with("Alpha\n")
+        );
+
+        // What is not an editable text file is refused with a word the person can act on.
+        let binary = dir.join("binary.bin");
+        std::fs::write(&binary, [0xff, 0xfe, 0x00, 0x41]).unwrap();
+        let error = live
+            .edit_file(
+                None,
+                &edit(binary.to_str().unwrap(), None, &[("A", "B")]),
+                call(),
+            )
+            .unwrap_err();
+        assert_eq!(error.action, Some(ActionRequired::InvalidInput), "{error}");
+        assert_eq!(std::fs::read(&binary).unwrap(), [0xff, 0xfe, 0x00, 0x41]);
+        let error = live
+            .edit_file(
+                None,
+                &edit(dir.to_str().unwrap(), None, &[("a", "b")]),
+                call(),
+            )
+            .unwrap_err();
+        assert_eq!(error.action, Some(ActionRequired::InvalidInput), "{error}");
+        let missing = dir.join("missing.txt");
+        let error = live
+            .edit_file(
+                None,
+                &edit(missing.to_str().unwrap(), None, &[("a", "b")]),
+                call(),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::NotFound, "{error}");
+        assert!(!missing.exists(), "an edit made a file");
+
+        // The new content went in through a temporary file that is gone again.
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["binary.bin", "link.txt", "notes.txt"]);
         live.close();
     }
     assert_eq!(core.shutdown(), Vec::<u32>::new(), "processes left behind");

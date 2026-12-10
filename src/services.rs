@@ -531,7 +531,45 @@ pub struct FileText {
     pub lines: u64,
 }
 
-/// Reading the text files of a machine (a config, a log, a note).
+/// Where a file was saved or changed and how many bytes it holds, as the machine that keeps it sees the path.
+// TEST:commands_herdr[a_file_is_put_beside_a_terminal, a_file_is_edited_by_exact_text]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSaved {
+    /// The path of the file on its machine: absolute, so it can be pasted into a terminal of that machine.
+    pub path: String,
+    /// The number of bytes the file holds.
+    pub bytes: u64,
+}
+
+/// One replacement of an edit: some exact text and what takes its place.
+// TEST:herdr_services[a_text_file_is_edited_by_exact_text]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextEdit {
+    /// The text to replace. It must be found exactly once in the file as it was before the edit, and it cannot be
+    /// empty.
+    pub old: String,
+    /// What takes its place; empty to delete the text.
+    pub new: String,
+}
+
+/// Which exact replacements to make in a text file, and where the file is.
+///
+/// A path that is not absolute starts at `cwd`, else at the folder the backend itself runs in (on another machine,
+/// at the home folder there). All the replacements are made, or none: each `old` is looked for in the file as it was,
+/// so one replacement never sees the result of another, and two of them may not overlap.
+// TEST:herdr_services[a_text_file_is_edited_by_exact_text]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditFile {
+    /// The file: absolute, or from `cwd`.
+    pub path: String,
+    /// Where a relative path starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The replacements, at least one.
+    pub edits: Vec<TextEdit>,
+}
+
+/// Reading the text files of a machine (a config, a log, a note), and changing them by exact text.
 pub trait FileAccess {
     /// Reads lines of a text file, here or on another machine.
     ///
@@ -554,6 +592,31 @@ pub trait FileAccess {
         request: &ReadFile,
         options: CallOptions,
     ) -> Result<FileText, Error>;
+
+    /// Replaces exact texts in a text file, here or on another machine: all of them or none. The file keeps its
+    /// permissions, and the new content replaces the old one in one step, so a reader sees one or the other.
+    ///
+    /// # Parameters
+    /// - `machine`: the machine that holds the file.
+    /// - `request`: the file and the replacements.
+    /// - `options`: deadline and cancellation; the call changes something, so a lost reply is never asked again.
+    ///
+    /// # Returns
+    /// The file's absolute path and its new size in bytes.
+    ///
+    /// # Errors
+    /// `Protocol` with `ActionRequired::InvalidInput` for an empty path, no replacement or an empty `old` (nothing is
+    /// sent), and for a path that is not a regular file or a file that is not text; `LimitExceeded` for replacements
+    /// larger than one call may carry (nothing is sent); `Conflict` when an `old` is not in the file, is in it more
+    /// than once or overlaps another (the file is as it was: read it again and retry); `NotFound` for a file or a
+    /// machine that is not there; `Unsupported`; `Transport`, `Timeout` or `OutcomeUnknown`.
+    // TEST:herdr_services[a_text_file_is_edited_by_exact_text]
+    fn edit_text(
+        &self,
+        machine: &ScopedMachineId,
+        request: &EditFile,
+        options: CallOptions,
+    ) -> Result<FileSaved, Error>;
 }
 
 /// Putting a file next to a terminal, on the terminal's own machine (a pasted picture, a dropped file).

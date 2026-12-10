@@ -22,9 +22,9 @@ use crate::error::{ActionRequired, Error, ErrorKind};
 use crate::limits::LimitKind;
 use crate::model::{ConnectionId, Machine, PaneId, ScopedMachineId};
 use crate::services::{
-    AddMachine, Document, Documents, EXEC_SLACK, ExecProgram, ExecReply, ExecRequest, FileAccess,
-    FileText, FileTransfer, MACHINE_DIAL_TIMEOUT, MachineAdmin, MachineExec, ReadFile, RunOptions,
-    TerminalAdmin,
+    AddMachine, Document, Documents, EXEC_SLACK, EditFile, ExecProgram, ExecReply, ExecRequest,
+    FILE_WRITE_TIMEOUT, FileAccess, FileSaved, FileText, FileTransfer, MACHINE_DIAL_TIMEOUT,
+    MachineAdmin, MachineExec, ReadFile, RunOptions, TerminalAdmin,
 };
 
 /// How long `machine.add` may take: it dials the machine, and a machine that needs a login or a slow link takes a
@@ -32,7 +32,8 @@ use crate::services::{
 const ADD_TIMEOUT: Duration = MACHINE_DIAL_TIMEOUT;
 /// How long `machine.connect` may take: it waits for the dial.
 const CONNECT_TIMEOUT: Duration = MACHINE_DIAL_TIMEOUT;
-/// The core's own limit for one file put (`terminal.put`), in bytes.
+/// The core's own limit for one file put (`terminal.put`), in bytes. It also bounds the replacements of one file
+/// edit (`file.edit`), which travel as JSON in one call.
 const PUT_LIMIT: usize = 8 << 20;
 
 /// An error for a caller's request that is not usable; nothing was sent.
@@ -542,6 +543,76 @@ impl FileAccess for Connection {
             first: file_number(&answer, "first")?,
             last: file_number(&answer, "last")?,
             lines: file_number(&answer, "lines")?,
+        })
+    }
+
+    // TEST:herdr_services[a_text_file_is_edited_by_exact_text]
+    fn edit_text(
+        &self,
+        machine: &ScopedMachineId,
+        request: &EditFile,
+        options: CallOptions,
+    ) -> Result<FileSaved, Error> {
+        require(self, "file.edit")?;
+        if request.path.is_empty() {
+            return Err(invalid("a file edit needs a path"));
+        }
+        if request.edits.is_empty() {
+            return Err(invalid("a file edit needs at least one replacement"));
+        }
+        // The core refuses an empty `old` too, but only after it read the file; say it before anything is sent.
+        if let Some(at) = request.edits.iter().position(|e| e.old.is_empty()) {
+            return Err(invalid(&format!(
+                "replacement {} has an empty old text",
+                at + 1
+            )));
+        }
+        // The texts travel inside one call, so a connection limit smaller than the core's holds as well. The check
+        // comes first, so replacements that are too large never fill the writer queue.
+        let size: usize = request
+            .edits
+            .iter()
+            .map(|e| e.old.len() + e.new.len())
+            .sum();
+        let limit = self.limits().upload_bytes.min(PUT_LIMIT);
+        if size > limit {
+            return Err(Error::new(
+                ErrorKind::LimitExceeded,
+                format!(
+                    "the replacements are {size} bytes; at most {limit} can be sent at once ({:?})",
+                    LimitKind::UploadBytes
+                ),
+            ));
+        }
+        let edits: Vec<Value> = request
+            .edits
+            .iter()
+            .map(|e| json!({ "old": e.old, "new": e.new }))
+            .collect();
+        let mut params = json!({ "path": request.path, "edits": edits });
+        if let Some(cwd) = &request.cwd {
+            params["cwd"] = cwd.as_str().into();
+        }
+        route(self, &mut params, machine);
+        // An edit changes the file: a lost reply is never asked again, because the replacements may have been made.
+        let answer = self.call(
+            "file.edit",
+            params,
+            with_default(options.mutating(), FILE_WRITE_TIMEOUT),
+        )?;
+        let path = answer["path"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| Error::new(ErrorKind::Protocol, "file.edit: the reply has no path"))?;
+        let bytes = answer["bytes"].as_u64().ok_or_else(|| {
+            Error::new(
+                ErrorKind::Protocol,
+                "file.edit: the reply has no unsigned integer bytes",
+            )
+        })?;
+        Ok(FileSaved {
+            path: path.to_owned(),
+            bytes,
         })
     }
 }

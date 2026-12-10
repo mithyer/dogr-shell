@@ -53,9 +53,10 @@ pub use fixture::FixtureBackend;
 pub use limits::{LimitKind, Limits};
 pub use model::*;
 pub use services::{
-    AddMachine, Document, Documents, EXEC_DEFAULT_TIMEOUT, EXEC_MAX_INPUT, EXEC_SLACK, ExecProgram,
-    ExecReply, ExecRequest, FILE_WRITE_TIMEOUT, FileAccess, FileText, FileTransfer,
-    MACHINE_DIAL_TIMEOUT, MachineAdmin, MachineExec, ReadFile, RunOptions, TerminalAdmin,
+    AddMachine, Document, Documents, EXEC_DEFAULT_TIMEOUT, EXEC_MAX_INPUT, EXEC_SLACK, EditFile,
+    ExecProgram, ExecReply, ExecRequest, FILE_WRITE_TIMEOUT, FileAccess, FileSaved, FileText,
+    FileTransfer, MACHINE_DIAL_TIMEOUT, MachineAdmin, MachineExec, ReadFile, RunOptions,
+    TerminalAdmin, TextEdit,
 };
 pub use stream::{
     AckMode, AttachMode, AttachOptions, AttachmentCounters, AutomaticOutcome, ColorScheme,

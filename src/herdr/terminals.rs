@@ -16,8 +16,8 @@ use crate::error::ErrorKind;
 use crate::live::Terminal;
 use crate::model::{ActivityState, BackendInfo, MachineId, PaneId, ScopedMachineId};
 use crate::services::{
-    AddMachine, Document, Documents, FILE_WRITE_TIMEOUT, FileAccess, FileText, FileTransfer,
-    MachineAdmin, MachineExec, ReadFile,
+    AddMachine, Document, Documents, EditFile, FILE_WRITE_TIMEOUT, FileAccess, FileText,
+    FileTransfer, MachineAdmin, MachineExec, ReadFile,
 };
 
 use super::mapping::activity_state;
@@ -149,6 +149,7 @@ impl Terminals for HerdrLive {
             CommandName::MachineRename => "machine.rename",
             CommandName::Exec => "machine.exec",
             CommandName::FileRead => "file.read",
+            CommandName::FileEdit => "file.edit",
             CommandName::DocGet => "doc.get",
             CommandName::DocSet => "doc.set",
             CommandName::Put => "terminal.put",
@@ -273,6 +274,20 @@ impl Terminals for HerdrLive {
         let machine = self.machine_named(on)?;
         self.connection()
             .compare_set(&machine, name, version, value, call)
+    }
+
+    // TEST:commands_herdr[a_file_is_edited_by_exact_text]
+    fn edit_file(
+        &self,
+        on: Option<&str>,
+        edit: &EditFile,
+        call: CallOptions,
+    ) -> Result<FileSaved, Error> {
+        // The start of a relative path is the caller's to name, and this is said before the machine is looked at, so
+        // a path that would land in the core's own folder never reaches the core (D41).
+        crate::commands::needs_a_start(&edit.path, edit.cwd.as_deref())?;
+        let machine = self.machine_named(on)?;
+        self.connection().edit_text(&machine, edit, call)
     }
 
     // TEST:commands_herdr[a_file_is_put_beside_a_terminal]

@@ -16,7 +16,9 @@ use crate::base64;
 use crate::error::Error;
 use crate::live::{StartOptions, Terminal};
 use crate::model::{BackendKind, Pane, Redactor};
-use crate::services::{Document, FILE_WRITE_TIMEOUT, FileText, MACHINE_DIAL_TIMEOUT, ReadFile};
+use crate::services::{
+    Document, EditFile, FILE_WRITE_TIMEOUT, FileText, MACHINE_DIAL_TIMEOUT, ReadFile,
+};
 
 use super::exec::{ExecJob, ExecOutcome};
 use super::file::FileSaved;
@@ -81,11 +83,13 @@ pub enum CommandName {
     DocSet,
     /// Put a file beside a terminal, on the terminal's own machine (herdr-core only).
     Put,
+    /// Replace exact texts in a text file of a machine (herdr-core only).
+    FileEdit,
 }
 
 impl CommandName {
     /// Every command, in the order the documentation lists them.
-    pub const ALL: [CommandName; 23] = [
+    pub const ALL: [CommandName; 24] = [
         CommandName::Ls,
         CommandName::Get,
         CommandName::Run,
@@ -109,6 +113,7 @@ impl CommandName {
         CommandName::DocGet,
         CommandName::DocSet,
         CommandName::Put,
+        CommandName::FileEdit,
     ];
 
     /// The name as written in JSON and on the command line.
@@ -137,6 +142,7 @@ impl CommandName {
             CommandName::DocGet => "doc_get",
             CommandName::DocSet => "doc_set",
             CommandName::Put => "put",
+            CommandName::FileEdit => "file_edit",
         }
     }
 
@@ -312,6 +318,15 @@ pub enum Command {
         /// The new value: any JSON except `null` (a `null` would delete the document, which is not a command).
         value: Value,
     },
+    /// Replace exact texts in a text file: each `old` must be in the file exactly once, and all the replacements are
+    /// made or none. The path must be absolute, or `cwd` must say where it starts.
+    FileEdit {
+        /// The machine that holds the file, as for `FileRead`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<String>,
+        /// The file and the replacements.
+        edit: EditFile,
+    },
     /// Put a file beside a terminal: it lands in a folder of its own on the terminal's machine, which goes away with
     /// the terminal, and nothing is typed into the terminal.
     Put {
@@ -362,7 +377,7 @@ impl Command {
             Command::MachineAdd { .. } | Command::MachineConnect { .. } => {
                 Some(MACHINE_DIAL_TIMEOUT)
             }
-            Command::Put { .. } => Some(FILE_WRITE_TIMEOUT),
+            Command::Put { .. } | Command::FileEdit { .. } => Some(FILE_WRITE_TIMEOUT),
             _ => None,
         }
     }
@@ -393,6 +408,7 @@ impl Command {
             Command::DocGet { .. } => CommandName::DocGet,
             Command::DocSet { .. } => CommandName::DocSet,
             Command::Put { .. } => CommandName::Put,
+            Command::FileEdit { .. } => CommandName::FileEdit,
         }
     }
 }
@@ -508,6 +524,8 @@ pub enum Reply {
     DocSet(Document),
     /// Where the file landed on the terminal's machine, and how many bytes it holds.
     Put(FileSaved),
+    /// A text file was edited: where it is and how large it is now.
+    FileEdit(FileSaved),
 }
 
 impl Reply {
@@ -537,6 +555,7 @@ impl Reply {
             Reply::DocGet(_) => CommandName::DocGet,
             Reply::DocSet(_) => CommandName::DocSet,
             Reply::Put(_) => CommandName::Put,
+            Reply::FileEdit(_) => CommandName::FileEdit,
         }
     }
 }

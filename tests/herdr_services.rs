@@ -13,9 +13,9 @@ use common::{connect, connect_with};
 use dogr_shell::herdr::Connection;
 use dogr_shell::{
     ActionRequired, AddMachine, CallOptions, ConnectionId, DisplayFacts, Documents, EXEC_MAX_INPUT,
-    ErrorKind, ExecProgram, ExecRequest, FileAccess, FileTransfer, LimitKind, Limits, LinkState,
-    MachineAdmin, MachineExec, MachineId, Origin, PaneId, ReadFile, RouteKind, RunOptions,
-    ScopedMachineId, Size, TerminalAdmin,
+    EditFile, ErrorKind, ExecProgram, ExecRequest, FileAccess, FileTransfer, LimitKind, Limits,
+    LinkState, MachineAdmin, MachineExec, MachineId, Origin, PaneId, ReadFile, RouteKind,
+    RunOptions, ScopedMachineId, Size, TerminalAdmin, TextEdit,
 };
 use serde_json::json;
 
@@ -710,6 +710,155 @@ fn a_text_file_is_read_by_lines() {
     finish(conn, core);
 }
 
+/// A text file is edited by exact text on the core's machine and on another one: the call carries the replacements as
+/// they were typed, the answer is the path and the new size, and a text that is not found once is a conflict.
+// TEST:herdr_services[a_text_file_is_edited_by_exact_text]
+#[test]
+fn a_text_file_is_edited_by_exact_text() {
+    let (conn, core) = connect(|core| {
+        let mut hello = common::std_hello();
+        hello["methods"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("file.edit"));
+        core.handshake_with(hello);
+        let (id, method, params) = core.request();
+        assert_eq!(method, "file.edit");
+        // Two replacements keep their order; a deletion is an empty `new`; the core's own machine has no `on`.
+        assert_eq!(
+            params,
+            json!({"path": "notes.txt", "cwd": "/srv",
+                   "edits": [{"old": "a", "new": "b"}, {"old": "gone\n", "new": ""}]})
+        );
+        core.reply(id, json!({"path": "/srv/notes.txt", "bytes": 12}));
+        let (id, method, params) = core.request();
+        assert_eq!(method, "file.edit");
+        assert_eq!(
+            params,
+            json!({"path": "/x", "edits": [{"old": "1", "new": "2"}], "on": "box-id"})
+        );
+        core.reply(id, json!({"path": "/x", "bytes": 0}));
+        let (id, _, _) = core.request();
+        core.reply_error(
+            id,
+            json!({"code": -32000, "message": "the old text is in the file 2 times",
+                   "data": {"kind": "edit_failed"}}),
+        );
+        let (id, _, _) = core.request();
+        core.reply_error(
+            id,
+            json!({"code": -32000, "message": "not text", "data": {"kind": "not_text"}}),
+        );
+        let (id, _, _) = core.request();
+        // A reply without the size is broken.
+        core.reply(id, json!({"path": "/z"}));
+        core.drain();
+    });
+    let edit = |path: &str, cwd: Option<&str>, pairs: &[(&str, &str)]| EditFile {
+        path: path.into(),
+        cwd: cwd.map(str::to_owned),
+        edits: pairs
+            .iter()
+            .map(|(old, new)| TextEdit {
+                old: (*old).into(),
+                new: (*new).into(),
+            })
+            .collect(),
+    };
+    let saved = conn
+        .edit_text(
+            &host(),
+            &edit("notes.txt", Some("/srv"), &[("a", "b"), ("gone\n", "")]),
+            quick(),
+        )
+        .unwrap();
+    assert_eq!((saved.path.as_str(), saved.bytes), ("/srv/notes.txt", 12));
+    // A file on an added machine goes with `on`; an empty result is a size of 0, not a missing one.
+    let empty = conn
+        .edit_text(&boxed(), &edit("/x", None, &[("1", "2")]), quick())
+        .unwrap();
+    assert_eq!((empty.path.as_str(), empty.bytes), ("/x", 0));
+    // A text that is found twice is a conflict that keeps the core's words, and the file is as it was.
+    let twice = conn
+        .edit_text(&host(), &edit("/y", None, &[("a", "b")]), quick())
+        .unwrap_err();
+    assert_eq!(twice.kind, ErrorKind::Conflict);
+    assert_eq!(twice.backend_kind.as_deref(), Some("edit_failed"));
+    assert!(twice.message.contains("2 times"));
+    // A file that is not text is a request to change.
+    let binary = conn
+        .edit_text(&host(), &edit("/bin/ls", None, &[("a", "b")]), quick())
+        .unwrap_err();
+    assert_eq!(binary.action, Some(ActionRequired::InvalidInput));
+    let broken = conn
+        .edit_text(&host(), &edit("/z", None, &[("a", "b")]), quick())
+        .unwrap_err();
+    assert_eq!(broken.kind, ErrorKind::Protocol);
+    finish(conn, core);
+}
+
+/// What cannot be an edit is refused before anything is sent: no path, no replacement, an empty old text (the number
+/// says which one), and replacements over the connection's limit.
+// TEST:herdr_services[a_file_edit_that_cannot_work_is_refused_before_sending]
+#[test]
+fn a_file_edit_that_cannot_work_is_refused_before_sending() {
+    let limits = Limits {
+        upload_bytes: 8,
+        ..Limits::default()
+    };
+    let (conn, core) = connect_with(limits, |core| {
+        let mut hello = common::std_hello();
+        hello["methods"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("file.edit"));
+        core.handshake_with(hello);
+        assert!(core.next_frame().is_none(), "no request was expected");
+    });
+    let pair = |old: &str, new: &str| TextEdit {
+        old: old.into(),
+        new: new.into(),
+    };
+    let request = |path: &str, edits: Vec<TextEdit>| EditFile {
+        path: path.into(),
+        cwd: None,
+        edits,
+    };
+    for (what, request) in [
+        ("no path", request("", vec![pair("a", "b")])),
+        ("no replacement", request("/x", vec![])),
+        (
+            "an empty old text",
+            request("/x", vec![pair("a", "b"), pair("", "c")]),
+        ),
+    ] {
+        let error = conn.edit_text(&host(), &request, quick()).unwrap_err();
+        assert_eq!(error.action, Some(ActionRequired::InvalidInput), "{what}");
+    }
+    let empty_second = conn
+        .edit_text(
+            &host(),
+            &request("/x", vec![pair("a", "b"), pair("", "c")]),
+            quick(),
+        )
+        .unwrap_err();
+    assert!(empty_second.message.contains("replacement 2"));
+    // Nine bytes of text over a limit of eight.
+    let big = conn
+        .edit_text(
+            &host(),
+            &request("/x", vec![pair("aaaa", "bbbbb")]),
+            quick(),
+        )
+        .unwrap_err();
+    assert_eq!(big.kind, ErrorKind::LimitExceeded);
+    assert!(
+        big.message
+            .contains(&format!("{:?}", LimitKind::UploadBytes))
+    );
+    finish(conn, core);
+}
+
 /// A file over the connection's limit is refused before anything is sent.
 // TEST:herdr_services[a_file_over_the_limit_is_refused_before_sending]
 #[test]
@@ -759,6 +908,22 @@ fn a_core_without_the_method_is_unsupported() {
                 cwd: None,
                 offset: None,
                 limit: None,
+            },
+            quick(),
+        )
+        .unwrap_err()
+        .kind,
+    );
+    unsupported(
+        conn.edit_text(
+            &host(),
+            &EditFile {
+                path: "/x".into(),
+                cwd: None,
+                edits: vec![TextEdit {
+                    old: "a".into(),
+                    new: "b".into(),
+                }],
             },
             quick(),
         )

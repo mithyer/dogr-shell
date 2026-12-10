@@ -138,8 +138,9 @@ impl Terminals for RexLive {
                 | CommandName::FileRead
                 | CommandName::DocGet
                 | CommandName::DocSet
-                // Rex has no call that puts a file beside a terminal (D40).
+                // Rex has no call that puts a file beside a terminal (D40), and none that edits a file (D41).
                 | CommandName::Put
+                | CommandName::FileEdit
         )
     }
 

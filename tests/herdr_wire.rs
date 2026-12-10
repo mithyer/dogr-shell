@@ -235,6 +235,8 @@ fn core_errors_map_to_typed_errors() {
         ("not_found", ErrorKind::NotFound, None),
         ("machine_unknown", ErrorKind::NotFound, None),
         ("conflict", ErrorKind::Conflict, None),
+        // A file edit whose exact text is not found once: the file is as it was.
+        ("edit_failed", ErrorKind::Conflict, None),
         (
             "name_taken",
             ErrorKind::Conflict,

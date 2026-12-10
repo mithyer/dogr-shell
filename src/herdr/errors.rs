@@ -52,6 +52,9 @@ fn classify(code: Option<i64>, kind: Option<&str>) -> (ErrorKind, Option<ActionR
     match kind {
         Some("not_found" | "machine_unknown") => (ErrorKind::NotFound, None),
         Some("conflict") => (ErrorKind::Conflict, None),
+        // `edit_failed`: an exact text of a file edit was not found once; the file is as it was, so reading it again
+        // and retrying is what the caller can do.
+        Some("edit_failed") => (ErrorKind::Conflict, None),
         Some("name_taken") => (ErrorKind::Conflict, Some(A::NameTaken)),
         Some("already_added") => (ErrorKind::Conflict, Some(A::AlreadyAdded)),
         Some("hc_missing") => (ErrorKind::Unsupported, Some(A::BackendMissing)),

@@ -21,7 +21,7 @@ use crate::cancel::CallOptions;
 use crate::error::{Error, ErrorKind};
 use crate::live::{DEFAULT_CALL, Live, StartOptions, Terminal};
 use crate::model::{BackendInfo, World};
-use crate::services::{Document, FileText, ReadFile};
+use crate::services::{Document, EditFile, FileText, ReadFile};
 use crate::watch::{WatchState, WorldWatch};
 use serde_json::Value;
 
@@ -30,6 +30,7 @@ pub use command::{
 };
 pub use exec::{ExecJob, ExecOutcome};
 pub use file::FileSaved;
+pub(crate) use file::needs_a_start;
 pub use key::{Key, KeyCode};
 pub use layout::{LayoutAction, LayoutPlacement, LayoutResult, LayoutSide};
 pub use machine::{MachineAdd, MachineEntry, find as find_machine};
@@ -506,6 +507,33 @@ pub trait Terminals: Live {
         Err(self.unsupported("documents"))
     }
 
+    /// Replaces exact texts in a text file of a machine, all of them or none.
+    ///
+    /// # Parameters
+    /// - `on`: the machine, as for [`Terminals::read_file`].
+    /// - `edit`: the file and the replacements; the path must be absolute, or `edit.cwd` must say where it starts.
+    /// - `call`: deadline and cancellation; the call changes something.
+    ///
+    /// # Returns
+    /// The file's absolute path and its new size.
+    ///
+    /// # Errors
+    /// `Protocol` with `ActionRequired::InvalidInput` for an empty `on`, a relative path without `cwd`, no
+    /// replacement, an empty `old`, a file that is not a regular file or not text (nothing is sent for the first
+    /// four); `LimitExceeded` for replacements too large for one call; `Conflict` when an `old` is not found, is found
+    /// more than once or overlaps another (the file is as it was); `NotFound`; `Unsupported`; `Transport`, `Timeout`,
+    /// `OutcomeUnknown`.
+    // TEST:commands_herdr[a_file_is_edited_by_exact_text]
+    fn edit_file(
+        &self,
+        on: Option<&str>,
+        edit: &EditFile,
+        call: CallOptions,
+    ) -> Result<FileSaved, Error> {
+        let _ = (on, edit, call);
+        Err(self.unsupported("file edits"))
+    }
+
     /// Puts a file beside a terminal, on the terminal's own machine, for its program to read; nothing is typed.
     ///
     /// The file lands in a folder of its own that the backend removes with the terminal, and a taken name gets a
@@ -633,6 +661,9 @@ pub trait Terminals: Live {
                 version,
                 value,
             } => Reply::DocSet(self.document_set(on.as_deref(), name, *version, value, call)?),
+            Command::FileEdit { on, edit } => {
+                Reply::FileEdit(self.edit_file(on.as_deref(), edit, call)?)
+            }
             Command::Put {
                 terminal,
                 name,

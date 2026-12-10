@@ -25,7 +25,7 @@ use dogr_shell::{
     ActionRequired, ActivityState, CallOptions, ConnectionId, ErrorKind, MachineId, PaneId,
     ScopedMachineId,
 };
-use dogr_shell::{LinkState, Origin, ReadFile};
+use dogr_shell::{EditFile, LinkState, Origin, ReadFile, TextEdit};
 use serde_json::{Value, json};
 
 /// The first channel number the fake core gives to an event stream. Every later subscription gets the next number: a
@@ -82,6 +82,7 @@ fn hello(without: &[&str]) -> Value {
         "terminal.read",
         "terminal.wait",
         "file.read",
+        "file.edit",
     ] {
         methods.push(json!(extra));
     }
@@ -167,6 +168,18 @@ fn serve(core: &mut FakeCore, hello: Value, calls: &Mutex<Vec<(String, Value)>>)
             }
             "doc.set" => json!({"version": params["version"].as_u64().unwrap() + 1}),
             "file.read" => json!({"text": "a\nb\n", "first": 1, "last": 2, "lines": 5}),
+            // A file whose name says `twice` has an old text that is found twice, as the real core says it; any other
+            // file is edited, and the path that comes back is made from the folder and the name.
+            "file.edit" if params["path"] == "twice" => {
+                let error = json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000,
+                    "message": "the old text is in the file 2 times", "data": {"kind": "edit_failed"}}});
+                write_frame(&writer, 0, kind::DATA, error.to_string().as_bytes());
+                continue;
+            }
+            "file.edit" => json!({
+                "path": format!("{}/{}", params["cwd"].as_str().unwrap_or(""), params["path"].as_str().unwrap_or("")),
+                "bytes": 7,
+            }),
             // What the program wrote depends on its first word, so a test can pick the ending it wants (the streams
             // are base64: "hi\n", "oops" and one byte that is not text).
             "machine.exec" => match params["argv"][0].as_str() {
@@ -797,6 +810,100 @@ fn a_core_without_doc_set_is_unsupported_for_it_alone() {
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported);
     assert!(rig.of("doc.set").is_empty());
+}
+
+/// A file is edited by exact text on the machine the command names: the replacements go to the core in the order they
+/// were given, the answer is the path and the size, and a text that is not found once is a conflict. A relative path
+/// with no folder to start from is refused before the core is asked (D41).
+// TEST:commands_herdr[a_file_is_edited_by_exact_text]
+#[test]
+fn a_file_is_edited_by_exact_text() {
+    let (rig, live) = start(hello(&[]));
+    assert!(live.supports(CommandName::FileEdit));
+    let edit = |on: Option<&str>, path: &str, cwd: Option<&str>, old: &str| Command::FileEdit {
+        on: on.map(str::to_owned),
+        edit: EditFile {
+            path: path.into(),
+            cwd: cwd.map(str::to_owned),
+            edits: vec![TextEdit {
+                old: old.into(),
+                new: "new".into(),
+            }],
+        },
+    };
+    // An absolute path needs no folder; the core's own machine has no `on`.
+    let Reply::FileEdit(saved) = live
+        .execute(&edit(None, "/etc/motd", None, "old"), quick())
+        .unwrap()
+    else {
+        panic!("not a saved file")
+    };
+    assert_eq!(saved.bytes, 7);
+    // A relative path with a folder goes as it was typed, on an added machine with `on`.
+    live.execute(&edit(Some("box"), "a.txt", Some("/srv"), "old"), quick())
+        .unwrap();
+    assert_eq!(
+        rig.of("file.edit"),
+        [
+            json!({"path": "/etc/motd", "edits": [{"old": "old", "new": "new"}]}),
+            json!({"path": "a.txt", "cwd": "/srv", "edits": [{"old": "old", "new": "new"}], "on": "box"})
+        ]
+    );
+    // A text found twice is a conflict and is not retried.
+    let twice = live
+        .execute(&edit(None, "twice", Some("/srv"), "old"), quick())
+        .unwrap_err();
+    assert_eq!(twice.kind, ErrorKind::Conflict);
+    assert_eq!(rig.of("file.edit").len(), 3);
+
+    // None of these reaches the core: a path with no start, an empty folder, an empty path, an empty machine, an empty
+    // old text, and no replacement.
+    let none = Command::FileEdit {
+        on: None,
+        edit: EditFile {
+            path: "/x".into(),
+            cwd: None,
+            edits: vec![],
+        },
+    };
+    for (what, command) in [
+        ("relative, no folder", edit(None, "a.txt", None, "old")),
+        ("a home path, no folder", edit(None, "~/a.txt", None, "old")),
+        ("empty folder", edit(None, "a.txt", Some(""), "old")),
+        ("empty path", edit(None, "", Some("/srv"), "old")),
+        ("empty machine", edit(Some(""), "/x", None, "old")),
+        ("empty old text", edit(None, "/x", None, "")),
+        ("no replacement", none),
+    ] {
+        let error = live.execute(&command, quick()).unwrap_err();
+        assert_eq!(error.action, Some(ActionRequired::InvalidInput), "{what}");
+    }
+    assert_eq!(rig.of("file.edit").len(), 3, "a refusal sent a call");
+}
+
+/// A core that lacks `file.edit` (an older one) is unsupported for that command alone, and nothing is sent for it.
+// TEST:commands_herdr[a_core_without_file_edit_is_unsupported_for_it_alone]
+#[test]
+fn a_core_without_file_edit_is_unsupported_for_it_alone() {
+    let (rig, live) = start(hello(&["file.edit"]));
+    assert!(!live.supports(CommandName::FileEdit));
+    assert!(live.supports(CommandName::FileRead));
+    let error = live
+        .edit_file(
+            None,
+            &EditFile {
+                path: "/x".into(),
+                cwd: None,
+                edits: vec![TextEdit {
+                    old: "a".into(),
+                    new: "b".into(),
+                }],
+            },
+            quick(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(rig.of("file.edit").is_empty());
 }
 
 /// A core that lacks `file.read` (an older one) is unsupported for that command alone, and nothing is sent for it.
