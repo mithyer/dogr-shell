@@ -1304,7 +1304,9 @@ fn credit_goes_back_when_an_item_is_taken() {
         assert_eq!(bytes, pattern(received, bytes.len()));
         received += bytes.len();
     }
-    assert_eq!(progress.load(Ordering::SeqCst), TOTAL);
+    // The fake core stores `progress` after it has sent a chunk, so the reader can hold the last byte a moment before
+    // the store happens (seen on a slow CI runner); wait for it instead of reading it once.
+    assert_eq!(wait_for_progress(&progress, TOTAL), TOTAL);
     assert_eq!(channel.handle().in_flight(), 0);
     conn.close();
     core.join().unwrap();
