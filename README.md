@@ -170,6 +170,7 @@ The library also has calls that `dgr` does not use. They are for Dogr Desktop.
 | `ready_offset` | The size of the drawable part of the restore snapshot | skipped (no snapshot) | yes |
 | `echo_latency` | The round trip of one typed request on a steady attachment (p50, p95, p99) | yes | yes |
 | `resize_settle` | Time for a size change to arrive: the effective size, and output that shows it | yes, as `size_output` (the time to output that shows the new size); `resize_item` is skipped because the controlling attachment gets no `Resize` item | yes, both `size_output` and `resize_item` |
+| `world_latency` | Time for a started or an ended terminal to show in the world of one steady watch (four series: `start_call`, `create_visible`, `stop_call`, `close_visible`; `extra.at_return` says when the world was already ahead of the call's answer, as herdr-core's always is) | yes | yes |
 
 Every record says how many bytes were sent and received and how many inputs the backend refused, so a number never hides a
 loss. The first numbers are in `docs/design.md`, section 12.4.
@@ -254,7 +255,7 @@ cargo run --release -p dogr-shell-cli -- bench run echo-latency --backend rex   
 cargo run --release -p dogr-shell-cli -- bench compare herdr.jsonl rex.jsonl
 ```
 
-The scenarios are `first-byte`, `live-ready`, `ready-offset`, `echo-latency` and `resize-settle`; `--samples`, `--warmup`,
+The scenarios are `first-byte`, `live-ready`, `ready-offset`, `echo-latency`, `resize-settle` and `world-latency` (the last needs no probe and ignores `--history`); `--samples`, `--warmup`,
 `--history N[,N...]` and `--grid COLSxROWS` change them. Running on a backend that is already running (`--socket`, `--rex`)
 adds and removes one terminal there and therefore needs `--allow-attach`. `compare` exits with status 2 and says why when
 the two files were measured differently (grid, credit policy, probe, transport); `--force` compares anyway and lists the
