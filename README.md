@@ -10,7 +10,7 @@ machine administration, running a program, starting and killing terminals, file 
 for a server on this computer, is built (control connection, world watch, terminal attachments with snapshot restore,
 input, resize and size ownership) and checked against a real Rex on an isolated socket. Milestone 4 is built: Rex over SSH
 (the system `ssh` program forwards the server's Unix socket, and a scratch `sshd` checks it), the `dgr` command-line tool
-with live sources (`--socket`, `--rex`), and the benchmark (`dgr bench run` and `dgr bench compare`) that measures herdr-core
+with live sources (`--herdr`, `--rex`, `-c`), and the benchmark (`dgr bench run` and `dgr bench compare`) that measures herdr-core
 and Rex with the same scenarios. The library side of Milestone 5 is built too: the small `live::Live` trait (the calls both
 backends share: show the world, start a terminal, attach, stop, close; implemented by `herdr::HerdrLive` and
 `rex::RexLive`), closing one Rex block without ending its session, and the Rex layout calls (split, move, swap, resize a
@@ -54,7 +54,7 @@ calls of herdr-core and of Rex it makes. The facts are from the code (`src/herdr
 
 Everything that talks to a backend is typed behind `shell`: `dgr shell ls`, `dgr shell run -- sh`. The commands of the
 tool itself (`use`, `scratch`, `bench`, `version`) stand at the top. `--json` and `--redact` work anywhere; the source
-options (`--socket`, `--rex`, `--stub`, `--fixture`) go with the command that uses them. A backend command typed without
+options (`--herdr`, `--rex`, `-c`, `--stub`, `--fixture`) go with the command that uses them. A backend command typed without
 `shell` (`dgr ls`) is refused with a tip that names the right line.
 
 | Command | What it does | Changes anything on the backend? |
@@ -87,7 +87,7 @@ options (`--socket`, `--rex`, `--stub`, `--fixture`) go with the command that us
 | `dgr shell put <terminal> (--file PATH \| --stdin --name NAME) [--name NAME] [--force]` | Saves a file in a folder of the core's own beside the terminal, on the machine the terminal runs on, and prints its path, which a program in the terminal can then be told to read (a picture, a patch). Nothing is typed into the terminal; the folder goes away when the core removes the terminal, a taken name lands under another name, and an empty file is allowed. `--file` is a regular file of this computer (named by its own file name unless `--name` is given); `--stdin` needs `--name`. At most 8 MiB, checked before any connection; a name with a `/` is refused. The JSON has `result.path` and `result.bytes`. herdr-core only (Rex: exit status 3). `--redact` is refused. | Yes, on a connection saved with `--write`, and on a terminal this tool made or with `--force` |
 | `dgr shell file edit <path> --old TEXT --new TEXT [--old TEXT --new TEXT]... [--on MACHINE] [--cwd DIR]` | Replaces exact texts in a text file of a machine, all or none. Each `--old` text must be in the file exactly once as it was before the edit and no two may overlap; a text that is missing, found twice or overlapping another is a `conflict` (exit status 1) and the file is as it was, so read it again and retry. An empty `--new` deletes the text. The file keeps its permissions and is swapped in one step; a link stays a link. The path must be absolute, or `--cwd` must say where it starts (exit status 2 otherwise, before anything is sent). Needs a connection saved with `--write`; `--redact` is refused. Prints the path and the new size. herdr-core only; Rex ends with exit status 3. |
 | `dgr shell file write <path> (--from FILE \| --stdin) [--replace] [--on MACHINE] [--cwd DIR]` | Writes a whole file on a machine from a file of this computer or from the standard input: any bytes, at most 8 MiB. Without `--replace` it only makes a file that is not there: a file, a folder or anything else in the way is a `conflict` (exit status 1, the action `file_exists`) and nothing is written. With `--replace` the file is swapped in one step and keeps its permissions. Missing folders on the way are made. The path must be absolute, or `--cwd` must say where it starts (exit status 2 otherwise, before anything is sent). Needs a connection saved with `--write`; `--redact` is refused. Prints the path and the size. herdr-core only; Rex ends with exit status 3. |
-| `dgr use <name>` | Saves a connection under a name (with `--socket` or `--rex`), makes it current, lists (`--list`) or forgets (`--forget`) them. `--write` allows the commands that change terminals. | No backend contact; writes `connections.json` in the tool's own folder |
+| `dgr use <name>` | Saves a connection under a name (with `--herdr[=SESSION]` or `--rex[=ADDRESS]`), makes it current, lists (`--list`) or forgets (`--forget`) them. `--write` allows the commands that change terminals. | No backend contact; writes `connections.json` in the tool's own folder |
 | `dgr scratch start herdr\|rex` / `list` / `stop [id]` | Starts a backend of its own in `/tmp/dgr-s...` that keeps running after the command ends, lists those, and stops one with its folder. `--use NAME` saves a connection to it and makes it current. | Only its own instances |
 | `dgr bench run <scenario>` | Measures one scenario and prints JSON Lines (a short summary goes to standard error). | Yes: starts and ends one terminal. It does so on a scratch instance it makes itself, unless `--allow-attach` is given. |
 | `dgr bench compare a.jsonl b.jsonl` | Compares two record files; exit status 2 when they were measured differently (`--force` compares anyway). | No (reads files) |
@@ -99,7 +99,7 @@ and `get`).
 **Terminal commands, safety.** A command that changes a terminal acts only on a terminal this tool made (it keeps a list in
 `made.json`, next to `connections.json`, under `$DGR_CONFIG_DIR`, `$XDG_CONFIG_HOME/dgr` or `$HOME/.config/dgr`); `--force`
 on the command allows one that it did not make. A connection saved with `dgr use` is read-only until it was saved with
-`--write`; an address given with `--socket` or `--rex` on the command line is the person's explicit choice and needs no
+`--write`; a source given with `--herdr`, `--rex` or `-c` on the command line is the person's explicit choice and needs no
 `--write`. The result of every terminal command is one JSON object that names the backend, so the output reads the same
 on herdr-core and on Rex. Exit status: 0 done, 1 the backend or the connection failed, 2 the request is wrong (including a
 refused change), 3 the backend does not support it, 4 a `wait` ran out of its time (an answer, not a failure: the JSON
@@ -123,10 +123,11 @@ dgr scratch stop                           # stops it, removes its folder and fo
 |---|---|---|
 | `--stub herdr` or `--stub rex` | A built-in synthetic world. Never chosen by itself: with no source at all a command ends with exit status 2, so invented machines are never mistaken for yours. | No |
 | `--fixture <file>` | A world file written earlier by `world --json`. | No |
-| `--socket <path>` | A running herdr-core, through its own Unix socket (an absolute path; a session name is not looked up yet). | Yes |
-| `--rex <address>` | A running Rex server: `unix:///path`, an absolute path, or `ssh://[user@]host[:port]` (with `--ssh-config` and `--ssh-identity`). The system `ssh` forwards the server's socket; the tool never starts a Rex server. | Yes |
+| `--herdr[=SESSION]` | The herdr-core of this computer, found the way `hc` finds it: the session is the value, else `HC_SESSION`, else `default`; its socket is `HC_SOCKET`, else the `socket` line of `config.toml`, else the runtime folder (`$XDG_RUNTIME_DIR`, or `/run/user/<uid>` on Linux), else the state folder (a Mac). Nothing listening is exit status 1 with the session and the way to start one; the tool never starts a core. The `=` is required. | Yes |
+| `--rex[=ADDRESS]` | A running Rex server. With no value: the server of this computer, asked of the `rex` program (`rex server status --json` with autostart off; the program is `DOGR_SHELL_REX`, else `rex` on `PATH` or in `~/.local/bin`). With a value: `unix:///path`, an absolute path, or `ssh://[user@]host[:port]` (with `--ssh-config` and `--ssh-identity`); the system `ssh` forwards the server's socket. The tool never starts a Rex server. | Yes |
+| `-c NAME` (`--conn NAME`) | A connection saved with `dgr use`, for this one command. It beats `DGR_BACKEND` and the current connection. | Yes |
 | `--backend herdr` or `--backend rex` (only `bench run`) | A scratch instance that `dgr` starts and removes itself. The programs come from `--hc` and `--rex-program`, or from `DOGR_SHELL_HC` and `DOGR_SHELL_REX`. | Only its own |
-| `DGR_BACKEND=<name>`, or the connection `dgr use <name>` made current | A saved connection. Used by every command when no source flag is given; the environment variable wins over the current one. | Yes |
+| `DGR_BACKEND=<name>`, or the connection `dgr use <name>` made current | A saved connection. Used by every command when no source flag is given; `-c` wins over the environment variable, which wins over the current one. A saved herdr-core connection keeps the session name, not the socket, so it follows the core when it restarts. | Yes |
 
 ### What each backend is asked
 
@@ -241,8 +242,8 @@ cargo run -p dogr-shell-cli -- world --redact --json
 Look at a running backend (read only; `watch` prints one world per change, as JSON Lines):
 
 ```sh
-cargo run -p dogr-shell-cli -- world --socket /path/to/herdr.sock
-cargo run -p dogr-shell-cli -- watch --count 3 --rex ssh://me@host
+HC_SOCKET=/path/to/herdr.sock cargo run -p dogr-shell-cli -- world --herdr
+cargo run -p dogr-shell-cli -- watch --count 3 --rex=ssh://me@host
 ```
 
 Work on terminals. The commands that change a terminal are meant for a backend that is not yours, so first make one with
@@ -269,7 +270,7 @@ cargo run --release -p dogr-shell-cli -- bench compare herdr.jsonl rex.jsonl
 ```
 
 The scenarios are `first-byte`, `live-ready`, `ready-offset`, `echo-latency`, `resize-settle`, `world-latency` (it needs no probe and ignores `--history`), `input-integrity`, `flood`, `scale`, `reconnect` (Unix sockets only: it puts a relay in front of the backend's socket, so an `ssh://` address, or a run made with `--transport ssh`, is skipped with the reason) and `transport` (Unix sockets and scratch instances only: it starts its own scratch `sshd`, so on a backend that was already running it is skipped with the reason); `--samples`, `--warmup`,
-`--history N[,N...]`, `--panes N[,N...]` (only `scale`: how many terminals are attached at once), `--grid COLSxROWS` and `--transport ssh` (a scratch instance only: the run reaches the backend through one `ssh` forward to a scratch server on this computer, and its records say `ssh-forward`; not together with the scenario `transport`, which makes its own forwards) change them. Running on a backend that is already running (`--socket`, `--rex`)
+`--history N[,N...]`, `--panes N[,N...]` (only `scale`: how many terminals are attached at once), `--grid COLSxROWS` and `--transport ssh` (a scratch instance only: the run reaches the backend through one `ssh` forward to a scratch server on this computer, and its records say `ssh-forward`; not together with the scenario `transport`, which makes its own forwards) change them. Running on a backend that is already running (`--herdr`, `--rex`, `-c`)
 adds and removes one terminal there and therefore needs `--allow-attach`. `compare` exits with status 2 and says why when
 the two files were measured differently (grid, credit policy, probe, transport); `--force` compares anyway and lists the
 differences as warnings; `--across-transport` accepts a difference of transport only (the same backend over a socket and over `ssh`, to see what the forward costs) and lists it as a warning. Use a release build for numbers you want to quote: a debug build is several times slower.
