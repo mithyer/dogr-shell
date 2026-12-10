@@ -114,6 +114,31 @@ impl Rig {
     fn cmd(&self, args: &[&str]) -> Answer {
         self.go(&self.config, None, args, true)
     }
+
+    /// Runs a command on the instance with bytes on its standard input.
+    ///
+    /// * `args` - the arguments.
+    /// * `input` - what the tool reads from its standard input.
+    fn cmd_with_input(&self, args: &[&str], input: &[u8]) -> Answer {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_dgr"))
+            .arg(self.flag())
+            .arg(self.path())
+            .args(args)
+            .env("DGR_CONFIG_DIR", &self.config)
+            .env_remove("HC_SESSION")
+            .env_remove("HC_SOCKET")
+            .env_remove("DGR_BACKEND")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the tool starts");
+        // The input is small, so it fits the pipe and no thread is needed.
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        answer(child.wait_with_output().expect("the tool ends"))
+    }
 }
 
 /// Reads what a run printed.
@@ -189,9 +214,10 @@ fn walk(kind: &str, name: &str) {
     assert_eq!(commands.contains(&"interrupt"), labels, "{commands:?}");
     // Only Rex edits its layout through commands.
     assert_eq!(commands.contains(&"layout"), !labels, "{commands:?}");
-    // Both have a machine list (herdr-core's machines, Rex's host list); only herdr-core has file reads and documents.
+    // Both have a machine list (herdr-core's machines, Rex's host list); only herdr-core has file reads, documents and
+    // programs run beside its terminals.
     assert!(commands.contains(&"machine_ls"), "{commands:?}");
-    for name in ["file_read", "doc_get"] {
+    for name in ["file_read", "doc_get", "exec"] {
         assert_eq!(commands.contains(&name), labels, "{name}: {commands:?}");
     }
 
@@ -368,6 +394,59 @@ fn walk(kind: &str, name: &str) {
         let text = serde_json::to_string(redacted.ok(kind, "machine_ls")).unwrap();
         assert!(!text.contains(&own_name), "{text}");
         assert_eq!(rig.cmd(&["--redact", "doc", "get", "x"]).code, 2);
+
+        // `exec` runs a program beside the terminals. A piped answer is the envelope: the program's text, its code and
+        // its time. The tool's own status is 0 when the program ended with 0 and 5 when it did not (its code is in the
+        // envelope, which is `ok` because the command worked).
+        let hi = rig.cmd(&["exec", "--", "echo", "hi"]);
+        let result = &hi.ok(kind, "exec")["result"];
+        assert_eq!(
+            (&result["stdout"], &result["code"]),
+            (&"hi\n".into(), &0.into())
+        );
+        let line = rig.cmd(&[
+            "exec",
+            "--env",
+            "DGR_X=one",
+            "--line",
+            "echo \"$DGR_X\"; echo oops >&2; exit 3",
+        ]);
+        assert_eq!(line.code, 5, "{}", line.stderr);
+        let envelope = line.envelope.as_ref().expect("an envelope");
+        assert_eq!(envelope["ok"], true, "{envelope}");
+        let result = &envelope["result"];
+        assert_eq!(
+            (&result["stdout"], &result["stderr"], &result["code"]),
+            (&"one\n".into(), &"oops\n".into(), &3.into())
+        );
+        // The standard input goes to the program when `--stdin` asks for it, and its bytes arrive exactly.
+        let cat = rig.cmd_with_input(&["exec", "--stdin", "--", "cat"], b"from the pipe");
+        assert_eq!(cat.ok(kind, "exec")["result"]["stdout"], "from the pipe");
+        // A limit ends the program, which is a failure of the program (status 5), told in the envelope.
+        let slow = rig.cmd(&["exec", "--timeout", "0.5", "--", "sleep", "20"]);
+        assert_eq!(slow.code, 5, "{}", slow.stderr);
+        assert_eq!(slow.envelope.as_ref().unwrap()["result"]["timed_out"], true);
+        // A folder, a machine nobody has, and a program that cannot start: the folder is used, the others are refused.
+        let folder = rig.config.to_str().unwrap();
+        let here = rig.cmd(&["exec", "--cwd", folder, "--", "pwd", "-P"]);
+        let printed = here.ok(kind, "exec")["result"]["stdout"]
+            .as_str()
+            .unwrap()
+            .trim_end()
+            .to_owned();
+        assert_eq!(
+            std::fs::canonicalize(&printed).unwrap(),
+            std::fs::canonicalize(folder).unwrap()
+        );
+        rig.cmd(&["exec", "--on", "no-such-machine", "--", "true"])
+            .failed(1, "not_found");
+        // (the core refuses it in its own words: status 1, as for any refusal the person cannot fix by a flag).
+        rig.cmd(&["exec", "--", "dogr-no-such-program"])
+            .failed(1, "protocol");
+        // No program and both forms are the person's to change, before anything is sent.
+        assert_eq!(rig.cmd(&["exec"]).code, 2);
+        assert_eq!(rig.cmd(&["exec", "--line", "true", "--", "true"]).code, 2);
+        assert_eq!(rig.cmd(&["--redact", "exec", "--", "true"]).code, 2);
     } else {
         let machines = rig.go(&stranger, None, &["machine", "ls"], true);
         let list = machines.ok(kind, "machine_ls")["result"].clone();
@@ -381,7 +460,12 @@ fn walk(kind: &str, name: &str) {
         assert_ne!(hidden["name"], own_name, "{hidden}");
         assert_ne!(hidden["id"], list[0]["id"], "{hidden}");
         assert_eq!(hidden["origin"], "host", "{hidden}");
-        for args in [&["file", "read", path][..], &["doc", "get", "notes"]] {
+        // Rex runs programs only inside its terminals, so `exec` has no way there either.
+        for args in [
+            &["file", "read", path][..],
+            &["doc", "get", "notes"],
+            &["exec", "--", "true"],
+        ] {
             rig.go(&stranger, None, args, true).failed(3, "unsupported");
         }
     }
@@ -512,6 +596,16 @@ fn saved(kind: &str, name: &str) {
         refused.stderr
     );
     assert!(addresses(&rig.go(&config, None, &["ls"], false), kind).is_empty());
+    // A program run beside the terminals is a change too (herdr-core: the read-only connection says how to allow it).
+    if kind == "herdr" {
+        let program = rig.go(&config, None, &["exec", "--", "true"], false);
+        program.failed(2, "unsupported");
+        assert!(
+            program.stderr.contains("dgr use lab --write"),
+            "{}",
+            program.stderr
+        );
+    }
 
     // Allowed to write: a terminal can be started and ended, and the variable names the connection as well.
     rig.go(&config, None, &["use", "lab", "--write"], false);
@@ -524,6 +618,10 @@ fn saved(kind: &str, name: &str) {
     rig.go(&config, None, &["rm", &listed[0]], false)
         .ok(kind, "rm");
     assert!(addresses(&rig.go(&config, None, &["ls"], false), kind).is_empty());
+    if kind == "herdr" {
+        rig.go(&config, None, &["exec", "--", "true"], false)
+            .ok(kind, "exec");
+    }
 
     assert_eq!(
         rig.scratch.shutdown(),

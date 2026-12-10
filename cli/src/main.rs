@@ -274,6 +274,10 @@ enum Command {
         #[command(subcommand)]
         command: MachineCommand,
     },
+    /// Run one program on a machine without a terminal and print what it wrote. Only herdr-core can; Rex runs
+    /// programs only inside its terminals, so it ends with exit status 3. A program that fails (a failing exit code,
+    /// a signal or its time limit) ends this tool with exit status 5.
+    Exec(ExecArgs),
     /// Read a text file on a machine. Only herdr-core can; Rex ends with exit status 3.
     File {
         /// What to do.
@@ -428,6 +432,21 @@ impl Command {
                 },
                 false,
             ),
+            // A program changes whatever it is told to; `allow` decides, as for a new terminal, that it may go.
+            Command::Exec(args) => (
+                R::Exec {
+                    on: args.on.clone(),
+                    cwd: args.cwd.clone(),
+                    env: args.env.clone(),
+                    timeout_secs: args.timeout,
+                    line: args.line.clone(),
+                    argv: args.argv.clone(),
+                    stdin: args.stdin,
+                    // `run` reads the standard input just before the call, when `stdin` asks for it.
+                    input: Vec::new(),
+                },
+                false,
+            ),
             Command::Layout { command } => command.request(),
             // The three below only read, so there is nothing to force either.
             Command::Machine {
@@ -572,6 +591,39 @@ struct MachineAim {
     /// Change a machine that this tool did not add.
     #[arg(long)]
     force: bool,
+}
+
+/// The arguments of `exec`.
+#[derive(clap::Args, Debug)]
+struct ExecArgs {
+    /// The machine, by name or id from `machine ls` (the backend's own host without it).
+    #[arg(long, value_name = "MACHINE")]
+    on: Option<String>,
+
+    /// The working directory on the machine (its home without it).
+    #[arg(long, value_name = "DIR")]
+    cwd: Option<String>,
+
+    /// A variable for the program, as `NAME=VALUE`. May be given more than once. Anyone who can list the machine's
+    /// processes can read it, so a secret goes in through `--stdin`.
+    #[arg(long, value_name = "NAME=VALUE")]
+    env: Vec<String>,
+
+    /// The longest the program may run, in seconds (default 60).
+    #[arg(long, value_name = "SECONDS")]
+    timeout: Option<f64>,
+
+    /// Send this tool's standard input to the program (at most 8 MiB), then close the program's input.
+    #[arg(long)]
+    stdin: bool,
+
+    /// One line for the machine's own shell (`sh -c`), for pipes and variables. Use it or a program after `--`.
+    #[arg(long, value_name = "TEXT", conflicts_with = "argv")]
+    line: Option<String>,
+
+    /// The program and its arguments, after `--`, passed as they are (never joined into a shell line).
+    #[arg(last = true)]
+    argv: Vec<String>,
 }
 
 /// The commands of `file`.
@@ -1103,7 +1155,15 @@ fn run(cli: &Cli, out: &mut impl Write, is_terminal: bool) -> Result<u8, Error> 
     if let Command::Scratch { command } = &cli.command {
         return run_scratch(cli, command, out, is_terminal).map(|()| 0);
     }
-    if let Some((request, force)) = cli.command.request() {
+    if let Some((mut request, force)) = cli.command.request() {
+        // The input is read before any connection is made, so a slow pipe does not hold a backend open, and a too
+        // long one is refused before anything is sent.
+        if let term::Request::Exec {
+            stdin: true, input, ..
+        } = &mut request
+        {
+            *input = read_input(&mut io::stdin().lock())?;
+        }
         return run_terminal(cli, &request, force, out, is_terminal);
     }
     let opened = open(cli)?;
@@ -1190,6 +1250,35 @@ fn write_error(e: io::Error) -> Error {
     )
 }
 
+/// Reads the standard input that `exec --stdin` sends to a program.
+///
+/// * `reader` - where the bytes come from.
+///
+/// Returns the bytes; `Err` (exit status 2) when there are more than the library accepts (the limit is checked here
+/// too, so that a huge pipe is not read to its end), or when the input cannot be read.
+// TEST:cli_terminals[exec_reads_its_input_up_to_the_limit]
+fn read_input(reader: &mut dyn io::Read) -> Result<Vec<u8>, Error> {
+    use io::Read;
+    let limit = dogr_shell::EXEC_MAX_INPUT;
+    let mut bytes = Vec::new();
+    // One byte more than the limit is enough to know that it is exceeded.
+    reader
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            Error::new(
+                ErrorKind::Transport,
+                format!("cannot read the standard input: {e}"),
+            )
+        })?;
+    if bytes.len() > limit {
+        return Err(source_error(
+            "the standard input is longer than 8 MiB; send less, or put the data in a file on the machine",
+        ));
+    }
+    Ok(bytes)
+}
+
 /// Runs a terminal command on the chosen backend and writes its envelope (or, on a terminal, the plain answer).
 ///
 /// * `cli` - the parsed command line.
@@ -1226,6 +1315,12 @@ fn run_terminal(
     {
         return Err(source_error(
             "the text of a file or a document cannot be redacted; leave --redact out",
+        ));
+    }
+    // What a program wrote is the person's own too.
+    if cli.redact && matches!(request, term::Request::Exec { .. }) {
+        return Err(source_error(
+            "what a program writes cannot be redacted; leave --redact out",
         ));
     }
     let chosen = cli
@@ -1273,6 +1368,9 @@ fn run_terminal(
         Ok(reply) => {
             if json {
                 write_json(out, &done.envelope, is_terminal).map_err(write_error)?;
+            } else if let Reply::Exec(outcome) = reply {
+                // The streams go where a shell would send them, so `dgr exec ... | next` and `2>file` work.
+                render::write_exec(outcome, out, &mut io::stderr()).map_err(write_error)?;
             } else {
                 write!(out, "{}", render::reply_table(reply)).map_err(write_error)?;
             }

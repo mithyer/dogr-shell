@@ -61,6 +61,8 @@ fn a_terminal_command_with_no_backend_is_refused() {
         &["file", "read", "/etc/motd"],
         &["file", "read", "log.txt", "--on", "box", "--offset", "3"],
         &["doc", "get", "notes"],
+        &["exec", "--", "true"],
+        &["exec", "--line", "ls | wc -l", "--on", "box"],
     ] {
         let output = run(&dir, args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -149,6 +151,11 @@ fn bad_arguments_exit_with_2() {
         &["doc"],
         &["doc", "get"],
         &["doc", "set", "notes"],
+        // `exec` takes a line or a program, never both; a limit is a number of seconds; a variable has a value part.
+        &["exec", "--line", "ls", "--", "ls"],
+        &["exec", "--timeout", "soon", "--", "ls"],
+        &["exec", "--timeout"],
+        &["exec", "--env"],
     ] {
         assert_eq!(run(&dir, args).status.code(), Some(2), "{args:?}");
     }
@@ -185,6 +192,63 @@ fn file_and_document_refuse_redaction() {
     let output = run(&dir, &["--redact", "machine", "ls"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(!stderr(&output).contains("cannot be redacted"));
+}
+
+/// What a program writes cannot be made safe to share, so `--redact` with `exec` is refused, with the reason, before
+/// anything connects.
+// TEST:cli_terminals[exec_refuses_redaction]
+#[test]
+fn exec_refuses_redaction() {
+    let dir = config("redact-exec");
+    let output = run(&dir, &["--redact", "exec", "--", "true"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("cannot be redacted"));
+    assert!(output.stdout.is_empty());
+}
+
+/// The standard input that `exec --stdin` sends is read before any connection and refused when it is longer than the
+/// library takes (8 MiB), without reading the rest of a huge pipe; exactly 8 MiB passes this check and then meets the
+/// missing backend, which has its own message.
+// TEST:cli_terminals[exec_reads_its_input_up_to_the_limit]
+#[test]
+fn exec_reads_its_input_up_to_the_limit() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let dir = config("exec-input");
+    let with_input = |size: usize| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_dgr"))
+            .args(["exec", "--stdin", "--", "true"])
+            .env("DGR_CONFIG_DIR", &dir)
+            .env_remove("DGR_BACKEND")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the tool starts");
+        let mut input = child.stdin.take().unwrap();
+        // Written from a thread: the tool may stop reading, and a full pipe must not hold this test.
+        let writer = std::thread::spawn(move || {
+            let _ = input.write_all(&vec![b'x'; size]);
+        });
+        let output = child.wait_with_output().expect("the tool ends");
+        let _ = writer.join();
+        output
+    };
+    let limit = 8 << 20;
+    let long = with_input(limit + 1);
+    assert_eq!(long.status.code(), Some(2));
+    assert!(
+        stderr(&long).contains("longer than 8 MiB"),
+        "{}",
+        stderr(&long)
+    );
+    let exact = with_input(limit);
+    assert_eq!(exact.status.code(), Some(2));
+    let text = stderr(&exact);
+    assert!(
+        text.contains("--socket") && !text.contains("8 MiB"),
+        "{text}"
+    );
 }
 
 /// A connection is saved, listed, made current, given write permission and forgotten.

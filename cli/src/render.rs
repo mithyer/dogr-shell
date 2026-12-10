@@ -378,6 +378,9 @@ pub fn reply_table(reply: &Reply) -> String {
         | Reply::MachineRename(machine) => machines_table(std::slice::from_ref(machine)),
         Reply::FileRead(file) => file_text(file),
         Reply::DocGet(document) => document_text(document),
+        // The output of the program as text, without a newline added: the person's program decides its own ending.
+        // (The tool itself writes the exact bytes, see `write_exec` in the binary.)
+        Reply::Exec(outcome) => outcome.stdout.clone(),
         // A split prints the new terminal like `run` does; a new window prints its id first, then the terminal.
         Reply::Layout(LayoutResult::Split { terminal }) => format!("{terminal}\n"),
         Reply::Layout(LayoutResult::NewWindow { window, terminal }) => {
@@ -385,6 +388,65 @@ pub fn reply_table(reply: &Reply) -> String {
         }
         _ => "done\n".to_owned(),
     }
+}
+
+/// Says in words how a program ended when that was not a plain success, for the error stream of `exec`.
+///
+/// * `outcome` - what the program left behind.
+///
+/// Returns `None` for a program that ended with code 0 and whose output was whole; otherwise one line for the way it
+/// ended and, when the backend cut the output, one more line for that. The lines are not ended with a newline.
+// TEST:render[an_exec_note_says_how_the_program_ended]
+pub fn exec_note(outcome: &dogr_shell::commands::ExecOutcome) -> Option<String> {
+    let mut lines = Vec::new();
+    if outcome.timed_out {
+        lines.push(format!(
+            "note: the program ran past its time limit and was ended after {} ms",
+            outcome.elapsed_ms
+        ));
+    } else if let Some(signal) = outcome.signal {
+        lines.push(format!("note: the program was ended by signal {signal}"));
+    } else if let Some(code) = outcome.code.filter(|code| *code != 0) {
+        lines.push(format!("note: the program ended with exit code {code}"));
+    } else if outcome.code.is_none() {
+        // Neither a code nor a signal nor a time limit: say so instead of leaving the failure status unexplained.
+        lines.push("note: the program ended without an exit code".to_owned());
+    }
+    if outcome.truncated {
+        lines.push("note: the backend cut the output (it keeps the first 8 MiB of the standard output and 1 MiB of the error output)".to_owned());
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Writes what a program left behind: its output as it is, its error output to the error stream, and one line about
+/// how it ended when that was not a plain success.
+///
+/// * `outcome` - what the program left behind.
+/// * `out` - where the standard output goes.
+/// * `err` - where the error output and the note go.
+///
+/// Returns an error when writing fails.
+// TEST:render[exec_writes_the_program_streams_as_they_are]
+pub fn write_exec(
+    outcome: &dogr_shell::commands::ExecOutcome,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    // The exact bytes, so a program that prints binary data is not damaged; damaged base64 falls back to the text.
+    out.write_all(
+        &outcome
+            .stdout_bytes()
+            .unwrap_or_else(|| outcome.stdout.clone().into_bytes()),
+    )?;
+    err.write_all(
+        &outcome
+            .stderr_bytes()
+            .unwrap_or_else(|| outcome.stderr.clone().into_bytes()),
+    )?;
+    if let Some(note) = exec_note(outcome) {
+        writeln!(err, "{note}")?;
+    }
+    Ok(())
 }
 
 /// Renders the commands a connection supports, as one line.
@@ -581,6 +643,93 @@ mod tests {
             reply_table(&Reply::DocGet(doc(7, serde_json::Value::Null))),
             "no document (version 7)\n"
         );
+    }
+
+    /// The note on the error stream says how a program ended when that was not a plain success, and says when the
+    /// backend cut the output; a plain success has no note. The table shows the program's own text without an added
+    /// newline.
+    // TEST:render[an_exec_note_says_how_the_program_ended]
+    #[test]
+    fn an_exec_note_says_how_the_program_ended() {
+        use dogr_shell::commands::ExecOutcome;
+        let ended = |code, signal, timed_out, truncated| ExecOutcome {
+            code,
+            signal,
+            timed_out,
+            truncated,
+            elapsed_ms: 1_500,
+            ..ExecOutcome::default()
+        };
+        assert_eq!(exec_note(&ended(Some(0), None, false, false)), None);
+        assert_eq!(
+            exec_note(&ended(Some(3), None, false, false)).as_deref(),
+            Some("note: the program ended with exit code 3")
+        );
+        assert_eq!(
+            exec_note(&ended(None, Some(9), false, false)).as_deref(),
+            Some("note: the program was ended by signal 9")
+        );
+        assert_eq!(
+            exec_note(&ended(None, None, true, false)).as_deref(),
+            Some("note: the program ran past its time limit and was ended after 1500 ms")
+        );
+        assert_eq!(
+            exec_note(&ended(None, None, false, false)).as_deref(),
+            Some("note: the program ended without an exit code")
+        );
+        // A cut output is told even when the program succeeded, on a line of its own.
+        let note = exec_note(&ended(Some(1), None, false, true)).unwrap();
+        assert_eq!(note.lines().count(), 2, "{note}");
+        assert!(note.lines().nth(1).unwrap().contains("cut the output"));
+        let cut = exec_note(&ended(Some(0), None, false, true)).unwrap();
+        assert_eq!(cut.lines().count(), 1, "{cut}");
+        // The table is what the program wrote.
+        let wrote = ExecOutcome {
+            stdout: "one\ntwo".into(),
+            ..ExecOutcome::default()
+        };
+        assert_eq!(reply_table(&Reply::Exec(wrote)), "one\ntwo");
+    }
+
+    /// The program's streams are written as they are: the output to the output, the error output and the note to the
+    /// error stream, and bytes that are not text keep their exact values.
+    // TEST:render[exec_writes_the_program_streams_as_they_are]
+    #[test]
+    fn exec_writes_the_program_streams_as_they_are() {
+        use dogr_shell::commands::ExecOutcome;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let raw = ExecOutcome {
+            code: Some(4),
+            stdout: "a\u{fffd}b".into(),
+            stdout_base64: Some("Yf9i".into()),
+            stderr: "bad\n".into(),
+            ..ExecOutcome::default()
+        };
+        write_exec(&raw, &mut out, &mut err).unwrap();
+        assert_eq!(out, vec![b'a', 0xff, b'b']);
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "bad\nnote: the program ended with exit code 4\n"
+        );
+        // A plain success writes the output alone, with no newline added and nothing on the error stream.
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let plain = ExecOutcome {
+            code: Some(0),
+            stdout: "x".into(),
+            ..ExecOutcome::default()
+        };
+        write_exec(&plain, &mut out, &mut err).unwrap();
+        assert_eq!((out, err), (b"x".to_vec(), Vec::new()));
+        // Damaged base64 falls back to the text instead of failing or writing nothing.
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let damaged = ExecOutcome {
+            code: Some(0),
+            stdout: "text".into(),
+            stdout_base64: Some("***".into()),
+            ..ExecOutcome::default()
+        };
+        write_exec(&damaged, &mut out, &mut err).unwrap();
+        assert_eq!(out, b"text");
     }
 
     /// The info table names every capability with its scope.

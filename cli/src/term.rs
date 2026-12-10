@@ -17,8 +17,8 @@ use std::path::Path;
 use std::str::FromStr;
 
 use dogr_shell::commands::{
-    BackendRef, Command, CommandName, Envelope, Key, LayoutAction, LayoutPlacement, LayoutSide,
-    MachineAdd, ReadScope, Reply, Terminals, WaitReason, WaitSpec, find_machine,
+    BackendRef, Command, CommandName, Envelope, ExecJob, Key, LayoutAction, LayoutPlacement,
+    LayoutSide, MachineAdd, ReadScope, Reply, Terminals, WaitReason, WaitSpec, find_machine,
 };
 use dogr_shell::live::Terminal;
 use dogr_shell::{ActionRequired, ActivityState, Axis, Error, ErrorKind, ReadFile};
@@ -248,6 +248,25 @@ pub enum Request {
         /// The new name.
         name: String,
     },
+    /// Run a program on a machine without a terminal.
+    Exec {
+        /// The machine's name or id as `machine ls` shows it; the backend's own host when not given.
+        on: Option<String>,
+        /// The working directory on the machine.
+        cwd: Option<String>,
+        /// Variables as `NAME=VALUE`.
+        env: Vec<String>,
+        /// How long the program may run, in seconds; the library's default when not given.
+        timeout_secs: Option<f64>,
+        /// One line for the machine's shell; exclusive with `argv`.
+        line: Option<String>,
+        /// The program and its arguments; exclusive with `line`.
+        argv: Vec<String>,
+        /// Whether the standard input of this tool is to be sent to the program (read by the caller into `input`).
+        stdin: bool,
+        /// The bytes to send as the program's standard input.
+        input: Vec<u8>,
+    },
     /// Read lines of a text file on a machine.
     FileRead {
         /// The machine's name or id as `machine ls` shows it; the backend's own host when not given.
@@ -412,15 +431,49 @@ fn wait_spec(
         spec.output = Some(text.to_owned());
     }
     if let Some(secs) = timeout_secs {
-        if !(secs.is_finite() && secs > 0.0 && secs <= MAX_WAIT_SECS) {
-            return Err(invalid(
-                "--timeout needs a number of seconds above 0 and at most 86400",
-            ));
-        }
-        // Milliseconds are the finest the library counts; a limit below one is rounded up so it stays above zero.
-        spec.timeout_ms = ((secs * 1000.0).round() as u64).max(1);
+        spec.timeout_ms = limit_ms(secs)?;
     }
     Ok(spec)
+}
+
+/// Turns the seconds of a `--timeout` into milliseconds.
+///
+/// * `secs` - the limit in seconds.
+///
+/// Returns the milliseconds, at least 1; `Err` (exit status 2) for a number that is not above zero, not finite or
+/// longer than a day.
+// TEST:term[a_wait_request_is_built_from_the_flags, an_exec_request_becomes_a_job]
+fn limit_ms(secs: f64) -> Result<u64, Error> {
+    if !(secs.is_finite() && secs > 0.0 && secs <= MAX_WAIT_SECS) {
+        return Err(invalid(
+            "--timeout needs a number of seconds above 0 and at most 86400",
+        ));
+    }
+    // Milliseconds are the finest the library counts; a limit below one is rounded up so it stays above zero.
+    Ok(((secs * 1000.0).round() as u64).max(1))
+}
+
+/// Reads `NAME=VALUE` pairs of `exec --env` into a map; a later pair with the same name wins.
+///
+/// * `pairs` - the pairs as typed.
+///
+/// Returns the map; `Err` (exit status 2) for a pair without `=` or with an empty name.
+// TEST:term[an_exec_request_becomes_a_job]
+fn env_map(pairs: &[String]) -> Result<std::collections::BTreeMap<String, String>, Error> {
+    let mut map = std::collections::BTreeMap::new();
+    for pair in pairs {
+        match pair.split_once('=') {
+            Some((name, value)) if !name.is_empty() => {
+                map.insert(name.to_owned(), value.to_owned());
+            }
+            _ => {
+                return Err(invalid(
+                    "--env is written NAME=VALUE; the part before `=` cannot be empty".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(map)
 }
 
 /// Reads `key=value` into a pair; a missing `=` is an error because it would silently be a label with no value.
@@ -571,6 +624,30 @@ impl Request {
                 machine: machine.clone(),
                 name: name.clone(),
             },
+            Request::Exec {
+                on,
+                cwd,
+                env,
+                timeout_secs,
+                line,
+                argv,
+                input,
+                ..
+            } => {
+                let mut job = ExecJob {
+                    argv: argv.clone(),
+                    line: line.clone(),
+                    cwd: cwd.clone(),
+                    env: env_map(env)?,
+                    timeout_ms: timeout_secs.map(limit_ms).transpose()?,
+                    ..ExecJob::default()
+                };
+                job.set_input(input);
+                Command::Exec {
+                    on: on.clone(),
+                    job,
+                }
+            }
             Request::FileRead {
                 on,
                 path,
@@ -683,8 +760,12 @@ pub fn allow(
             "the saved connection `{name}` is read-only; save it again with `dgr use {name} --write`"
         )));
     }
-    // A new terminal and a new machine are ours by definition.
-    if matches!(command.name(), CommandName::Run | CommandName::MachineAdd) {
+    // A new terminal and a new machine are ours by definition. A program run beside the terminals touches none of
+    // them, and a connection saved with `--write` is the person's permission to change what it reaches (D38).
+    if matches!(
+        command.name(),
+        CommandName::Run | CommandName::MachineAdd | CommandName::Exec
+    ) {
         return Ok(());
     }
     // A machine is ours when this tool added it. `run` has already turned the typed name into the machine's id, so
@@ -797,6 +878,7 @@ pub fn run(
         Request::MachineRm { .. } => CommandName::MachineRm,
         Request::MachineConnect { .. } => CommandName::MachineConnect,
         Request::MachineRename { .. } => CommandName::MachineRename,
+        Request::Exec { .. } => CommandName::Exec,
         Request::FileRead { .. } => CommandName::FileRead,
         Request::DocGet { .. } => CommandName::DocGet,
     };
@@ -832,7 +914,12 @@ pub fn run(
                 .labels
                 .push((MADE_LABEL.0.to_owned(), MADE_LABEL.1.to_owned()));
         }
-        let reply = terminals.execute(&command, call())?;
+        // A program may run for minutes and a machine may need time to be dialled: the command says how long it needs,
+        // otherwise the tool's usual step would cut the call and lose an answer that cannot be asked for again.
+        let deadline = command
+            .deadline()
+            .map_or_else(call, dogr_shell::CallOptions::with_timeout);
+        let reply = terminals.execute(&command, deadline)?;
         if let Err(error) = note(chosen, &command, &reply, dir) {
             warnings.push(format!(
                 "the command worked, but the list of terminals and machines made by this tool could not be updated: {error}"
@@ -948,12 +1035,17 @@ pub fn exit_code(error: &Error) -> u8 {
 pub fn reply_status(reply: &Reply) -> u8 {
     match reply {
         Reply::Wait(outcome) if outcome.reason == WaitReason::Timeout => EXIT_TIMEOUT,
+        // The command worked and the program did not: its own failure is an answer, told apart from the tool's.
+        Reply::Exec(outcome) if !outcome.success() => EXIT_PROGRAM_FAILED,
         _ => 0,
     }
 }
 
 /// The exit status of a wait that ran out of time.
 pub const EXIT_TIMEOUT: u8 = 4;
+
+/// The exit status of an `exec` whose program ended with a failing code, a signal or its time limit.
+pub const EXIT_PROGRAM_FAILED: u8 = 5;
 
 #[cfg(test)]
 mod tests {
@@ -1509,6 +1601,89 @@ mod tests {
         assert_eq!(reply_status(&Reply::Kill), 0);
     }
 
+    /// The flags of `exec` become one job: the environment pairs are read as `NAME=VALUE` (a later one wins), the
+    /// limit is counted in milliseconds, the input travels as base64, and what cannot be a job is asked to change.
+    // TEST:term[an_exec_request_becomes_a_job]
+    #[test]
+    fn an_exec_request_becomes_a_job() {
+        let exec = |env: &[&str], timeout: Option<f64>, input: &[u8]| {
+            Request::Exec {
+                on: Some("box".into()),
+                cwd: Some("/w".into()),
+                env: env.iter().map(|e| (*e).to_owned()).collect(),
+                timeout_secs: timeout,
+                line: None,
+                argv: vec!["git".into(), "status".into()],
+                stdin: !input.is_empty(),
+                input: input.to_vec(),
+            }
+            .to_command(&parse)
+        };
+        let Command::Exec { on, job } = exec(&["A=1", "B=", "A=2"], Some(2.5), b"hi").unwrap()
+        else {
+            panic!("an exec request is an exec command");
+        };
+        assert_eq!(on.as_deref(), Some("box"));
+        assert_eq!(job.argv, ["git", "status"]);
+        assert_eq!(job.cwd.as_deref(), Some("/w"));
+        // The later pair of a name wins, and a value may be empty.
+        assert_eq!(job.env.get("A").map(String::as_str), Some("2"));
+        assert_eq!(job.env.get("B").map(String::as_str), Some(""));
+        assert_eq!(job.timeout_ms, Some(2_500));
+        assert_eq!(job.input_base64.as_deref(), Some("aGk="));
+        // No input and no limit leave the fields out.
+        let Command::Exec { job, .. } = exec(&[], None, b"").unwrap() else {
+            panic!("an exec request is an exec command");
+        };
+        assert_eq!((job.input_base64, job.timeout_ms), (None, None));
+        // A value may hold `=`; only the name ends at the first one.
+        let Command::Exec { job, .. } = exec(&["URL=a=b"], None, b"").unwrap() else {
+            panic!("an exec request is an exec command");
+        };
+        assert_eq!(job.env.get("URL").map(String::as_str), Some("a=b"));
+        for bad in [&["NOEQUALS"][..], &["=x"][..]] {
+            let error = exec(bad, None, b"").unwrap_err();
+            assert_eq!(exit_code(&error), 2, "{bad:?}: {error}");
+        }
+        for bad in [0.0, -1.0, f64::NAN, 86_401.0] {
+            let error = exec(&[], Some(bad), b"").unwrap_err();
+            assert_eq!(exit_code(&error), 2, "{bad}: {error}");
+        }
+        // A program changes things, so it is a changing command.
+        assert!(exec(&[], None, b"").unwrap().name().changes());
+    }
+
+    /// A program that did not end by itself with code 0 has status 5, apart from the tool's own failures.
+    // TEST:term[a_program_that_failed_has_status_5]
+    #[test]
+    fn a_program_that_failed_has_status_5() {
+        use dogr_shell::commands::ExecOutcome;
+        let outcome = |code, signal, timed_out| {
+            Reply::Exec(ExecOutcome {
+                code,
+                signal,
+                timed_out,
+                ..ExecOutcome::default()
+            })
+        };
+        assert_eq!(reply_status(&outcome(Some(0), None, false)), 0);
+        assert_eq!(
+            reply_status(&outcome(Some(1), None, false)),
+            EXIT_PROGRAM_FAILED
+        );
+        assert_eq!(
+            reply_status(&outcome(None, Some(9), false)),
+            EXIT_PROGRAM_FAILED
+        );
+        assert_eq!(
+            reply_status(&outcome(None, None, true)),
+            EXIT_PROGRAM_FAILED
+        );
+        assert_eq!(EXIT_PROGRAM_FAILED, 5);
+        // The exit statuses the tool itself uses do not overlap.
+        assert_ne!(EXIT_PROGRAM_FAILED, EXIT_TIMEOUT);
+    }
+
     /// A saved connection allows reading at once and changing only after it was saved with `--write`.
     // TEST:term[a_saved_connection_is_read_only_until_it_is_saved_with_write]
     #[test]
@@ -1527,6 +1702,13 @@ mod tests {
         };
         assert!(allow(&chosen(false), None, &run, false, &made).is_err());
         assert!(allow(&chosen(true), None, &run, false, &made).is_ok());
+        // A program is refused on a read-only connection too, and needs no mark or `--force` on a writable one.
+        let exec = Command::Exec {
+            on: None,
+            job: dogr_shell::commands::ExecJob::default(),
+        };
+        assert!(allow(&chosen(false), None, &exec, false, &made).is_err());
+        assert!(allow(&chosen(true), None, &exec, false, &made).is_ok());
     }
 
     /// A change goes only to a terminal this tool made, unless `--force` says otherwise.
