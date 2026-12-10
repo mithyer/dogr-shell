@@ -519,6 +519,27 @@ impl Command {
                 },
                 false,
             ),
+            Command::Doc {
+                command:
+                    DocCommand::Set {
+                        name,
+                        version,
+                        value,
+                        stdin,
+                        on,
+                    },
+            } => (
+                R::DocSet {
+                    on: on.clone(),
+                    name: name.clone(),
+                    version: *version,
+                    value: value.clone(),
+                    stdin: *stdin,
+                    // `run` reads the standard input before the connection, when `stdin` asks for it.
+                    input: Vec::new(),
+                },
+                false,
+            ),
             _ => return None,
         })
     }
@@ -655,6 +676,30 @@ enum DocCommand {
     Get {
         /// The document's name.
         name: String,
+        /// The machine, by name or id from `machine ls` (the backend's own host without it).
+        #[arg(long, value_name = "MACHINE")]
+        on: Option<String>,
+    },
+    /// Write a document, only if nobody wrote it since you read it. Say the version you read (0 for a document that
+    /// was never written); a newer one makes the write fail with `conflict` and nothing changes. The value is JSON,
+    /// at most 1 MiB, and cannot be `null` (that would delete the document). Prints the new version.
+    Set {
+        /// The document's name.
+        name: String,
+        /// The version you read with `doc get`; there is no default, so a write is never blind.
+        #[arg(long, value_name = "N")]
+        version: u64,
+        /// The new value, as JSON text (a string needs its quotes: `'"text"'`).
+        #[arg(
+            long,
+            value_name = "JSON",
+            conflicts_with = "stdin",
+            required_unless_present = "stdin"
+        )]
+        value: Option<String>,
+        /// Read the new value, as JSON text, from the standard input (at most 1 MiB).
+        #[arg(long)]
+        stdin: bool,
         /// The machine, by name or id from `machine ls` (the backend's own host without it).
         #[arg(long, value_name = "MACHINE")]
         on: Option<String>,
@@ -1158,11 +1203,15 @@ fn run(cli: &Cli, out: &mut impl Write, is_terminal: bool) -> Result<u8, Error> 
     if let Some((mut request, force)) = cli.command.request() {
         // The input is read before any connection is made, so a slow pipe does not hold a backend open, and a too
         // long one is refused before anything is sent.
-        if let term::Request::Exec {
-            stdin: true, input, ..
-        } = &mut request
-        {
-            *input = read_input(&mut io::stdin().lock())?;
+        match &mut request {
+            term::Request::Exec {
+                stdin: true, input, ..
+            } => *input = read_input(&mut io::stdin().lock(), dogr_shell::EXEC_MAX_INPUT)?,
+            // A document is at most 1 MiB of JSON text (the core's own limit).
+            term::Request::DocSet {
+                stdin: true, input, ..
+            } => *input = read_input(&mut io::stdin().lock(), DOCUMENT_MAX_INPUT)?,
+            _ => {}
         }
         return run_terminal(cli, &request, force, out, is_terminal);
     }
@@ -1250,16 +1299,19 @@ fn write_error(e: io::Error) -> Error {
     )
 }
 
-/// Reads the standard input that `exec --stdin` sends to a program.
+/// The most a document read from the standard input may be, in bytes: the core's own limit for a document.
+const DOCUMENT_MAX_INPUT: usize = 1 << 20;
+
+/// Reads the standard input that `exec --stdin` sends to a program or `doc set --stdin` takes as a value.
 ///
 /// * `reader` - where the bytes come from.
+/// * `limit` - the most bytes the command accepts.
 ///
-/// Returns the bytes; `Err` (exit status 2) when there are more than the library accepts (the limit is checked here
+/// Returns the bytes; `Err` (exit status 2) when there are more than the command accepts (the limit is checked here
 /// too, so that a huge pipe is not read to its end), or when the input cannot be read.
-// TEST:cli_terminals[exec_reads_its_input_up_to_the_limit]
-fn read_input(reader: &mut dyn io::Read) -> Result<Vec<u8>, Error> {
+// TEST:cli_terminals[exec_reads_its_input_up_to_the_limit, doc_set_reads_its_value_up_to_the_limit]
+fn read_input(reader: &mut dyn io::Read, limit: usize) -> Result<Vec<u8>, Error> {
     use io::Read;
-    let limit = dogr_shell::EXEC_MAX_INPUT;
     let mut bytes = Vec::new();
     // One byte more than the limit is enough to know that it is exceeded.
     reader
@@ -1272,9 +1324,10 @@ fn read_input(reader: &mut dyn io::Read) -> Result<Vec<u8>, Error> {
             )
         })?;
     if bytes.len() > limit {
-        return Err(source_error(
-            "the standard input is longer than 8 MiB; send less, or put the data in a file on the machine",
-        ));
+        return Err(source_error(&format!(
+            "the standard input is longer than {} MiB; send less, or put the data in a file on the machine",
+            limit >> 20
+        )));
     }
     Ok(bytes)
 }
@@ -1310,7 +1363,9 @@ fn run_terminal(
     if cli.redact
         && matches!(
             request,
-            term::Request::FileRead { .. } | term::Request::DocGet { .. }
+            term::Request::FileRead { .. }
+                | term::Request::DocGet { .. }
+                | term::Request::DocSet { .. }
         )
     {
         return Err(source_error(

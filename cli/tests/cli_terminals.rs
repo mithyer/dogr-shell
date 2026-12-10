@@ -251,6 +251,104 @@ fn exec_reads_its_input_up_to_the_limit() {
     );
 }
 
+/// A document write cannot be redacted either: what it writes is the person's own value, and the refusal comes before
+/// anything connects.
+// TEST:cli_terminals[doc_set_refuses_redaction]
+#[test]
+fn doc_set_refuses_redaction() {
+    let dir = config("redact-doc-set");
+    let output = run(
+        &dir,
+        &[
+            "--redact",
+            "doc",
+            "set",
+            "notes",
+            "--version",
+            "0",
+            "--value",
+            "1",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("cannot be redacted"));
+    assert!(output.stdout.is_empty());
+}
+
+/// A write needs the version that was read and exactly one place for the value; the command line refuses the rest
+/// before anything connects, and a value that is not JSON is refused with status 2.
+// TEST:cli_terminals[doc_set_needs_a_version_and_one_value]
+#[test]
+fn doc_set_needs_a_version_and_one_value() {
+    let dir = config("doc-set-usage");
+    for args in [
+        // No version: a write is never blind.
+        &["doc", "set", "notes", "--value", "1"][..],
+        // No value at all, and two places for the value.
+        &["doc", "set", "notes", "--version", "0"][..],
+        &[
+            "doc",
+            "set",
+            "notes",
+            "--version",
+            "0",
+            "--value",
+            "1",
+            "--stdin",
+        ][..],
+        // A version that is not a number.
+        &["doc", "set", "notes", "--version", "new", "--value", "1"][..],
+    ] {
+        let output = run(&dir, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+}
+
+/// The value that `doc set --stdin` reads is held to the core's 1 MiB before any connection; exactly 1 MiB passes this
+/// check and then meets the missing backend, which has its own message.
+// TEST:cli_terminals[doc_set_reads_its_value_up_to_the_limit]
+#[test]
+fn doc_set_reads_its_value_up_to_the_limit() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let dir = config("doc-set-input");
+    let with_input = |size: usize| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_dgr"))
+            .args(["doc", "set", "notes", "--version", "0", "--stdin"])
+            .env("DGR_CONFIG_DIR", &dir)
+            .env_remove("DGR_BACKEND")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the tool starts");
+        let mut input = child.stdin.take().unwrap();
+        // Written from a thread: the tool may stop reading, and a full pipe must not hold this test.
+        let writer = std::thread::spawn(move || {
+            let _ = input.write_all(&vec![b'x'; size]);
+        });
+        let output = child.wait_with_output().expect("the tool ends");
+        let _ = writer.join();
+        output
+    };
+    let limit = 1 << 20;
+    let long = with_input(limit + 1);
+    assert_eq!(long.status.code(), Some(2));
+    assert!(
+        stderr(&long).contains("longer than 1 MiB"),
+        "{}",
+        stderr(&long)
+    );
+    let exact = with_input(limit);
+    assert_eq!(exact.status.code(), Some(2));
+    let text = stderr(&exact);
+    assert!(
+        text.contains("--socket") && !text.contains("1 MiB"),
+        "{text}"
+    );
+}
+
 /// A connection is saved, listed, made current, given write permission and forgotten.
 // TEST:cli_terminals[a_connection_is_saved_selected_and_forgotten]
 #[test]

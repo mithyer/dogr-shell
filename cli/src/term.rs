@@ -287,6 +287,21 @@ pub enum Request {
         /// The document's name.
         name: String,
     },
+    /// Write a named document of the backend, only if its version is the one that was read.
+    DocSet {
+        /// The machine's name or id as `machine ls` shows it; the backend's own host when not given.
+        on: Option<String>,
+        /// The document's name.
+        name: String,
+        /// The version that was read; 0 for a document that was never written.
+        version: u64,
+        /// The new value as JSON text, when it was typed on the command line.
+        value: Option<String>,
+        /// Whether the value is to be read from this tool's standard input (the caller puts it into `input`).
+        stdin: bool,
+        /// The JSON text read from the standard input.
+        input: Vec<u8>,
+    },
 }
 
 /// Where a terminal goes next to another one, in the words of the command line.
@@ -667,6 +682,31 @@ impl Request {
                 on: on.clone(),
                 name: name.clone(),
             },
+            Request::DocSet {
+                on,
+                name,
+                version,
+                value,
+                stdin,
+                input,
+            } => {
+                // The value is JSON text from the command line or from the standard input; either way it must be
+                // JSON, so a typing mistake is refused here and not stored as a string by accident.
+                let text = if *stdin {
+                    String::from_utf8(input.clone())
+                        .map_err(|_| invalid("the standard input is not UTF-8 text"))?
+                } else {
+                    value.clone().unwrap_or_default()
+                };
+                let value = serde_json::from_str(&text)
+                    .map_err(|e| invalid(format!("the value is not JSON: {e}")))?;
+                Command::DocSet {
+                    on: on.clone(),
+                    name: name.clone(),
+                    version: *version,
+                    value,
+                }
+            }
             Request::Layout(request) => Command::Layout {
                 action: match request {
                     LayoutRequest::Split {
@@ -761,10 +801,11 @@ pub fn allow(
         )));
     }
     // A new terminal and a new machine are ours by definition. A program run beside the terminals touches none of
-    // them, and a connection saved with `--write` is the person's permission to change what it reaches (D38).
+    // them, and a connection saved with `--write` is the person's permission to change what it reaches (D38). A
+    // document write touches neither; its own guard is the version the person must name (D39).
     if matches!(
         command.name(),
-        CommandName::Run | CommandName::MachineAdd | CommandName::Exec
+        CommandName::Run | CommandName::MachineAdd | CommandName::Exec | CommandName::DocSet
     ) {
         return Ok(());
     }
@@ -881,6 +922,7 @@ pub fn run(
         Request::Exec { .. } => CommandName::Exec,
         Request::FileRead { .. } => CommandName::FileRead,
         Request::DocGet { .. } => CommandName::DocGet,
+        Request::DocSet { .. } => CommandName::DocSet,
     };
     let outcome = (|| -> Result<Reply, Error> {
         let parse = |text: &str| terminals.terminal(text);
@@ -1293,6 +1335,57 @@ mod tests {
             let error = allow(&read_only, None, &command, true, &made).unwrap_err();
             assert!(error.message.contains("--write"), "{error}");
         }
+    }
+
+    /// A document write is JSON from the line or from the standard input, names the version that was read, and is a
+    /// changing command that needs the write permission but no machine of ours.
+    // TEST:term[a_document_write_becomes_a_command]
+    #[test]
+    fn a_document_write_becomes_a_command() {
+        let set = |value: Option<&str>, stdin: bool, input: &[u8]| {
+            Request::DocSet {
+                on: Some("box".into()),
+                name: "notes".into(),
+                version: 3,
+                value: value.map(str::to_owned),
+                stdin,
+                input: input.to_vec(),
+            }
+            .to_command(&parse)
+        };
+        // A value typed on the line and one read from the standard input give the same command.
+        let from_line = set(Some(r#"{"a":[1,2]}"#), false, b"").unwrap();
+        let from_stdin = set(None, true, br#" {"a": [1, 2]} "#).unwrap();
+        assert_eq!(from_line, from_stdin);
+        let Command::DocSet {
+            on,
+            name,
+            version,
+            value,
+        } = from_line.clone()
+        else {
+            panic!("a document write is a doc set command");
+        };
+        assert_eq!(on.as_deref(), Some("box"));
+        assert_eq!((name.as_str(), version), ("notes", 3));
+        assert_eq!(value, serde_json::json!({"a": [1, 2]}));
+        // A string needs its quotes, so a typing mistake is not stored as text by accident; a `null` is JSON, and the
+        // library (not this tool) refuses it.
+        assert!(set(Some("plain words"), false, b"").is_err());
+        assert!(set(Some(""), false, b"").is_err());
+        assert!(set(None, true, b"").is_err());
+        assert!(set(None, true, &[0xff, 0xfe]).is_err());
+        let error = set(Some("{oops"), false, b"").unwrap_err();
+        assert_eq!(exit_code(&error), 2, "{error}");
+        assert!(set(Some("null"), false, b"").is_ok());
+
+        // It changes something, so a read-only connection refuses it; a writable one does not ask for `--force` or for
+        // a machine of ours, because no machine or terminal is changed (D39).
+        assert!(from_line.name().changes());
+        let made = Made::default();
+        let error = allow(&chosen(false), None, &from_line, false, &made).unwrap_err();
+        assert!(error.message.contains("--write"), "{error}");
+        assert!(allow(&chosen(true), None, &from_line, false, &made).is_ok());
     }
 
     /// A rename keeps a machine of this tool's ours: the record follows an id the backend changed, stays when the id

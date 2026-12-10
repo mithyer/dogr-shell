@@ -217,7 +217,7 @@ fn walk(kind: &str, name: &str) {
     // Both have a machine list (herdr-core's machines, Rex's host list); only herdr-core has file reads, documents and
     // programs run beside its terminals.
     assert!(commands.contains(&"machine_ls"), "{commands:?}");
-    for name in ["file_read", "doc_get", "exec"] {
+    for name in ["file_read", "doc_get", "doc_set", "exec"] {
         assert_eq!(commands.contains(&name), labels, "{name}: {commands:?}");
     }
 
@@ -395,6 +395,88 @@ fn walk(kind: &str, name: &str) {
         assert!(!text.contains(&own_name), "{text}");
         assert_eq!(rig.cmd(&["--redact", "doc", "get", "x"]).code, 2);
 
+        // `doc set` writes only on the version that was read. A first write names version 0 and gives version 1; the
+        // value reads back; the old version is then a conflict (status 1) and changes nothing; a value from the
+        // standard input is the same write; and what the person must change is refused before anything is sent (status 2).
+        let first = rig.cmd(&[
+            "doc",
+            "set",
+            "dgr-walk-doc",
+            "--version",
+            "0",
+            "--value",
+            r#"{"n":1}"#,
+        ]);
+        assert_eq!(first.ok(kind, "doc_set")["result"]["version"], 1);
+        let back = rig.cmd(&["doc", "get", "dgr-walk-doc"]);
+        let result = &back.ok(kind, "doc_get")["result"];
+        assert_eq!(
+            (&result["version"], &result["value"]),
+            (&1.into(), &serde_json::json!({"n": 1}))
+        );
+        rig.cmd(&[
+            "doc",
+            "set",
+            "dgr-walk-doc",
+            "--version",
+            "0",
+            "--value",
+            "2",
+        ])
+        .failed(1, "conflict");
+        let piped = rig.cmd_with_input(
+            &["doc", "set", "dgr-walk-doc", "--version", "1", "--stdin"],
+            b"[1, 2]",
+        );
+        assert_eq!(piped.ok(kind, "doc_set")["result"]["version"], 2);
+        let back = rig.cmd(&["doc", "get", "dgr-walk-doc"]);
+        assert_eq!(
+            back.ok(kind, "doc_get")["result"]["value"],
+            serde_json::json!([1, 2])
+        );
+        rig.cmd(&[
+            "doc",
+            "set",
+            "dgr-walk-doc",
+            "--version",
+            "2",
+            "--value",
+            "null",
+        ])
+        .failed(2, "protocol");
+        rig.cmd(&[
+            "doc",
+            "set",
+            "dgr-walk-doc",
+            "--version",
+            "2",
+            "--value",
+            "plain words",
+        ])
+        .failed(2, "unsupported");
+        assert_eq!(
+            rig.cmd(&["doc", "set", "dgr-walk-doc", "--value", "1"])
+                .code,
+            2
+        );
+        assert_eq!(
+            rig.cmd(&[
+                "--redact",
+                "doc",
+                "set",
+                "x",
+                "--version",
+                "0",
+                "--value",
+                "1"
+            ])
+            .code,
+            2
+        );
+        // The refused writes changed nothing.
+        let back = rig.cmd(&["doc", "get", "dgr-walk-doc"]);
+        assert_eq!(back.ok(kind, "doc_get")["result"]["version"], 2);
+
         // `exec` runs a program beside the terminals. A piped answer is the envelope: the program's text, its code and
         // its time. The tool's own status is 0 when the program ended with 0 and 5 when it did not (its code is in the
         // envelope, which is `ok` because the command worked).
@@ -464,6 +546,7 @@ fn walk(kind: &str, name: &str) {
         for args in [
             &["file", "read", path][..],
             &["doc", "get", "notes"],
+            &["doc", "set", "notes", "--version", "0", "--value", "1"],
             &["exec", "--", "true"],
         ] {
             rig.go(&stranger, None, args, true).failed(3, "unsupported");
@@ -596,15 +679,29 @@ fn saved(kind: &str, name: &str) {
         refused.stderr
     );
     assert!(addresses(&rig.go(&config, None, &["ls"], false), kind).is_empty());
-    // A program run beside the terminals is a change too (herdr-core: the read-only connection says how to allow it).
+    // A program run beside the terminals is a change too, and so is a document write (herdr-core: the read-only
+    // connection says how to allow it).
     if kind == "herdr" {
-        let program = rig.go(&config, None, &["exec", "--", "true"], false);
-        program.failed(2, "unsupported");
-        assert!(
-            program.stderr.contains("dgr use lab --write"),
-            "{}",
-            program.stderr
-        );
+        for args in [
+            &["exec", "--", "true"][..],
+            &[
+                "doc",
+                "set",
+                "dgr-lab-doc",
+                "--version",
+                "0",
+                "--value",
+                "1",
+            ],
+        ] {
+            let refused = rig.go(&config, None, args, false);
+            refused.failed(2, "unsupported");
+            assert!(
+                refused.stderr.contains("dgr use lab --write"),
+                "{args:?}: {}",
+                refused.stderr
+            );
+        }
     }
 
     // Allowed to write: a terminal can be started and ended, and the variable names the connection as well.
@@ -621,6 +718,21 @@ fn saved(kind: &str, name: &str) {
     if kind == "herdr" {
         rig.go(&config, None, &["exec", "--", "true"], false)
             .ok(kind, "exec");
+        rig.go(
+            &config,
+            None,
+            &[
+                "doc",
+                "set",
+                "dgr-lab-doc",
+                "--version",
+                "0",
+                "--value",
+                "1",
+            ],
+            false,
+        )
+        .ok(kind, "doc_set");
     }
 
     assert_eq!(
