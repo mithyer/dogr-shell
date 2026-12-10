@@ -1,11 +1,13 @@
 # Dogr Shell design
 
-Status: design draft, revision 29, 2026-12-10. Revision 2 answered an independent review (2 blockers, 16 major, 3 minor
+Status: design draft, revision 30, 2026-12-10. Revision 2 answered an independent review (2 blockers, 16 major, 3 minor
 findings). Revision 3 merged three source audits of the desktop's current code (world model, services and
 lifecycle, terminal stream and input) and listed seven proposals; revision 4 records that the owner accepted all of
 them as D12 to D18; revision 5 records the packaging decisions D19 to D21 (one command-line tool named `dgr`,
 distribution by git tag, safe defaults for the tool); revision 6 records the finished milestones M3 and M4 and the benchmark rules D26; the Rex snapshot limits the owner chose on 2026-12-08 are D27; revision 7 records the owner's plan for terminal commands in `dgr` (D30, milestone M7); revision 8 gives that plan one set of types for the Rust call, the command line and the JSON (a `Terminals` trait, a `Command` and a `Reply` enum, section 11.1); revision 9 records phase 1 of it as built (`ls`, `get`, `run`, `kill`, `rm`, `label`, `keep`, `send`, `keys`, `interrupt`, `use`, and `scratch`, D31) with the places where the code differs from the plan, and answers Q18 and Q19; revision 10 records phase 2 as built (`read` and `wait`, D32) and answers Q17; revision 11 records `layout` as built, the Rex-only first part of phase 3 (D33); revision 12 records the read-only part of the rest of phase 3 as built (`machine ls`, `file read`, `doc get`, D34); revision 13 corrects D34 (7): Rex does have a host list, so `machine ls` works on both backends and shows Rex's host list as address-book entries (D35); revision 14 records `machine add`, `machine rm` and `machine connect` as built, the first commands of phase 3 that change something (D36), and `machine rename`, the first part of 3c-2 (D37); revision 15 records `exec` as built, the second part of 3c-2 (D38), with the exit status 5 for a program that ran and failed; revision 16 records `doc set` as built, the first part of 3c-3 (D39); revision 17 records `put` as built, its second part (D40); revision 18 records `file edit` as built, its third part (D41); revision 19 records `file write` as built, its last part (D42), which finishes the commands of phase 3 that change something; revision 20 records the benchmark scenario `world_latency` as built, the first of M6 (D43); revision 21 records `input_integrity` as built, the second (D44); revision 22 records `flood` as built, the third (D45), and the first measured behavior of a stalled consumer; revision 23 records `scale` as built, the fourth (D46), with the first measured memory and the first measured cost of many attached terminals; revision 24 defines `reconnect` (D47) before it is built; revision 25 records `reconnect` as built, the fifth (D47), with the first measured cost of a cut and one fix in the library that its first run found (a line that closes during the WebSocket upgrade was taken for a protocol fault, so a resume gave up at the first try). Revision 26 defines `transport` (D48) before it is built. Revision 27 records `transport` as built, the sixth and last scenario of M6 (D48), with the first measured cost of an `ssh` hop (about 58 ms, the same for both backends) and three things the build found (the dead forward must be noticed by the caller, a forward is not a backend process, a loopback forward measures ssh and nothing else). Revision 28 records the owner's choice to stay on the newest Rust (1.100.1, for the library, the tool and the desktop; Q16 answered) and most of M2g: 26 more public enums are `non_exhaustive`, every feature set builds without warnings, the documentation builds with warnings as errors, and a CI workflow runs green on macOS and Linux (D49). Revision 29 records that every command that talks to a backend now stands behind `shell` (`dgr shell ls`), that a showing command with no source is an error and no longer sample data, and the new `version` command with the backend versions the library was tested against (D50). The audit findings that are not decisions are open questions (section 15) or milestone gates
 (section 14).
+Revision 30 records eleven deliberately failing command-line preflight regressions, without implementation changes
+(section 11.2).
 Milestone 1 is implemented (2026-12-07): the model types with serde, the typed error, the `Backend` trait with a
 fixture backend, the pure change detection of D13, redaction, and the `info` and `world` commands. Milestone 2 (the
 herdr-core adapter and the services, section 14) is implemented too, and so are milestones 3 and 4 (the Rex adapter,
@@ -1332,6 +1334,51 @@ commands, and was unchanged (the same for the run that added `machine ls`, `file
 plain shell reports no activity on either (the `--idle`, `--done` and `--blocked` waits ran to their 3 second limit with
 exit status 4), and that `sleep 1; exit 5` ends the wait after about a second with the exit code 5 on herdr-core and
 without a code on Rex.
+
+### 11.2 Command-line preflight regressions (2026-12-10)
+
+**Tests added; implementation unchanged.** `cli/tests/cli_preflight.rs` runs the real `dgr` executable and checks the
+public command line, exit status and captured streams. These eleven tests are intentionally ordinary failing tests:
+none is ignored, and none expects today's incorrect behavior. They cover requirements already described by D30,
+D32, D33 and D38 to D42, rather than adding commands or changing their intended behavior.
+
+| Requirement | Tests | Verified failure before a fix |
+|---|---:|---|
+| An explicit `--rex` address takes precedence over saved connections (D30). | 1 | After `connections.json` is truncated, `shell ls` reports the address-book error instead of reaching the explicitly selected address; `shell info` already bypasses that unused file. The test also checks that the broken file is not rewritten. |
+| A split share must be finite, above zero and below one (D33). | 1 | With an absent backend, `--ratio=0` returns a transport failure (status 1), not the argument diagnostic (status 2). The test vector also includes 1, NaN and infinity. |
+| A wait limit must be finite, above zero and no longer than a day (D32). | 1 | `--timeout=0` reaches the missing backend before the local limit check; the vector also includes 86401, NaN and infinity. |
+| An execution environment pair must have `NAME=VALUE` with a nonempty name (D38). | 1 | A pair without `=` reaches the missing backend before the local argument check; an empty name is also in the vector. |
+| A document value must be valid JSON (D39). | 1 | An incomplete JSON object reaches the missing backend instead of producing the JSON diagnostic. |
+| `put --file` and `file write --from` cannot be redacted (D40, D42). | 2 | A missing source file produces `cannot read` before the unconditional `cannot be redacted` refusal. |
+| `exec`, `doc set`, `put` and `file write` with `--stdin` cannot be redacted (D38 to D40, D42). | 4 | With an open, empty input pipe, all four wait for data instead of refusing the flag combination. Each test kills and reaps only its own child after three seconds, so the normal test run cannot hang on this regression. |
+
+The older argument tests often checked only status 2 without naming a backend: `no backend chosen` also has status 2,
+so that assertion alone did not establish that the intended argument was checked. The new offline cases select a
+missing socket explicitly and require the argument's own diagnostic. The redaction cases likewise require its own
+refusal, not merely any failure. Keeping the input pipe open is important: closing it would make an unwanted read
+finish at EOF and hide the ordering problem.
+
+**Verification.** Before the addition, the normal workspace run had 560 passing tests, no failures and 58 ignored
+live tests. With the new cases, a complete `--no-fail-fast` run has 560 passing tests, eleven failures (only
+`cli_preflight`) and the same 58 ignored tests. `cargo fmt --all --check`,
+`cargo clippy --locked --workspace --all-targets -- -D warnings` and `git diff --check` pass. Reproduce the new cases
+or all results with:
+
+```sh
+cargo test --locked -p dogr-shell-cli --test cli_preflight
+TMPDIR=/tmp cargo test --locked --workspace --no-fail-fast
+```
+
+The short `TMPDIR` in the complete run avoids an unrelated existing environmental limit:
+`tests/herdr_wire.rs::unix_socket_paths_are_checked` can fail with `path must be shorter than SUN_LEN` when the
+system temporary path plus the process id exceeds the Unix socket path limit. It passes with the short temporary
+directory; that existing test and production code were not changed.
+
+**Isolation and cleanup.** Every case owns a separate configuration folder and removes it on success or assertion
+failure. Backend addresses name absent sockets, not a default or discovered session. No backend, SSH connection or
+coding agent is started, and no live test is enabled. Fixing the implementation should turn these tests green without
+weakening their assertions. To roll back this test-only addition, remove `cli/tests/cli_preflight.rs` and this record;
+there is no machine or backend state to restore.
 
 ## 12. Benchmarks
 
