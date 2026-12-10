@@ -217,7 +217,14 @@ fn walk(kind: &str, name: &str) {
     // Both have a machine list (herdr-core's machines, Rex's host list); only herdr-core has file reads, documents and
     // programs run beside its terminals.
     assert!(commands.contains(&"machine_ls"), "{commands:?}");
-    for name in ["file_read", "doc_get", "doc_set", "exec", "put"] {
+    for name in [
+        "file_read",
+        "doc_get",
+        "doc_set",
+        "exec",
+        "put",
+        "file_edit",
+    ] {
         assert_eq!(commands.contains(&name), labels, "{name}: {commands:?}");
     }
 
@@ -603,6 +610,73 @@ fn walk(kind: &str, name: &str) {
             rig.cmd(&["--redact", "put", &address, "--file", "x"]).code,
             2
         );
+
+        // `file edit` replaces exact texts, all or none. The answer is the path and the new size; the file is as it
+        // was after every refusal (D41).
+        let notes = rig.config.join("edit.txt");
+        std::fs::write(&notes, "alpha\nbeta\ngamma\n").unwrap();
+        let notes_path = notes.to_str().unwrap();
+        let edit = rig.cmd(&[
+            "file", "edit", notes_path, "--old", "beta", "--new", "BETA", "--old", "gamma\n",
+            "--new", "",
+        ]);
+        let result = &edit.ok(kind, "file_edit")["result"];
+        assert_eq!(result["path"], notes_path, "{result}");
+        assert_eq!(result["bytes"], "alpha\nBETA\n".len(), "{result}");
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "alpha\nBETA\n");
+        // A text that is not found once is a conflict (status 1) and nothing changes, even when the other
+        // replacement was good.
+        rig.cmd(&[
+            "file", "edit", notes_path, "--old", "alpha", "--new", "x", "--old", "nowhere",
+            "--new", "y",
+        ])
+        .failed(1, "conflict");
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "alpha\nBETA\n");
+        // A relative path needs the folder it starts from: without it the line is refused before the core is
+        // asked (status 2); with it the edit is made.
+        rig.cmd(&["file", "edit", "edit.txt", "--old", "alpha", "--new", "x"])
+            .failed(2, "protocol");
+        let relative = rig.cmd(&[
+            "file",
+            "edit",
+            "edit.txt",
+            "--cwd",
+            rig.config.to_str().unwrap(),
+            "--old",
+            "alpha",
+            "--new",
+            "ALPHA",
+        ]);
+        assert_eq!(relative.ok(kind, "file_edit")["result"]["path"], notes_path);
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "ALPHA\nBETA\n");
+        // A machine nobody has is not found; a count that does not pair, and `--redact`, are the line's mistakes.
+        rig.cmd(&[
+            "file",
+            "edit",
+            notes_path,
+            "--on",
+            "no-such-machine",
+            "--old",
+            "a",
+            "--new",
+            "b",
+        ])
+        .failed(1, "not_found");
+        assert_eq!(
+            rig.cmd(&[
+                "file", "edit", notes_path, "--old", "a", "--old", "b", "--new", "c"
+            ])
+            .code,
+            2
+        );
+        assert_eq!(
+            rig.cmd(&[
+                "--redact", "file", "edit", notes_path, "--old", "a", "--new", "b"
+            ])
+            .code,
+            2
+        );
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "ALPHA\nBETA\n");
     } else {
         let machines = rig.go(&stranger, None, &["machine", "ls"], true);
         let list = machines.ok(kind, "machine_ls")["result"].clone();
@@ -623,6 +697,7 @@ fn walk(kind: &str, name: &str) {
             &["doc", "set", "notes", "--version", "0", "--value", "1"],
             &["exec", "--", "true"],
             &["put", &address, "--file", path],
+            &["file", "edit", path, "--old", "a", "--new", "b"],
         ] {
             rig.go(&stranger, None, args, true).failed(3, "unsupported");
         }
@@ -754,11 +829,15 @@ fn saved(kind: &str, name: &str) {
         refused.stderr
     );
     assert!(addresses(&rig.go(&config, None, &["ls"], false), kind).is_empty());
-    // A program run beside the terminals is a change too, and so is a document write (herdr-core: the read-only
-    // connection says how to allow it).
+    // A program run beside the terminals is a change too, and so are a document write and a file edit (herdr-core:
+    // the refusal says how to allow it, and the file stays as it was).
     if kind == "herdr" {
+        let doomed = rig.config.join("read-only.txt");
+        std::fs::write(&doomed, "keep\n").unwrap();
+        let doomed = doomed.to_str().unwrap().to_owned();
         for args in [
             &["exec", "--", "true"][..],
+            &["file", "edit", &doomed, "--old", "keep", "--new", "lost"],
             &[
                 "doc",
                 "set",
@@ -777,6 +856,7 @@ fn saved(kind: &str, name: &str) {
                 refused.stderr
             );
         }
+        assert_eq!(std::fs::read_to_string(&doomed).unwrap(), "keep\n");
     }
 
     // Allowed to write: a terminal can be started and ended, and the variable names the connection as well.
@@ -793,6 +873,23 @@ fn saved(kind: &str, name: &str) {
     if kind == "herdr" {
         rig.go(&config, None, &["exec", "--", "true"], false)
             .ok(kind, "exec");
+        let doomed = rig.config.join("read-only.txt");
+        rig.go(
+            &config,
+            None,
+            &[
+                "file",
+                "edit",
+                doomed.to_str().unwrap(),
+                "--old",
+                "keep",
+                "--new",
+                "changed",
+            ],
+            false,
+        )
+        .ok(kind, "file_edit");
+        assert_eq!(std::fs::read_to_string(&doomed).unwrap(), "changed\n");
         rig.go(
             &config,
             None,

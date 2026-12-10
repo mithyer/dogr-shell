@@ -551,6 +551,25 @@ impl Command {
                 },
                 false,
             ),
+            Command::File {
+                command:
+                    FileCommand::Edit {
+                        path,
+                        old,
+                        new,
+                        on,
+                        cwd,
+                    },
+            } => (
+                R::FileEdit {
+                    on: on.clone(),
+                    path: path.clone(),
+                    cwd: cwd.clone(),
+                    old: old.clone(),
+                    new: new.clone(),
+                },
+                false,
+            ),
             Command::Doc {
                 command: DocCommand::Get { name, on },
             } => (
@@ -691,6 +710,29 @@ struct ExecArgs {
 /// The commands of `file`.
 #[derive(Subcommand, Debug)]
 enum FileCommand {
+    /// Replace exact texts in a text file, all of them or none. Give `--old` and `--new` in pairs, in the same order;
+    /// each old text must be in the file exactly once as it was before the edit (a text that is missing, found twice
+    /// or overlapping another is a `conflict` and the file is unchanged: read it again and retry). An empty `--new`
+    /// deletes the text. The file keeps its permissions and is swapped in one step. The path must be absolute, or
+    /// `--cwd` must say where it starts. Needs a connection saved with `--write`. Only herdr-core can; Rex ends with
+    /// exit status 3. Prints the path and the new size.
+    Edit {
+        /// The file: absolute, or relative to `--cwd`.
+        path: String,
+        /// The text to replace, exactly as it is in the file (a newline inside needs the shell's `$'...'`). Repeat it
+        /// for more replacements.
+        #[arg(long, value_name = "TEXT", required = true, allow_hyphen_values = true)]
+        old: Vec<String>,
+        /// What takes its place, in the order of the `--old` options; empty to delete the text.
+        #[arg(long, value_name = "TEXT", required = true, allow_hyphen_values = true)]
+        new: Vec<String>,
+        /// The machine, by name or id from `machine ls` (the backend's own host without it).
+        #[arg(long, value_name = "MACHINE")]
+        on: Option<String>,
+        /// The folder a relative path starts from.
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<String>,
+    },
     /// Print lines of a text file, as they are in the file. The core refuses a file that is not text (exit status 2).
     Read {
         /// The file: absolute, or relative to `--cwd`.
@@ -1469,8 +1511,13 @@ fn run_terminal(
             "the text of a file or a document cannot be redacted; leave --redact out",
         ));
     }
-    // The path a put gives back is a folder of the person's machine.
-    if cli.redact && matches!(request, term::Request::Put { .. }) {
+    // The path a put or an edit gives back is a folder of the person's machine.
+    if cli.redact
+        && matches!(
+            request,
+            term::Request::Put { .. } | term::Request::FileEdit { .. }
+        )
+    {
         return Err(source_error(
             "the path of a saved file cannot be redacted; leave --redact out",
         ));
@@ -1480,6 +1527,10 @@ fn run_terminal(
         return Err(source_error(
             "what a program writes cannot be redacted; leave --redact out",
         ));
+    }
+    // The texts of an edit go in pairs; a line that does not pair them is refused before a backend is looked for.
+    if let term::Request::FileEdit { old, new, .. } = request {
+        term::check_edit_pairs(old, new)?;
     }
     let chosen = cli
         .saved_choice(cli.named_source()?)?

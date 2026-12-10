@@ -371,6 +371,71 @@ fn put_refuses_redaction() {
     assert!(output.stdout.is_empty());
 }
 
+/// The path a file edit gives back is a folder of the person's machine, so a request to hide it is refused with
+/// status 2 before anything is read or connected.
+// TEST:cli_terminals[file_edit_refuses_redaction]
+#[test]
+fn file_edit_refuses_redaction() {
+    let dir = config("redact-file-edit");
+    let output = run(
+        &dir,
+        &[
+            "--redact",
+            "file",
+            "edit",
+            "/etc/motd",
+            "--old",
+            "a",
+            "--new",
+            "b",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("cannot be redacted"));
+    assert!(output.stdout.is_empty());
+}
+
+/// Every replacement needs its old and its new text: the command line refuses a missing list, and a count that does
+/// not match is refused with its own words, all before anything connects. A text that begins with a dash is a text.
+// TEST:cli_terminals[file_edit_needs_every_old_text_with_its_new_one]
+#[test]
+fn file_edit_needs_every_old_text_with_its_new_one() {
+    let dir = config("file-edit-usage");
+    for args in [
+        // No replacement at all, no new text, no old text, no file.
+        &["file", "edit", "/x"][..],
+        &["file", "edit", "/x", "--old", "a"][..],
+        &["file", "edit", "/x", "--new", "b"][..],
+        &["file", "edit", "--old", "a", "--new", "b"][..],
+    ] {
+        let output = run(&dir, args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+    // Two old texts and one new one: said before a backend is looked for.
+    let output = run(
+        &dir,
+        &[
+            "file", "edit", "/x", "--old", "a", "--old", "b", "--new", "c",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("every --old needs its --new: got 2 old and 1 new"),
+        "{}",
+        stderr(&output)
+    );
+    // A text with a leading dash is taken as the text, not as an option; the line is whole, so what stops it is the
+    // missing backend and not the command line.
+    let output = run(&dir, &["file", "edit", "/x", "--old", "-a", "--new", "--b"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        !stderr(&output).contains("unexpected argument"),
+        "{}",
+        stderr(&output)
+    );
+}
+
 /// A put needs exactly one place for the content, and a name when the content comes from the pipe; the command line
 /// refuses the rest before anything connects.
 // TEST:cli_terminals[put_needs_one_source_and_a_name_for_stdin]

@@ -21,7 +21,9 @@ use dogr_shell::commands::{
     LayoutSide, MachineAdd, ReadScope, Reply, Terminals, WaitReason, WaitSpec, find_machine,
 };
 use dogr_shell::live::Terminal;
-use dogr_shell::{ActionRequired, ActivityState, Axis, Error, ErrorKind, ReadFile};
+use dogr_shell::{
+    ActionRequired, ActivityState, Axis, EditFile, Error, ErrorKind, ReadFile, TextEdit,
+};
 
 use crate::live::{SshFlags, call};
 use crate::saved::{self, Made, Saved};
@@ -108,6 +110,25 @@ pub fn choose(
         Some(name) => Chosen::saved(name, saved).map(Some),
         None => Ok(None),
     }
+}
+
+/// Checks that the texts of a file edit go in pairs: the two lists are matched by place, so a different count is a
+/// mistake in the command line, and it is said before a backend is looked for.
+///
+/// * `old` - the texts to replace.
+/// * `new` - what takes the place of each of them.
+///
+/// Fails with an invalid-input error when there is no replacement or the counts differ.
+// TEST:cli_terminals[file_edit_needs_every_old_text_with_its_new_one]
+pub fn check_edit_pairs(old: &[String], new: &[String]) -> Result<(), Error> {
+    if old.is_empty() || old.len() != new.len() {
+        return Err(invalid(format!(
+            "every --old needs its --new: got {} old and {} new texts",
+            old.len(),
+            new.len()
+        )));
+    }
+    Ok(())
 }
 
 /// The error a terminal command gives when nothing names a backend.
@@ -292,6 +313,19 @@ pub enum Request {
         offset: Option<u64>,
         /// How many lines to read at most.
         limit: Option<u64>,
+    },
+    /// Replace exact texts in a text file on a machine.
+    FileEdit {
+        /// The machine's name or id as `machine ls` shows it; the backend's own host when not given.
+        on: Option<String>,
+        /// The file: absolute, or relative to `cwd`.
+        path: String,
+        /// The folder a relative path starts from.
+        cwd: Option<String>,
+        /// The texts to replace, in order.
+        old: Vec<String>,
+        /// What takes the place of each text in `old`, in the same order.
+        new: Vec<String>,
     },
     /// Read a named document of the backend.
     DocGet {
@@ -703,6 +737,30 @@ impl Request {
                     limit: *limit,
                 },
             },
+            Request::FileEdit {
+                on,
+                path,
+                cwd,
+                old,
+                new,
+            } => {
+                check_edit_pairs(old, new)?;
+                Command::FileEdit {
+                    on: on.clone(),
+                    edit: EditFile {
+                        path: path.clone(),
+                        cwd: cwd.clone(),
+                        edits: old
+                            .iter()
+                            .zip(new)
+                            .map(|(old, new)| TextEdit {
+                                old: old.clone(),
+                                new: new.clone(),
+                            })
+                            .collect(),
+                    },
+                }
+            }
             Request::DocGet { on, name } => Command::DocGet {
                 on: on.clone(),
                 name: name.clone(),
@@ -831,7 +889,11 @@ pub fn allow(
     // document write touches neither; its own guard is the version the person must name (D39).
     if matches!(
         command.name(),
-        CommandName::Run | CommandName::MachineAdd | CommandName::Exec | CommandName::DocSet
+        CommandName::Run
+            | CommandName::MachineAdd
+            | CommandName::Exec
+            | CommandName::DocSet
+            | CommandName::FileEdit
     ) {
         return Ok(());
     }
@@ -948,6 +1010,7 @@ pub fn run(
         Request::MachineRename { .. } => CommandName::MachineRename,
         Request::Exec { .. } => CommandName::Exec,
         Request::FileRead { .. } => CommandName::FileRead,
+        Request::FileEdit { .. } => CommandName::FileEdit,
         Request::DocGet { .. } => CommandName::DocGet,
         Request::DocSet { .. } => CommandName::DocSet,
     };
@@ -1413,6 +1476,63 @@ mod tests {
         let error = allow(&chosen(false), None, &from_line, false, &made).unwrap_err();
         assert!(error.message.contains("--write"), "{error}");
         assert!(allow(&chosen(true), None, &from_line, false, &made).is_ok());
+    }
+
+    /// A file edit pairs its old and new texts by place, keeps what was typed (an empty new text deletes), refuses
+    /// a line whose counts differ, and is a change that needs the write permission but no terminal or machine of ours.
+    // TEST:term[a_file_edit_becomes_a_command]
+    #[test]
+    fn a_file_edit_becomes_a_command() {
+        let edit = |old: &[&str], new: &[&str]| {
+            Request::FileEdit {
+                on: Some("box".into()),
+                path: "notes.txt".into(),
+                cwd: Some("/srv".into()),
+                old: old.iter().map(|s| (*s).to_owned()).collect(),
+                new: new.iter().map(|s| (*s).to_owned()).collect(),
+            }
+            .to_command(&parse)
+        };
+        let command = edit(&["a", "gone\n"], &["b", ""]).unwrap();
+        assert_eq!(
+            command,
+            Command::FileEdit {
+                on: Some("box".into()),
+                edit: EditFile {
+                    path: "notes.txt".into(),
+                    cwd: Some("/srv".into()),
+                    edits: vec![
+                        TextEdit {
+                            old: "a".into(),
+                            new: "b".into()
+                        },
+                        TextEdit {
+                            old: "gone\n".into(),
+                            new: String::new()
+                        },
+                    ],
+                },
+            }
+        );
+        // A different count, or nothing to replace, is a mistake of the line (status 2), not an edit.
+        for (old, new) in [
+            (vec!["a", "b"], vec!["c"]),
+            (vec!["a"], vec![]),
+            (vec![], vec![]),
+        ] {
+            let error = edit(&old, &new).unwrap_err();
+            assert_eq!(exit_code(&error), 2, "{error}");
+            assert!(
+                error.message.contains("every --old needs its --new"),
+                "{error}"
+            );
+        }
+        // It changes something: a read-only connection refuses it, a writable one does not ask for `--force`.
+        assert!(command.name().changes());
+        let made = Made::default();
+        let error = allow(&chosen(false), None, &command, false, &made).unwrap_err();
+        assert!(error.message.contains("--write"), "{error}");
+        assert!(allow(&chosen(true), None, &command, false, &made).is_ok());
     }
 
     /// A rename keeps a machine of this tool's ours: the record follows an id the backend changed, stays when the id
