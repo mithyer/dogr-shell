@@ -96,7 +96,13 @@ impl FakeCore {
                 Err(_) => break false,
             }
         };
-        stream.set_read_timeout(None).expect("clear the timeout");
+        // macOS answers `EINVAL` to a socket option on a socket whose other end has been shut down (seen in about 1 run
+        // in 8 of `dropping_the_connection_ends_its_channels`). The stream has ended then and nothing is read from it
+        // again, so only a stream that is still readable must have its timeout cleared.
+        let cleared = stream.set_read_timeout(None);
+        if readable {
+            cleared.expect("clear the timeout");
+        }
         readable
     }
 
