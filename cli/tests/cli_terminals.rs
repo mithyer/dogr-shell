@@ -309,7 +309,9 @@ fn doc_set_needs_a_version_and_one_value() {
 }
 
 /// The value that `doc set --stdin` reads is held to the core's 1 MiB before any connection; exactly 1 MiB passes this
-/// check and then meets the missing backend, which has its own message.
+/// check and then meets the missing backend, which has its own message. The filler is one JSON string of the wanted
+/// length: a document is also checked as JSON once it is read and before a backend is looked for (D39), so a filler
+/// that is not JSON would stop at that check and never show the size boundary this test is about.
 // TEST:cli_terminals[doc_set_reads_its_value_up_to_the_limit]
 #[test]
 fn doc_set_reads_its_value_up_to_the_limit() {
@@ -336,7 +338,11 @@ fn doc_set_reads_its_value_up_to_the_limit() {
         let mut input = child.stdin.take().unwrap();
         // Written from a thread: the tool may stop reading, and a full pipe must not hold this test.
         let writer = std::thread::spawn(move || {
-            let _ = input.write_all(&vec![b'x'; size]);
+            // `"xxx..."`: exactly `size` bytes, and JSON.
+            let mut document = vec![b'x'; size];
+            document[0] = b'"';
+            document[size - 1] = b'"';
+            let _ = input.write_all(&document);
         });
         let output = child.wait_with_output().expect("the tool ends");
         let _ = writer.join();

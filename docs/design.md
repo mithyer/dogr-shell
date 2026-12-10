@@ -1396,10 +1396,11 @@ as they did before it); there is no machine or backend state to restore.
 
 ### 11.3 Second-round preflight regressions (2026-12-10)
 
-**Status: twelve new failing tests, not yet fixed.** The starting commit is `51f6b0d`, whose fix makes all eleven
-first-round regressions pass. A fresh complete workspace run before this round has 572 passing tests, no failures
-and 58 ignored live tests. This round adds only tests and this record; it does not change production code or weaken
-the first round's assertions. All cases are ordinary, active tests in `cli/tests/cli_preflight.rs`.
+**Status: fixed (2026-12-11).** The starting commit is `51f6b0d`, whose fix makes all eleven first-round regressions
+pass. A fresh complete workspace run before this round had 572 passing tests, no failures and 58 ignored live tests.
+The round was added as twelve failing tests (commit `58e018d`, no production change); the fix is described after the
+table. No assertion of the first or this round was weakened. All cases are ordinary, active tests in
+`cli/tests/cli_preflight.rs`.
 
 | Requirement | New tests | Verified behavior at `51f6b0d` |
 |---|---:|---|
@@ -1417,12 +1418,30 @@ some request variants: the grid, labels, keys, empty output needle and missing e
 later. A piped document cannot be checked before reading it, but it can be checked after EOF and before connecting.
 Source conflicts and an explicitly empty connection selector are also knowable without a live connection.
 
-**Verification.** The `cli_preflight` target now has 23 tests: the first eleven pass and all twelve additions fail
-for the documented reasons. The full workspace has 572 passing tests, twelve failures and the same 58 ignored tests;
-only `cli_preflight` fails. Nine new cases report status 1 where status 2 is required, and three are caught waiting
-for input. `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings` and
-`git diff --check` pass. Reproduce with the same commands in section 11.2. The complete run used a short private
-`TMPDIR` under `/tmp` to avoid the unrelated Unix socket path-length limit already recorded there.
+**The fix.** Every case had the same shape as in the first round: the command line knew the answer, but a read or a
+connection came first. Each change reuses the function that already gave the message, so early and late checks never
+differ.
+
+| Cause | Change (all in `cli/src`) |
+|---|---|
+| `run --size`, `run --label`, `label`, `keys`, `wait --output`, the program of `exec` and the name of `put` were checked only inside `term::Request::to_command`, after a backend was opened. | `term::Request::check_arguments` now also covers them. The grid, the labels, the keys, the wait text and limit (through `wait_spec`) and the program (through the library's own `ExecJob::to_request`) use the same functions as `to_command`; the pairs of labels, the key list, the job and the upload name moved into small shared functions (`label_pairs`, `label_pairs_needed`, `key_list`, `exec_job`, `put_name`). A `put` name that was not typed is left alone, because it is filled from the file or required by the command line; one that was typed and is empty is refused. |
+| A document from standard input was checked as UTF-8 and JSON only inside `to_command`. | New `term::Request::check_input`, called by `run_shell` right after the read and before any backend is looked for; `to_command` uses the same `piped_document`. |
+| Two source flags were refused only after the input was read. | `run_shell` asks `named_source` first, before `check_arguments`, so a contradiction never waits for a producer. |
+| `-c ""` was read as "no `-c`" and followed the current connection. | `named_source` refuses an explicitly empty name with status 2 ("`-c` needs the name of a saved connection; an empty name is not one"). `DGR_BACKEND=` set and empty keeps meaning "unset", as before: an environment variable that is set and empty is how a shell says unset. |
+
+One older test had to change, and its purpose did not: `cli_terminals::doc_set_reads_its_value_up_to_the_limit` tests
+the 1 MiB boundary of a piped document, and filled the pipe with `xxxx...`, which is not JSON. Now that the content
+is checked after the read, such a filler stops at the JSON check and never shows the size boundary, so the filler is
+one JSON string of the same length. Both of its assertions (`longer than 1 MiB` for one byte over; the missing backend
+for exactly 1 MiB) are unchanged.
+
+**Verification.** After the fix the `cli_preflight` target passes all 23 tests. The full workspace has 584 passing
+tests (572, and the twelve additions), no failures and the same 58 ignored tests. `term::tests::the_arguments_are_checked_before_any_input_is_read`
+was extended to the new requests (good and bad vectors, status 2 and the reason) and to `check_input` (and compares
+the early and the late message for a piped document). `cargo fmt --all --check`,
+`cargo clippy --locked --workspace --all-targets -- -D warnings` and `git diff --check` pass. Reproduce with the same
+commands in section 11.2. The complete run used a short private `TMPDIR` under `/tmp` to avoid the unrelated Unix
+socket path-length limit already recorded there.
 
 **Isolation, limits and rollback.** No backend, SSH connection or agent is started, and no ignored live test is
 enabled. Every case has its own `DGR_CONFIG_DIR`, clears `DGR_BACKEND` and cleans up its folder. The connection test
@@ -1431,8 +1450,8 @@ reaches that socket before comparing the explicit empty name. Both conflicting s
 absent, so neither can discover an owner's session. Completed-input cases send only a tiny document and close the
 pipe. The three open-pipe cases keep it empty and open, then kill and reap only their own child at three seconds if
 it does not refuse the request. No request was sent to a real current backend: selecting the wrong machine is a
-risk implied by the fallback, not an action performed by these tests. To roll back this round, revert its test and
-documentation commit; no machine or backend state needs restoring.
+risk implied by the fallback, not an action performed by these tests. To roll back the fix, revert its commit (the
+twelve tests then fail again); no machine or backend state needs restoring.
 
 ## 12. Benchmarks
 

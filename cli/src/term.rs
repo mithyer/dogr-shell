@@ -555,6 +555,86 @@ fn env_map(pairs: &[String]) -> Result<std::collections::BTreeMap<String, String
     Ok(map)
 }
 
+/// Reads the `key=value` words of `run --label` into pairs; none is fine.
+///
+/// * `labels` - the labels as typed.
+///
+/// Returns the pairs in the order typed; `Err` (exit status 2) for a word with no `=` or an empty key.
+fn label_pairs(labels: &[String]) -> Result<Vec<(String, String)>, Error> {
+    labels.iter().map(|text| label_pair(text)).collect()
+}
+
+/// Reads the `key=value` words of `label` into pairs; at least one is needed, because no label is no change.
+///
+/// * `labels` - the labels as typed.
+///
+/// Returns the pairs in the order typed; `Err` (exit status 2) for no word at all, and as [`label_pairs`].
+fn label_pairs_needed(labels: &[String]) -> Result<Vec<(String, String)>, Error> {
+    if labels.is_empty() {
+        return Err(invalid("name at least one label, as key=value"));
+    }
+    label_pairs(labels)
+}
+
+/// Reads the key names of `keys`; at least one is needed.
+///
+/// * `keys` - the keys as typed, for example `ctrl+c`.
+///
+/// Returns the keys in the order typed; `Err` (exit status 2) for no key at all and for a name outside the shared
+/// vocabulary (an unknown key, a repeated modifier, a modifier with no key).
+fn key_list(keys: &[String]) -> Result<Vec<Key>, Error> {
+    if keys.is_empty() {
+        return Err(invalid("name at least one key, for example ctrl+c"));
+    }
+    keys.iter().map(|text| Key::from_str(text)).collect()
+}
+
+/// Reads the name an uploaded file gets.
+///
+/// * `name` - the name as typed, or filled from the file's own.
+///
+/// Returns the name; `Err` (exit status 2) when there is none or it is empty.
+fn put_name(name: Option<&str>) -> Result<String, Error> {
+    name.filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| invalid("name the file with --name"))
+}
+
+/// Builds the job of `exec` from its flags, without its input, and checks the parts a flag can get wrong.
+///
+/// * `cwd`, `env`, `timeout_secs`, `line`, `argv` - the flags as typed.
+///
+/// Returns the job; `Err` (exit status 2) for a bad `NAME=VALUE` pair or limit. Whether the job names a program is
+/// asked of the library with [`ExecJob::to_request`], which the caller does when it can (it needs nothing else).
+fn exec_job(
+    cwd: &Option<String>,
+    env: &[String],
+    timeout_secs: Option<f64>,
+    line: &Option<String>,
+    argv: &[String],
+) -> Result<ExecJob, Error> {
+    Ok(ExecJob {
+        argv: argv.to_vec(),
+        line: line.clone(),
+        cwd: cwd.clone(),
+        env: env_map(env)?,
+        timeout_ms: timeout_secs.map(limit_ms).transpose()?,
+        ..ExecJob::default()
+    })
+}
+
+/// Reads a document that came through the standard input: UTF-8 text that is JSON.
+///
+/// * `bytes` - everything the pipe gave.
+///
+/// Returns the value; `Err` (exit status 2) for bytes that are not UTF-8 or text that is not JSON.
+// TEST:cli_preflight[invalid_piped_document_json_is_rejected_before_connecting, non_utf8_piped_documents_are_rejected_before_connecting]
+fn piped_document(bytes: &[u8]) -> Result<serde_json::Value, Error> {
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| invalid("the standard input is not UTF-8 text"))?;
+    document_value(text)
+}
+
 /// Reads the value of `doc set` as JSON.
 ///
 /// * `text` - the value as typed or piped in.
@@ -585,29 +665,57 @@ pub type MadeMark<'a> = &'a dyn Fn(&Terminal) -> Result<Option<String>, Error>;
 impl Request {
     /// Checks what the command line alone can say, before an input is read or a backend is looked for.
     ///
-    /// It covers the share of a split or a resize, the limit of a wait or an `exec`, the pairs of `exec --env` and the
-    /// JSON of a `doc set --value`: arguments whose answer never depends on a backend. The address of a terminal is not
-    /// checked (only the backend can read it), and nor is a document that comes through the standard input (it has not
-    /// been read yet); [`Request::to_command`] still checks both, with the same functions and messages.
+    /// It covers the grid and labels of `run`, the labels of `label`, the keys of `keys`, the output text and limit of
+    /// `wait`, the program, directory, variables and limit of `exec`, the upload name of `put`, the share of a split
+    /// or a resize and the JSON of a `doc set --value`: arguments whose answer never depends on a backend. The address
+    /// of a terminal is not checked (only the backend can read it), and nor is a document that comes through the
+    /// standard input (it has not been read yet: [`Request::check_input`] does that after the read);
+    /// [`Request::to_command`] still checks all of it, with the same functions and messages.
     ///
     /// Returns `Ok` when nothing is wrong, or the error of the first bad argument (exit status 2).
-    // TEST:cli_preflight[invalid_layout_ratios_are_rejected_before_connecting, invalid_wait_limits_are_rejected_before_connecting, invalid_exec_environment_is_rejected_before_connecting, invalid_document_json_is_rejected_before_connecting]
+    // TEST:cli_preflight[invalid_layout_ratios_are_rejected_before_connecting, invalid_wait_limits_are_rejected_before_connecting, invalid_exec_environment_is_rejected_before_connecting, invalid_document_json_is_rejected_before_connecting, invalid_run_sizes_are_rejected_before_connecting, invalid_run_labels_are_rejected_before_connecting, invalid_label_updates_are_rejected_before_connecting, invalid_keys_are_rejected_before_connecting, empty_wait_output_is_rejected_before_connecting, exec_without_a_program_is_rejected_before_connecting, exec_without_a_program_is_rejected_before_reading_stdin, empty_put_name_is_rejected_before_reading_stdin]
     // TEST:term[the_arguments_are_checked_before_any_input_is_read]
     pub fn check_arguments(&self) -> Result<(), Error> {
         match self {
+            Request::Run { labels, size, .. } => {
+                label_pairs(labels)?;
+                if let Some(size) = size {
+                    crate::bench::parse_grid(size)?;
+                }
+            }
+            Request::Label { labels, .. } => {
+                label_pairs_needed(labels)?;
+            }
+            Request::Keys { keys, .. } => {
+                key_list(keys)?;
+            }
             Request::Wait {
-                timeout_secs: Some(secs),
+                idle,
+                done,
+                blocked,
+                output,
+                timeout_secs,
                 ..
             } => {
-                limit_ms(*secs)?;
+                wait_spec(*idle, *done, *blocked, output.as_deref(), *timeout_secs)?;
             }
             Request::Exec {
-                env, timeout_secs, ..
+                cwd,
+                env,
+                timeout_secs,
+                line,
+                argv,
+                ..
             } => {
-                env_map(env)?;
-                if let Some(secs) = timeout_secs {
-                    limit_ms(*secs)?;
-                }
+                // The input is not here yet (it comes through the standard input), and has no part in the checks.
+                exec_job(cwd, env, *timeout_secs, line, argv)?.to_request()?;
+            }
+            // A name that was typed and is empty can never name a file. A name that was not typed is filled from the
+            // file (`--file`) or required by the command line (`--stdin`), and `to_command` sees the result.
+            Request::Put {
+                name: Some(name), ..
+            } => {
+                put_name(Some(name.as_str()))?;
             }
             // A value from the standard input is read later and checked by `to_command`.
             Request::DocSet {
@@ -627,6 +735,24 @@ impl Request {
                 checked_ratio(*ratio)?;
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// Checks what only a finished read of the standard input can show, before a backend is looked for.
+    ///
+    /// Today that is the document of `doc set --stdin`: it must be UTF-8 and JSON, as a `--value` must (the same
+    /// function and messages as [`Request::to_command`]). Every other request has nothing to say here.
+    ///
+    /// Returns `Ok` when nothing is wrong, or the error (exit status 2).
+    // TEST:cli_preflight[invalid_piped_document_json_is_rejected_before_connecting, non_utf8_piped_documents_are_rejected_before_connecting]
+    // TEST:term[the_arguments_are_checked_before_any_input_is_read]
+    pub fn check_input(&self) -> Result<(), Error> {
+        if let Request::DocSet {
+            stdin: true, input, ..
+        } = self
+        {
+            piped_document(input)?;
         }
         Ok(())
     }
@@ -654,10 +780,7 @@ impl Request {
                 let mut options = dogr_shell::live::StartOptions::new();
                 options.argv = argv.clone();
                 options.cwd = cwd.clone();
-                options.labels = labels
-                    .iter()
-                    .map(|text| label_pair(text))
-                    .collect::<Result<_, _>>()?;
+                options.labels = label_pairs(labels)?;
                 options.keep = *keep;
                 options.size = size.as_deref().map(crate::bench::parse_grid).transpose()?;
                 Command::Run { options }
@@ -668,18 +791,10 @@ impl Request {
             Request::Rm { terminal } => Command::Rm {
                 terminal: one(terminal)?,
             },
-            Request::Label { terminal, labels } => {
-                if labels.is_empty() {
-                    return Err(invalid("name at least one label, as key=value"));
-                }
-                Command::Label {
-                    terminal: one(terminal)?,
-                    labels: labels
-                        .iter()
-                        .map(|text| label_pair(text))
-                        .collect::<Result<_, _>>()?,
-                }
-            }
+            Request::Label { terminal, labels } => Command::Label {
+                labels: label_pairs_needed(labels)?,
+                terminal: one(terminal)?,
+            },
             Request::Keep { terminal, keep } => Command::Keep {
                 terminal: one(terminal)?,
                 keep: *keep,
@@ -699,24 +814,13 @@ impl Request {
                 input,
                 ..
             } => {
-                let name = name
-                    .clone()
-                    .filter(|name| !name.is_empty())
-                    .ok_or_else(|| invalid("name the file with --name"))?;
+                let name = put_name(name.as_deref())?;
                 Command::put(one(terminal)?, name, input)
             }
-            Request::Keys { terminal, keys } => {
-                if keys.is_empty() {
-                    return Err(invalid("name at least one key, for example ctrl+c"));
-                }
-                Command::Keys {
-                    terminal: one(terminal)?,
-                    keys: keys
-                        .iter()
-                        .map(|text| Key::from_str(text))
-                        .collect::<Result<_, _>>()?,
-                }
-            }
+            Request::Keys { terminal, keys } => Command::Keys {
+                keys: key_list(keys)?,
+                terminal: one(terminal)?,
+            },
             Request::Interrupt { terminal } => Command::Interrupt {
                 terminal: one(terminal)?,
             },
@@ -784,14 +888,7 @@ impl Request {
                 input,
                 ..
             } => {
-                let mut job = ExecJob {
-                    argv: argv.clone(),
-                    line: line.clone(),
-                    cwd: cwd.clone(),
-                    env: env_map(env)?,
-                    timeout_ms: timeout_secs.map(limit_ms).transpose()?,
-                    ..ExecJob::default()
-                };
+                let mut job = exec_job(cwd, env, *timeout_secs, line, argv)?;
                 job.set_input(input);
                 Command::Exec {
                     on: on.clone(),
@@ -874,13 +971,11 @@ impl Request {
             } => {
                 // The value is JSON text from the command line or from the standard input; either way it must be
                 // JSON, so a typing mistake is refused here and not stored as a string by accident.
-                let text = if *stdin {
-                    String::from_utf8(input.clone())
-                        .map_err(|_| invalid("the standard input is not UTF-8 text"))?
+                let value = if *stdin {
+                    piped_document(input)?
                 } else {
-                    value.clone().unwrap_or_default()
+                    document_value(value.as_deref().unwrap_or_default())?
                 };
-                let value = document_value(&text)?;
                 Command::DocSet {
                     on: on.clone(),
                     name: name.clone(),
@@ -1916,6 +2011,109 @@ mod tests {
         }
         // A document that comes through the standard input has not been read yet: it is checked after the read.
         doc(None, true).check_arguments().unwrap();
+
+        // The words of a terminal command that the library's vocabulary can refuse, and what `exec` needs to run.
+        let run = |labels: &[&str], size: Option<&str>| Request::Run {
+            argv: Vec::new(),
+            cwd: None,
+            labels: labels.iter().map(|text| (*text).to_owned()).collect(),
+            keep: false,
+            size: size.map(str::to_owned),
+        };
+        let label = |labels: &[&str]| Request::Label {
+            terminal: "s/b".into(),
+            labels: labels.iter().map(|text| (*text).to_owned()).collect(),
+        };
+        let keys = |keys: &[&str]| Request::Keys {
+            terminal: "s/b".into(),
+            keys: keys.iter().map(|text| (*text).to_owned()).collect(),
+        };
+        let wait_output = |output: &str| Request::Wait {
+            terminal: "s/b".into(),
+            idle: false,
+            done: false,
+            blocked: false,
+            output: Some(output.to_owned()),
+            timeout_secs: Some(1.0),
+        };
+        let program = |argv: &[&str], line: Option<&str>| Request::Exec {
+            on: None,
+            cwd: None,
+            env: Vec::new(),
+            timeout_secs: None,
+            line: line.map(str::to_owned),
+            argv: argv.iter().map(|text| (*text).to_owned()).collect(),
+            stdin: true,
+            input: Vec::new(),
+        };
+        let put = |name: Option<&str>| Request::Put {
+            terminal: "s/b".into(),
+            file: None,
+            stdin: true,
+            name: name.map(str::to_owned),
+            input: Vec::new(),
+        };
+        for good in [
+            run(&[], None),
+            run(&["a=b", "c="], Some("100x30")),
+            label(&["k=v", "gone="]),
+            keys(&["ctrl+c", "enter"]),
+            wait_output("ready"),
+            program(&["true"], None),
+            program(&[], Some("echo hi")),
+            // A name that was not typed is filled from the file, or required by the command line: not an early error.
+            put(None),
+            put(Some("a.bin")),
+        ] {
+            good.check_arguments().unwrap();
+        }
+        for (bad, reason) in [
+            (run(&["no-equals"], None), "key=value"),
+            (run(&["=v"], None), "key=value"),
+            (run(&[], Some("0x24")), "COLUMNSxROWS"),
+            (run(&[], Some("1001x24")), "COLUMNSxROWS"),
+            (run(&[], Some("80by24")), "COLUMNSxROWS"),
+            (label(&[]), "at least one label"),
+            (label(&["=v"]), "key=value"),
+            (keys(&[]), "at least one key"),
+            (keys(&["not-a-key"]), "not a key"),
+            (keys(&["ctrl+ctrl+c"]), "not a key"),
+            (keys(&["ctrl+"]), "not a key"),
+            (wait_output(""), "--output needs a text"),
+            (program(&[], None), "program"),
+            (program(&[""], None), "program"),
+            (program(&[], Some("  ")), "line"),
+            (put(Some("")), "--name"),
+        ] {
+            let early = bad.check_arguments().unwrap_err();
+            assert_eq!(exit_code(&early), 2, "{early}");
+            assert!(early.to_string().contains(reason), "{early}");
+        }
+
+        // After the read, a document from the standard input must be UTF-8 and JSON, with the messages of `--value`.
+        let piped = |bytes: &[u8]| Request::DocSet {
+            on: None,
+            name: "notes".into(),
+            version: 0,
+            value: None,
+            stdin: true,
+            input: bytes.to_vec(),
+        };
+        piped(b"{\"a\":1}").check_input().unwrap();
+        for (bytes, reason) in [
+            (&b"{"[..], "the value is not JSON"),
+            (&b""[..], "the value is not JSON"),
+            (&b"\xff"[..], "not UTF-8"),
+        ] {
+            let early = piped(bytes).check_input().unwrap_err();
+            assert_eq!(exit_code(&early), 2, "{early}");
+            assert!(early.to_string().contains(reason), "{early}");
+            let late = piped(bytes).to_command(&parse).unwrap_err();
+            assert_eq!(early.to_string(), late.to_string());
+        }
+        // Other requests have nothing to say after a read, and a document typed with `--value` was checked before it.
+        Request::Ls.check_input().unwrap();
+        doc(Some("1"), false).check_input().unwrap();
     }
 
     /// The words of `layout` become the library's change: the four places are an axis and a side, a share is kept as

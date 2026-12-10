@@ -191,9 +191,19 @@ impl SourceArgs {
     /// The source the flags name, when they name one. `-c NAME` is not one of them: it names a saved connection, which
     /// [`saved_choice`](Self::saved_choice) reads.
     ///
-    /// Returns `None` when no flag names a source, and an error when more than one (`-c` included) does.
+    /// Returns `None` when no flag names a source, and an error when more than one (`-c` included) does, or when `-c`
+    /// is given an empty name.
     // TEST:cli[two_sources_are_refused]
+    // TEST:cli_preflight[conflicting_sources_are_rejected_before_reading_stdin, an_empty_connection_name_does_not_fall_back_to_current]
     fn named_source(&self) -> Result<Option<Source>, Error> {
+        // An empty name is a mistake, not "no name": a script whose variable came out empty must not quietly follow the
+        // current connection, which may be another machine. (`DGR_BACKEND=` empty is a different case: an environment
+        // that is set and empty is how a shell says "unset", and it is read that way.)
+        if self.conn.as_deref() == Some("") {
+            return Err(source_error(
+                "-c needs the name of a saved connection; an empty name is not one",
+            ));
+        }
         let named = [
             self.fixture.is_some(),
             self.stub.is_some(),
@@ -1524,6 +1534,9 @@ fn run_shell(ctx: &Ctx, out: &mut impl Write, is_terminal: bool) -> Result<u8, E
         // What cannot be done is said first: before a pipe or a file is read, and before any backend is looked for.
         // A person who pipes a large file into a request that is refused anyway should not wait for the pipe.
         refuse_redaction(ctx, &request)?;
+        // Two sources, or an empty `-c`, are as knowable as an argument: the choice is read now and only its result is
+        // used later, so a contradiction never waits for a producer (D30).
+        ctx.named_source()?;
         request.check_arguments()?;
         // The input is read before any connection is made, so a slow pipe does not hold a backend open, and a too
         // long one is refused before anything is sent.
@@ -1567,6 +1580,9 @@ fn run_shell(ctx: &Ctx, out: &mut impl Write, is_terminal: bool) -> Result<u8, E
             }
             _ => {}
         }
+        // What only the finished input can show (a piped document that is not JSON) is still said before a backend
+        // is looked for.
+        request.check_input()?;
         return run_terminal(ctx, &request, force, out, is_terminal);
     }
     let opened = open(ctx)?;
