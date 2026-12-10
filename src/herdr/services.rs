@@ -681,8 +681,8 @@ impl Connection {
     /// "something is there". Only "no such file" lets the write go on; any other failure (the machine is unknown,
     /// the link is down, the folder cannot be read) is passed on unchanged, because it says nothing about the file.
     ///
-    /// A link whose target is missing counts as "not there": the core writes through it, as it does for a plain
-    /// write.
+    /// A link whose target is missing counts as "not there", because the core's read says "no such file". What the
+    /// core's write then does with such a link was not tried.
     ///
     /// * `machine` - the machine that holds the path.
     /// * `request` - the path and its start.
