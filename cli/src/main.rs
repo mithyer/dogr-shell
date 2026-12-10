@@ -1103,6 +1103,10 @@ struct BenchRun {
     #[arg(long, value_name = "N[,N...]", value_delimiter = ',')]
     history: Vec<usize>,
 
+    /// How many terminals `scale` has attached at once, as a list; one run for each count (1 to 64).
+    #[arg(long, value_name = "N[,N...]", value_delimiter = ',')]
+    panes: Vec<usize>,
+
     /// The terminal size, as COLUMNSxROWS.
     #[arg(long, value_name = "COLSxROWS", default_value = "100x30")]
     grid: String,
@@ -1859,6 +1863,9 @@ fn run_bench(
             }
             if !args.history.is_empty() {
                 plan.histories = args.history.clone();
+            }
+            if !args.panes.is_empty() {
+                plan.panes = args.panes.clone();
             }
             let target = Target {
                 named: cli.named_source()?,

@@ -395,6 +395,13 @@ impl Scratch {
         Ok(scratch)
     }
 
+    /// The backend processes that were on the machine before this instance started, so that a reading of memory can
+    /// tell the instance's own processes from other people's.
+    // TEST:live_bench[scale_runs_on_both_backends]
+    pub fn baseline(&self) -> Vec<u32> {
+        self.before.clone()
+    }
+
     /// Where the backend is reached: a `--socket` or `--rex` source on a path inside the scratch folder.
     pub fn source(&self) -> &Source {
         &self.source
@@ -864,9 +871,7 @@ fn names(pid: u32, root: &str) -> bool {
 fn core_processes() -> Vec<(u32, String)> {
     processes()
         .into_iter()
-        .filter(|(_, line)| {
-            line.contains("herdr-core") || line.contains("/hc ") || line.contains("hc connect")
-        })
+        .filter(|(_, line)| crate::memory::is_core_command(line))
         .collect()
 }
 
@@ -874,7 +879,7 @@ fn core_processes() -> Vec<(u32, String)> {
 fn server_processes() -> Vec<(u32, String)> {
     processes()
         .into_iter()
-        .filter(|(_, line)| line.contains("rex server run") || line.contains("Rex Server.rex"))
+        .filter(|(_, line)| crate::memory::is_rex_command(line))
         .collect()
 }
 

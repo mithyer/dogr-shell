@@ -343,6 +343,62 @@ fn flood_runs_on_both_backends() {
     }
 }
 
+/// `scale` runs for two counts on both backends: every series of a count is written, the attach rounds and the typed
+/// requests are all counted, the other terminals' floods arrive whole when they are read at once, and both sides of
+/// the memory are read on a scratch instance (a client and a backend that are not empty).
+// TEST:live_bench[scale_runs_on_both_backends]
+#[test]
+#[ignore = "needs hc and a Rex server: set DOGR_SHELL_HC and DOGR_SHELL_REX"]
+fn scale_runs_on_both_backends() {
+    for backend in ["herdr", "rex"] {
+        let run = bench(backend, "scale", &["--panes", "1,3"]);
+        for panes in [1u64, 3] {
+            let metric = |name: &str| format!("{name}_n{panes}");
+            // The start of the terminals is one sample, and the rounds of attaching are counted like the others.
+            let open = run.summary(&metric("open"));
+            assert_eq!(open["count"], 1, "{backend} {panes}: {open}");
+            assert_clean(&run, &metric("attach_all"), "us");
+            assert_clean(&run, &metric("echo_idle"), "us");
+            for sample in run.of("sample", &metric("attach_all")) {
+                assert_eq!(sample["extra"]["panes"], panes, "{backend} {panes}");
+                assert!(sample["extra"]["mean_us"].as_u64().unwrap() > 0);
+            }
+            if panes > 1 {
+                assert_clean(&run, &metric("echo_busy"), "us");
+                let records = 1_048_576u64 / 64;
+                for sample in run.of("sample", &metric("echo_busy")) {
+                    let extra = &sample["extra"];
+                    // Each of the others printed 1 MiB, read at once by a thread of its own: all of it came.
+                    assert_eq!(extra["others"], panes - 1, "{backend}: {sample}");
+                    assert_eq!(extra["others_finished"], panes - 1, "{backend}: {sample}");
+                    assert_eq!(extra["records_generated"], (panes - 1) * records);
+                    assert_eq!(
+                        extra["records_seen"],
+                        (panes - 1) * records,
+                        "{backend}: {sample}"
+                    );
+                    assert_eq!(extra["breaks"], 0, "{backend}: {sample}");
+                }
+            } else {
+                assert!(run.of("sample", &metric("echo_busy")).is_empty());
+            }
+            // Memory: one sample each, in bytes, on both sides, with the steps in between.
+            for side in ["rss_client", "rss_server"] {
+                let summary = run.summary(&metric(side));
+                assert_eq!(summary["unit"], "bytes", "{backend} {side}");
+                assert_eq!(summary["count"], 1, "{backend} {side}: {summary}");
+                assert!(summary["p50"].as_u64().unwrap() > 0, "{backend} {side}");
+                let sample = &run.of("sample", &metric(side))[0];
+                assert!(sample["extra"]["after_open"].is_u64(), "{backend} {side}");
+                assert!(
+                    sample["extra"]["per_pane_attach"].is_u64(),
+                    "{backend} {side}"
+                );
+            }
+        }
+    }
+}
+
 /// A run on a backend that is already running is refused without `--allow-attach`, before anything is attached to,
 /// and the refusal is the person's mistake (exit status 2). Uses a scratch instance only to have a real socket.
 // TEST:live_bench[a_running_backend_needs_allow_attach]

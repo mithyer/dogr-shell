@@ -4,6 +4,7 @@
 //! route, the probe protocol) and what was lost on the way (`loss`). It never carries terminal text, paths, hosts or
 //! user names: the probe prints generated data only, and the facts about the machine are the system's own names.
 
+use std::borrow::Cow;
 use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -142,9 +143,9 @@ impl Sample {
 pub struct Series {
     /// The scenario's name.
     pub scenario: &'static str,
-    /// The metric's name.
-    pub metric: &'static str,
-    /// The unit of the values: `us` or `bytes`.
+    /// The metric's name (a scenario that runs with a count in it, such as `scale`, makes its names at run time).
+    pub metric: Cow<'static, str>,
+    /// The unit of the values: `us` (microseconds) or `bytes`.
     pub unit: &'static str,
     /// The history lines the attachments asked for.
     pub history_lines: usize,
@@ -166,13 +167,13 @@ impl Series {
     /// * `history_lines` - the history lines asked for.
     pub fn new(
         scenario: &'static str,
-        metric: &'static str,
+        metric: impl Into<Cow<'static, str>>,
         unit: &'static str,
         history_lines: usize,
     ) -> Series {
         Series {
             scenario,
-            metric,
+            metric: metric.into(),
             unit,
             history_lines,
             snapshot_version: None,

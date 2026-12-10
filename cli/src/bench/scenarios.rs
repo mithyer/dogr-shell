@@ -10,6 +10,7 @@
 //! | `world_latency` | From starting or ending a terminal to a world of a steady watch that shows the change (module `world_latency`). |
 //! | `input_integrity` | Whether bytes sent as input reach the program unchanged, one series per kind of input (module `input_integrity`). |
 //! | `flood` | How much of a burst of output arrives and how fast, with a fast and a stalled caller (module `flood`). |
+//! | `scale` | Time and memory with 1, 8 and 32 attached terminals (module `scale`). |
 //!
 //! A sample that waits longer than [`SAMPLE_TIMEOUT`](super::harness::SAMPLE_TIMEOUT) is written as censored at the time
 //! it waited, so a slow backend cannot look faster by timing out.
@@ -21,8 +22,8 @@ use std::time::{Duration, Instant};
 use clap::ValueEnum;
 use dogr_shell::rex::snapshot_shape;
 use dogr_shell::{
-    BackendKind, Capability, Error, ErrorKind, ResizeOutcome, RestoreFormat, Size, SizeClaim,
-    StreamItem,
+    Attachment, BackendKind, Capability, Error, ErrorKind, ResizeOutcome, RestoreFormat, Size,
+    SizeClaim, StreamItem,
 };
 use serde_json::json;
 
@@ -32,6 +33,7 @@ use super::harness::{
 };
 use super::input_integrity;
 use super::record::{Header, Loss, Outcome, Recorder, Sample, Series, new_run_id};
+use super::scale;
 use super::world_latency;
 use crate::live::{self, Live};
 use crate::probe;
@@ -67,6 +69,9 @@ pub enum Scenario {
     /// How much of a burst of output reaches the caller, and how fast.
     #[value(name = "flood")]
     Flood,
+    /// Time and memory with many terminals attached at once.
+    #[value(name = "scale")]
+    Scale,
 }
 
 impl Scenario {
@@ -81,6 +86,7 @@ impl Scenario {
             Scenario::WorldLatency => world_latency::NAME,
             Scenario::InputIntegrity => input_integrity::NAME,
             Scenario::Flood => flood::NAME,
+            Scenario::Scale => scale::NAME,
         }
     }
 
@@ -92,6 +98,8 @@ impl Scenario {
             Scenario::InputIntegrity => 10,
             // Four cases that move up to 16 MiB each, in a terminal of their own every time.
             Scenario::Flood => 5,
+            // Every count of terminals opens and attaches them again for every sample.
+            Scenario::Scale => 5,
             _ => 30,
         }
     }
@@ -102,6 +110,7 @@ impl Scenario {
             Scenario::EchoLatency => 20,
             Scenario::InputIntegrity => 1,
             Scenario::Flood => 1,
+            Scenario::Scale => 1,
             _ => 3,
         }
     }
@@ -116,7 +125,8 @@ impl Scenario {
             | Scenario::ResizeSettle
             | Scenario::WorldLatency
             | Scenario::InputIntegrity
-            | Scenario::Flood => vec![0],
+            | Scenario::Flood
+            | Scenario::Scale => vec![0],
         }
     }
 }
@@ -136,6 +146,11 @@ pub struct Plan {
     pub grid: Size,
     /// The program that answers `probe` inside the terminal.
     pub probe_exe: PathBuf,
+    /// How many terminals `scale` has attached at once, one run for each number.
+    pub panes: Vec<usize>,
+    /// The backend processes that were on the machine before the scratch instance started, so that `scale` can read
+    /// the instance's own memory; `None` on a backend that was already running (no reading of its memory then).
+    pub baseline: Option<Vec<u32>>,
 }
 
 impl Plan {
@@ -153,6 +168,8 @@ impl Plan {
             histories: scenario.default_histories(),
             grid,
             probe_exe,
+            panes: scale::default_panes(),
+            baseline: None,
         }
     }
 }
@@ -196,8 +213,9 @@ pub fn run(
             format!("cannot write output: {}", e.kind()),
         )
     };
-    // Three scenarios do not run once per history size: `world_latency` starts no probe terminal at all, and
-    // `input_integrity` and `flood` start their own, with the probe in `bytes` or `burst` mode, for every case.
+    // Four scenarios do not run once per history size: `world_latency` starts no probe terminal at all,
+    // `input_integrity` and `flood` start their own, with the probe in `bytes` or `burst` mode, for every case, and
+    // `scale` starts as many as its counts ask for.
     if plan.scenario == Scenario::WorldLatency {
         let mut series = Vec::new();
         let result = world_latency::run(live, plan, SAMPLE_TIMEOUT, &mut series);
@@ -213,6 +231,12 @@ pub fn run(
     if plan.scenario == Scenario::Flood {
         let mut series = Vec::new();
         let result = flood::run(live, plan, flood::LIMIT, &mut series);
+        flush(&mut recorder, &series, notes)?;
+        return result;
+    }
+    if plan.scenario == Scenario::Scale {
+        let mut series = Vec::new();
+        let result = scale::run(live, plan, scale::LIMIT, &mut series);
         flush(&mut recorder, &series, notes)?;
         return result;
     }
@@ -293,6 +317,8 @@ fn run_case(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> Resul
         )),
         // Run by `run` itself: its terminals have the probe in burst mode.
         Scenario::Flood => Err(usage("flood starts a terminal of its own for every sample")),
+        // Run by `run` itself: it opens as many terminals as the count asks for.
+        Scenario::Scale => Err(usage("scale opens its own terminals for every count")),
     }
 }
 
@@ -316,7 +342,7 @@ pub(super) fn micros(d: Duration) -> u64 {
 /// * `waited` - how long it waited.
 /// * `warmup` - whether it is a warm-up sample.
 /// * `loss` - what was lost meanwhile.
-fn unfinished(end: &End, waited: Duration, warmup: bool, mut loss: Loss) -> Sample {
+pub(super) fn unfinished(end: &End, waited: Duration, warmup: bool, mut loss: Loss) -> Sample {
     let mut sample = match end {
         End::Ended(_) => {
             loss.ended_early += 1;
@@ -392,7 +418,7 @@ fn first_byte(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> Res
 /// * `item` - the item.
 ///
 /// Returns the kind of item, its byte count and the snapshot version, or `None` for an item with no content.
-fn first_content(item: &StreamItem) -> Option<(&'static str, usize, Option<u16>)> {
+pub(super) fn first_content(item: &StreamItem) -> Option<(&'static str, usize, Option<u16>)> {
     match item {
         StreamItem::Restore(restore) if !restore.bytes.is_empty() => {
             let RestoreFormat::GhosttySnapshot { version } = restore.format else {
@@ -582,43 +608,7 @@ fn echo_latency(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> R
     // The first paint is over before the first request, so it cannot delay a reply.
     settle(&mut attachment);
     for index in 0..total(plan) {
-        let warmup = index < plan.warmup;
-        let (bytes, marker) = case.next_request();
-        let mut loss = Loss::default();
-        let start = Instant::now();
-        if !send_request(&attachment, bytes, &mut loss) {
-            let mut sample =
-                Sample::failed(None, Outcome::Refused("input_rejected".into()), warmup);
-            sample.loss = loss;
-            result.samples.push(sample);
-            continue;
-        }
-        let mut scanner = Scanner::new(&marker);
-        let mut reply: Option<Instant> = None;
-        let pumped = pump(
-            &mut attachment,
-            start + SAMPLE_TIMEOUT,
-            |item, at| match item {
-                StreamItem::Output(bytes) if scanner.feed(bytes) => {
-                    reply = Some(at);
-                    Flow::Stop
-                }
-                _ => Flow::Continue,
-            },
-        );
-        loss.input_failed += pumped.input_failed;
-        let (sample, ended) = match reply {
-            Some(at) => {
-                loss.received += 1;
-                let mut sample = Sample::measured(micros(at - start), warmup);
-                sample.loss = loss;
-                (sample, false)
-            }
-            None => (
-                unfinished(&pumped.end, SAMPLE_TIMEOUT, warmup, loss),
-                matches!(pumped.end, End::Ended(_)),
-            ),
-        };
+        let (sample, ended) = echo_round(case, &mut attachment, index < plan.warmup);
         result.samples.push(sample);
         if ended {
             break;
@@ -627,6 +617,51 @@ fn echo_latency(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> R
     attachment.handle().detach();
     series.push(result);
     Ok(())
+}
+
+/// One typed request answered on a steady attachment: the sample of `echo_latency`, also used by `scale`.
+///
+/// * `case` - the terminal (its next request is used).
+/// * `attachment` - a steady attachment to it, past its first paint.
+/// * `warmup` - whether it is a warm-up sample.
+///
+/// Returns the sample, and whether the attachment ended (so that the caller stops).
+// TEST:live_bench[first_byte_and_echo_run_on_both_backends, scale_runs_on_both_backends]
+pub(super) fn echo_round(
+    case: &mut Case<'_>,
+    attachment: &mut Attachment,
+    warmup: bool,
+) -> (Sample, bool) {
+    let (bytes, marker) = case.next_request();
+    let mut loss = Loss::default();
+    let start = Instant::now();
+    if !send_request(attachment, bytes, &mut loss) {
+        let mut sample = Sample::failed(None, Outcome::Refused("input_rejected".into()), warmup);
+        sample.loss = loss;
+        return (sample, false);
+    }
+    let mut scanner = Scanner::new(&marker);
+    let mut reply: Option<Instant> = None;
+    let pumped = pump(attachment, start + SAMPLE_TIMEOUT, |item, at| match item {
+        StreamItem::Output(bytes) if scanner.feed(bytes) => {
+            reply = Some(at);
+            Flow::Stop
+        }
+        _ => Flow::Continue,
+    });
+    loss.input_failed += pumped.input_failed;
+    match reply {
+        Some(at) => {
+            loss.received += 1;
+            let mut sample = Sample::measured(micros(at - start), warmup);
+            sample.loss = loss;
+            (sample, false)
+        }
+        None => (
+            unfinished(&pumped.end, SAMPLE_TIMEOUT, warmup, loss),
+            matches!(pumped.end, End::Ended(_)),
+        ),
+    }
 }
 
 /// `resize_settle`: alternate two sizes; time the `Resize` item and the probe's own size line.
@@ -796,13 +831,7 @@ pub fn human_line(series: &Series) -> String {
         .iter()
         .filter(|x| !x.warmup && x.censored())
         .count();
-    let unit = |v: u64| {
-        if series.unit == "us" {
-            format_micros(v)
-        } else {
-            format!("{v} {}", series.unit)
-        }
-    };
+    let unit = |v: u64| format_value(series.unit, v);
     let line = format!(
         "{head}: n={} p50={} p95={} p99={} max={} censored={censored}",
         s.count,
@@ -826,6 +855,20 @@ fn series_name(series: &Series) -> String {
         "{} {} history={}",
         series.scenario, series.metric, series.history_lines
     )
+}
+
+/// Formats a value of a series for a person, in the series' unit.
+///
+/// * `unit` - `us` (microseconds) or `bytes`; another word is written after the number as it is.
+/// * `value` - the value.
+// TEST:bench_scenarios[a_value_is_shown_in_a_unit_that_fits]
+pub fn format_value(unit: &str, value: u64) -> String {
+    match unit {
+        "us" => format_micros(value),
+        "bytes" if value >= 1 << 20 => format!("{:.1} MiB", value as f64 / (1u64 << 20) as f64),
+        "bytes" if value >= 1 << 10 => format!("{:.1} KiB", value as f64 / (1u64 << 10) as f64),
+        _ => format!("{value} {unit}"),
+    }
 }
 
 /// Formats microseconds for a person.
@@ -865,6 +908,24 @@ mod tests {
             (30, 3, vec![0, 10_000, 100_000])
         );
         assert_eq!(Scenario::ResizeSettle.name(), "resize_settle");
+        let scale = Plan::new(Scenario::Scale, size, PathBuf::from("/x"));
+        assert_eq!(
+            (scale.samples, scale.warmup, scale.panes.clone()),
+            (5, 1, vec![1, 8, 32])
+        );
+        assert_eq!(scale.baseline, None);
+        assert_eq!(Scenario::Scale.name(), "scale");
+    }
+
+    /// A value is shown in the unit that fits its size.
+    // TEST:bench_scenarios[a_value_is_shown_in_a_unit_that_fits]
+    #[test]
+    fn a_value_is_shown_in_a_unit_that_fits() {
+        assert_eq!(format_value("us", 1_500), "1.5 ms");
+        assert_eq!(format_value("bytes", 900), "900 bytes");
+        assert_eq!(format_value("bytes", 2048), "2.0 KiB");
+        assert_eq!(format_value("bytes", 5 << 20), "5.0 MiB");
+        assert_eq!(format_value("lines", 7), "7 lines");
     }
 
     /// The human line shows the percentiles with a unit that fits, and says when nothing was measured.

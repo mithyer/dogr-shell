@@ -2,13 +2,14 @@
 //!
 //! The binary in `main.rs` is only the command line. Everything it does lives here: where a world comes from
 //! ([`source`]), a running backend that can start and attach to terminals ([`live`]), the probe program and its protocol
-//! ([`probe`]), the benchmark ([`bench`]), the isolated backend instances the benchmark and the live tests start ([`instance`], Unix only) and the
-//! tables printed for a person ([`render`]).
+//! ([`probe`]), the benchmark ([`bench`]) and the memory it reads ([`memory`]), the isolated backend instances the
+//! benchmark and the live tests start ([`instance`], Unix only) and the tables printed for a person ([`render`]).
 
 pub mod bench;
 #[cfg(unix)]
 pub mod instance;
 pub mod live;
+pub mod memory;
 pub mod probe;
 pub mod render;
 pub mod saved;

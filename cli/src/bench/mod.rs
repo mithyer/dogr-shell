@@ -10,6 +10,7 @@ pub mod harness;
 pub mod input_integrity;
 pub mod launch;
 pub mod record;
+pub mod scale;
 pub mod scenarios;
 pub mod stats;
 pub mod world_latency;

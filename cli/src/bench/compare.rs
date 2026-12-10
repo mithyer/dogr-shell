@@ -8,7 +8,7 @@ use dogr_shell::{ActionRequired, Error, ErrorKind};
 use serde_json::{Value, json};
 
 use super::record::SCHEMA;
-use super::scenarios::format_micros;
+use super::scenarios::format_value;
 
 /// What identifies a series across two runs.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -236,8 +236,7 @@ pub fn compare(
 fn show(unit: &str, value: Option<u64>) -> String {
     match (unit, value) {
         (_, None) => "-".to_owned(),
-        ("us", Some(v)) => format_micros(v),
-        (_, Some(v)) => format!("{v} {unit}"),
+        (_, Some(v)) => format_value(unit, v),
     }
 }
 

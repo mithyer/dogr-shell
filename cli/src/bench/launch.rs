@@ -132,8 +132,12 @@ fn run_on_scratch(
             Scratch::start_rex(&program)?
         }
     };
+    // What was on the machine before the instance started, so that a reading of memory can tell the instance's own
+    // processes from other people's (`scale`).
+    let mut plan = plan.clone();
+    plan.baseline = Some(scratch.baseline());
     let result = live::open(scratch.source(), &SshFlags::default()).and_then(|live| {
-        let result = scenarios::run(live.as_ref(), plan, out, notes);
+        let result = scenarios::run(live.as_ref(), &plan, out, notes);
         live.close();
         result
     });
