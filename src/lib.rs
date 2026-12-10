@@ -8,6 +8,7 @@
 //!   administration, running a program on a machine, starting and killing terminals, and file transfer. The
 //!   `herdr` feature implements them on a herdr-core connection ([`herdr::Connection`]).
 //! - The herdr-core adapter itself ([`herdr`], behind the `herdr` feature): connection, watch, attachment.
+//! - The backend versions this release was tested with, and how a running backend's version compares ([`tested`]).
 //!
 //! See `docs/design.md` for the plan and the decisions.
 
@@ -40,6 +41,8 @@ pub mod rex;
 pub mod services;
 pub mod ssh;
 pub mod stream;
+// The backend versions this release was tested with (design D50).
+pub mod tested;
 pub mod transport;
 // The life cycle both watches share; a build without any adapter has no watch.
 #[cfg(any(feature = "herdr", feature = "rex"))]
