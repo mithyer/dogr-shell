@@ -481,6 +481,186 @@ fn reconnect_runs_on_both_backends() {
     }
 }
 
+/// `transport` runs on both backends through forwards of its own: every record says `ssh-forward` with two hops, the
+/// forward opens and a request is answered through it, and a killed login is rebuilt by the caller with nothing
+/// repeated and nothing left behind (the sshd, the forwards and the backend are all gone afterwards).
+// TEST:live_bench[transport_runs_on_both_backends]
+#[cfg(unix)]
+#[test]
+#[ignore = "needs hc, a Rex server and sshd: set DOGR_SHELL_HC and DOGR_SHELL_REX"]
+fn transport_runs_on_both_backends() {
+    for backend in ["herdr", "rex"] {
+        let run = bench(backend, "transport", &[]);
+        for metric in ["tunnel_open", "open_ready"] {
+            let summary = run.summary(metric);
+            assert_eq!(summary["unit"], "us", "{backend} {metric}");
+            assert_eq!(summary["count"], 3, "{backend} {metric}: {summary}");
+            assert_eq!(summary["censored"], 0, "{backend} {metric}: {summary}");
+            assert_eq!(summary["failed"], 0, "{backend} {metric}: {summary}");
+            // Whatever the direct connection is, the records say how the measured part was reached.
+            assert_eq!(summary["transport"], "ssh-forward", "{backend} {metric}");
+            assert_eq!(summary["config"]["hops"], 2, "{backend} {metric}");
+        }
+        for sample in run.of("sample", "open_ready") {
+            let extra = &sample["extra"];
+            assert_eq!(sample["outcome"], "ok", "{backend}: {sample}");
+            for part in ["tunnel_us", "connect_us", "attach_us"] {
+                assert!(extra[part].is_u64(), "{backend} {part}: {sample}");
+            }
+        }
+        let summaries = run.of("summary", "rebuild");
+        let histories: BTreeSet<u64> = summaries
+            .iter()
+            .map(|s| s["config"]["history_lines"].as_u64().unwrap())
+            .collect();
+        assert_eq!(histories, BTreeSet::from([0, 2000]), "{backend}");
+        for summary in summaries {
+            let history = summary["config"]["history_lines"].as_u64().unwrap();
+            assert_eq!(summary["count"], 3, "{backend}: {summary}");
+            assert_eq!(summary["censored"], 0, "{backend}: {summary}");
+            assert_eq!(summary["failed"], 0, "{backend}: {summary}");
+            assert_eq!(summary["loss"]["ended_early"], 0, "{backend}");
+            assert_eq!(summary["loss"]["input_failed"], 0, "{backend}");
+            assert_eq!(summary["transport"], "ssh-forward", "{backend}");
+            // Everything comes back on Rex (its restore holds the whole scrollback) and, on herdr-core, whenever
+            // history is asked for; with none it may be the screen alone, so nothing is claimed there.
+            if backend == "rex" || history > 0 {
+                assert_eq!(
+                    summary["loss"]["sent"], summary["loss"]["received"],
+                    "{backend} {history}: {summary}"
+                );
+            }
+        }
+        for sample in run.of("sample", "rebuild") {
+            let extra = &sample["extra"];
+            assert_eq!(sample["outcome"], "ok", "{backend}: {sample}");
+            assert_eq!(extra["reattached"], true, "{backend}");
+            assert!(extra["connections_cut"].as_u64().unwrap() >= 1);
+            assert_eq!(extra["repeats"], 0, "{backend}: {sample}");
+            for part in [
+                "detect_us",
+                "reopen_us",
+                "tunnel_us",
+                "connect_us",
+                "attach_us",
+            ] {
+                assert!(extra[part].is_u64(), "{backend} {part}: {sample}");
+            }
+        }
+    }
+}
+
+/// `--transport ssh` runs another scenario with the forward in the way, says so in its records, and the two files
+/// compare only when the person says the transport is the thing compared. `reconnect` is skipped over ssh, because
+/// its relay stands in front of a Unix socket, and `transport` itself refuses the option.
+// TEST:live_bench[a_run_over_an_ssh_forward_says_so_and_compares_across_transports]
+#[cfg(unix)]
+#[test]
+#[ignore = "needs hc, a Rex server and sshd: set DOGR_SHELL_HC and DOGR_SHELL_REX"]
+fn a_run_over_an_ssh_forward_says_so_and_compares_across_transports() {
+    let folder = std::env::temp_dir().join(format!("dogr-compare-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    for backend in ["herdr", "rex"] {
+        let direct = bench(backend, "echo-latency", &[]);
+        let forwarded = bench(backend, "echo-latency", &["--transport", "ssh"]);
+        assert_clean(&forwarded, "echo", "us");
+        let summary = forwarded.summary("echo");
+        assert_eq!(summary["transport"], "ssh-forward", "{backend}");
+        assert_eq!(summary["config"]["hops"], 2, "{backend}");
+        assert_eq!(direct.summary("echo")["transport"], "unix-socket");
+        let write = |name: &str, run: &Run| {
+            let path = folder.join(format!("{backend}-{name}.jsonl"));
+            let lines: Vec<String> = run.records.iter().map(Value::to_string).collect();
+            std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+            path
+        };
+        let (a, b) = (write("direct", &direct), write("forwarded", &forwarded));
+        let refused = Command::new(env!("CARGO_BIN_EXE_dgr"))
+            .args(["bench", "compare"])
+            .args([&a, &b])
+            .output()
+            .unwrap();
+        assert_eq!(refused.status.code(), Some(2), "{backend}");
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("transport differs"));
+        let across = Command::new(env!("CARGO_BIN_EXE_dgr"))
+            .args(["bench", "compare", "--across-transport"])
+            .args([&a, &b])
+            .output()
+            .unwrap();
+        assert!(
+            across.status.success(),
+            "{backend}: {}",
+            String::from_utf8_lossy(&across.stderr)
+        );
+        assert!(String::from_utf8_lossy(&across.stderr).contains("across transports"));
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+
+    // The relay of `reconnect` cannot stand in front of a forward: every case is written as skipped, with the reason.
+    let run = bench("rex", "reconnect", &["--transport", "ssh"]);
+    for metric in ["link_cut", "link_cut_1s", "data_cut", "data_cut_1s"] {
+        let skipped = run.of("skipped", metric);
+        assert!(!skipped.is_empty(), "{metric}: {:?}", run.records);
+        assert!(
+            skipped
+                .iter()
+                .all(|s| s["reason"].as_str().unwrap().contains("over ssh")),
+            "{metric}: {skipped:?}"
+        );
+    }
+
+    // `transport` makes its own forwards, so the option is the person's mistake.
+    let refused = Command::new(env!("CARGO_BIN_EXE_dgr"))
+        .args(["bench", "run", "transport", "--backend", "herdr"])
+        .args(["--transport", "ssh"])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(2));
+}
+
+/// `transport` on a backend that is already running has no scratch ssh server to forward through, and says so in
+/// its records instead of failing.
+// TEST:live_bench[transport_on_a_running_backend_is_skipped_with_the_reason]
+#[cfg(unix)]
+#[test]
+#[ignore = "needs hc: set DOGR_SHELL_HC"]
+fn transport_on_a_running_backend_is_skipped_with_the_reason() {
+    use dogr_shell_cli::instance::{HC_VARIABLE, Scratch, resolve_program};
+    use dogr_shell_cli::source::Source;
+
+    let hc = resolve_program(None, HC_VARIABLE, "hc").unwrap();
+    let mut scratch = Scratch::start_herdr(&hc).expect("start the scratch core");
+    let Source::Socket(path) = scratch.source().clone() else {
+        panic!("a herdr scratch has a socket");
+    };
+    let path = path.to_string_lossy().into_owned();
+    let output = Command::new(env!("CARGO_BIN_EXE_dgr"))
+        .args(["bench", "run", "transport", "--socket", &path])
+        .args(["--allow-attach", "--samples", "1", "--warmup", "0"])
+        .output()
+        .unwrap();
+    let leftover = scratch.shutdown();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(leftover.is_empty(), "left behind: {leftover:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let skipped: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|record| record["type"] == "skipped")
+        .collect();
+    // Two series and a rebuild for each history size.
+    assert_eq!(skipped.len(), 4, "{text}");
+    assert!(
+        skipped
+            .iter()
+            .all(|s| s["reason"].as_str().unwrap().contains("scratch ssh server"))
+    );
+}
+
 /// A run on a backend that is already running is refused without `--allow-attach`, before anything is attached to,
 /// and the refusal is the person's mistake (exit status 2). Uses a scratch instance only to have a real socket.
 // TEST:live_bench[a_running_backend_needs_allow_attach]

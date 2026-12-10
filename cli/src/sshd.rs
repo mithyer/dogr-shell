@@ -156,7 +156,7 @@ fn make_executable(path: &Path) -> Result<(), Error> {
 /// It owns nothing: the server's life belongs to the [`ScratchSshd`] it came from, which must outlive every tunnel
 /// opened through it.
 // TEST:live_transport[the_scratch_sshd_forwards_a_socket_and_is_cut]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Forward {
     /// The scratch server, as a login target.
     target: SshTarget,

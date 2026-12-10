@@ -17,7 +17,9 @@ use dogr_shell::fixture::samples;
 use dogr_shell::watch::WatchState;
 use dogr_shell::{Backend, Error, ErrorKind, FixtureBackend, World};
 
-use dogr_shell_cli::bench::{self, BackendChoice, Plan, Scenario, Target, compare};
+use dogr_shell_cli::bench::{
+    self, BackendChoice, Plan, Scenario, Target, TransportChoice, compare,
+};
 use dogr_shell_cli::live::{self, Live, SshFlags};
 use dogr_shell_cli::saved::{self, Saved, SavedConnection};
 use dogr_shell_cli::source::{self, Source, Stub};
@@ -1130,6 +1132,12 @@ struct BenchRun {
     /// Agree to run on a backend that is already running (`--socket` or `--rex`): the run adds and removes a terminal.
     #[arg(long)]
     allow_attach: bool,
+
+    /// How the run reaches a scratch backend: straight on its socket, or through one forward made by the system `ssh`
+    /// to a scratch server on this computer (every scenario then runs with the forward in the way; `reconnect` is
+    /// skipped). Not for the `transport` scenario, which makes its own forwards.
+    #[arg(long, value_enum, default_value = "unix")]
+    transport: TransportChoice,
 }
 
 /// The arguments of `bench compare`.
@@ -1144,6 +1152,12 @@ struct BenchCompare {
     /// Compare even when the grid, the credit policy, the probe or the transport differ.
     #[arg(long)]
     force: bool,
+
+    /// Accept runs that reached their backend in different ways (straight on a socket, or through an `ssh` forward) and
+    /// compare them anyway: the difference is then what the way adds. A different grid, credit policy or probe is
+    /// still refused.
+    #[arg(long)]
+    across_transport: bool,
 }
 
 /// The arguments of the hidden `probe` command.
@@ -1877,6 +1891,7 @@ fn run_bench(
                 hc: args.hc.clone(),
                 rex_program: args.rex_program.clone(),
                 allow_attach: args.allow_attach,
+                transport: args.transport,
             };
             let mut notes = io::stderr().lock();
             bench::run_target(&target, &plan, out, &mut notes)
@@ -1902,7 +1917,7 @@ fn run_bench(
                 Ok(rows)
             };
             let (a, b) = (read(&args.a)?, read(&args.b)?);
-            let comparison = compare::compare(&a, &b, args.force)?;
+            let comparison = compare::compare_across(&a, &b, args.force, args.across_transport)?;
             for warning in &comparison.warnings {
                 eprintln!("warning: {warning}");
             }

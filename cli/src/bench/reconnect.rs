@@ -60,16 +60,16 @@ pub const LIMIT: Duration = Duration::from_secs(30);
 pub const TICK_MS: u64 = 10;
 
 /// How many records the caller has seen before the cut is made, so that the cut meets a stream in flow.
-const WARM_RECORDS: usize = 20;
+pub(super) const WARM_RECORDS: usize = 20;
 
 /// How long the caller waits between two tries to open a connection again.
-const REOPEN_PAUSE: Duration = Duration::from_millis(50);
+pub(super) const REOPEN_PAUSE: Duration = Duration::from_millis(50);
 
 /// How long a new connection may take to deliver its first world before the try counts as failed.
-const REOPEN_WORLD: Duration = Duration::from_secs(1);
+pub(super) const REOPEN_WORLD: Duration = Duration::from_secs(1);
 
 /// How often the caller looks at whether its connection is over while the old attachment is read.
-const DETECT_SLICE: Duration = Duration::from_millis(1);
+pub(super) const DETECT_SLICE: Duration = Duration::from_millis(1);
 
 /// The narrowest terminal in which a record is not wrapped (a record and its line end).
 pub const MIN_COLS: u16 = (FLOOD_RECORD + 2) as u16;
@@ -286,7 +286,7 @@ pub fn sample_of(spec: &Spec, ending: Ending, counts: &Counts, warmup: bool) -> 
 /// * `item` - the item.
 /// * `scan` - finds the records anywhere in the bytes.
 /// * `counter` - reads the probe's end line.
-fn take(item: &StreamItem, scan: &mut RecordScan, counter: &mut FloodCounter) {
+pub(super) fn take(item: &StreamItem, scan: &mut RecordScan, counter: &mut FloodCounter) {
     match item {
         StreamItem::Restore(restore) => scan.feed(&restore.bytes),
         StreamItem::Output(bytes) => {
@@ -324,8 +324,8 @@ fn through(source: &Source, relay: &Path) -> Source {
     }
 }
 
-/// A connection through the relay and the watch that read its first world.
-type Link = (Box<dyn Terminals>, Box<dyn WorldWatch>);
+/// A connection through the relay (or the forward) and the watch that read its first world.
+pub(super) type Link = (Box<dyn Terminals>, Box<dyn WorldWatch>);
 
 /// Opens a connection through the relay and reads its first world.
 ///
@@ -352,23 +352,104 @@ fn open_proxy(source: &Source) -> Result<Link, Error> {
 /// * `word` - a short word that says which step.
 /// * `counts` - what was learned before it.
 /// * `warmup` - whether it is a warm-up sample.
-fn refused(spec: &Spec, word: String, counts: &Counts, warmup: bool) -> Sample {
+pub(super) fn refused(spec: &Spec, word: String, counts: &Counts, warmup: bool) -> Sample {
     sample_of(spec, Ending::Refused(word), counts, warmup)
 }
 
 /// The attachment that carries on after the cut, with what it has delivered, and what it needs to stay alive.
-struct Carry {
+// TEST:live_bench[reconnect_runs_on_both_backends, transport_runs_on_both_backends]
+pub(super) struct Carry {
     /// The attachment the reply is waited on.
-    attachment: Attachment,
-    /// The connection through the relay that the attachment lives on, and its watch (declared after the attachment,
-    /// so the attachment ends first).
-    _link: Link,
+    pub(super) attachment: Attachment,
+    /// The connection through the relay (or the forward) that the attachment lives on, and its watch (declared after
+    /// the attachment, so the attachment ends first).
+    pub(super) _link: Link,
     /// Finds the records in everything the attachment delivered.
-    scan: RecordScan,
+    pub(super) scan: RecordScan,
     /// Reads the probe's end line.
-    counter: FloodCounter,
+    pub(super) counter: FloodCounter,
     /// The number of the last record the caller had before the cut; `None` counts from the first record.
-    after: Option<u64>,
+    pub(super) after: Option<u64>,
+}
+
+/// Waits for the reply of the request typed after a cut, notes what came first, then stops the probe's ticking and
+/// counts what the stream lost. Both `reconnect` and `transport` end a sample this way.
+///
+/// * `spec` - the case (its shape decides whether the time of the first item is kept).
+/// * `carry` - the attachment that carries on and what it has delivered so far.
+/// * `marker` - the marker the reply to the request will contain.
+/// * `t0` - the instant of the cut, where every time here starts.
+/// * `deadline` - when to give up waiting for the reply.
+/// * `counts` - what the sample learned before this step; completed here.
+/// * `warmup` - whether it is a warm-up sample.
+///
+/// Returns the sample.
+// TEST:live_bench[reconnect_runs_on_both_backends, transport_runs_on_both_backends]
+pub(super) fn finish(
+    spec: &Spec,
+    carry: &mut Carry,
+    marker: &str,
+    t0: Instant,
+    deadline: Instant,
+    mut counts: Counts,
+    warmup: bool,
+) -> Sample {
+    // Wait for the reply, and note when the first item came and what a first paint carried.
+    let mut scanner = Scanner::new(marker);
+    let mut first_item = None;
+    let mut reply_at = None;
+    let mut restore_bytes = 0u64;
+    let read = pump(&mut carry.attachment, deadline, |item, at| {
+        first_item.get_or_insert(at);
+        take(item, &mut carry.scan, &mut carry.counter);
+        match item {
+            StreamItem::Restore(restore) => restore_bytes += restore.bytes.len() as u64,
+            StreamItem::Output(bytes) if scanner.feed(bytes) => {
+                reply_at = Some(at);
+                return Flow::Stop;
+            }
+            _ => {}
+        }
+        Flow::Continue
+    });
+    counts.restore_bytes = restore_bytes;
+    counts.input_failed = read.input_failed;
+    if let End::Ended(how) = &read.end {
+        counts.ended = Some(how.clone());
+    }
+    if spec.shape == Shape::Link {
+        counts.first_item = first_item.map(|at| at - t0);
+    }
+    let ending = match (reply_at, read.end) {
+        (Some(at), _) => Ending::Usable(at - t0),
+        (None, End::Ended(_)) => Ending::Ended(t0.elapsed()),
+        (None, _) => Ending::TimedOut(t0.elapsed()),
+    };
+    if !matches!(ending, Ending::Usable(_)) {
+        return sample_of(spec, ending, &counts, warmup);
+    }
+
+    // Stop the ticking and read what the program says it printed, to count what was lost.
+    let stopped = send_input(&carry.attachment, tick_bytes(0)).is_ok();
+    if stopped {
+        pump(
+            &mut carry.attachment,
+            Instant::now() + SAMPLE_TIMEOUT,
+            |item, _| {
+                take(item, &mut carry.scan, &mut carry.counter);
+                if carry.counter.count().end.is_some() {
+                    Flow::Stop
+                } else {
+                    Flow::Continue
+                }
+            },
+        );
+    }
+    counts.generated = carry.counter.count().end;
+    counts.tally = counts
+        .generated
+        .map(|n| tally(carry.after, n, carry.scan.numbers()));
+    sample_of(spec, ending, &counts, warmup)
 }
 
 /// Takes one sample of one case: a fresh terminal, a cut, and a wait for the first reply after it.
@@ -528,62 +609,9 @@ fn measure(
         }
     };
 
-    // Wait for the reply, and note when the first item came and what a first paint carried.
-    let mut scanner = Scanner::new(&marker);
-    let mut first_item = None;
-    let mut reply_at = None;
-    let mut restore_bytes = 0u64;
-    let read = pump(&mut carry.attachment, deadline, |item, at| {
-        first_item.get_or_insert(at);
-        take(item, &mut carry.scan, &mut carry.counter);
-        match item {
-            StreamItem::Restore(restore) => restore_bytes += restore.bytes.len() as u64,
-            StreamItem::Output(bytes) if scanner.feed(bytes) => {
-                reply_at = Some(at);
-                return Flow::Stop;
-            }
-            _ => {}
-        }
-        Flow::Continue
-    });
-    counts.restore_bytes = restore_bytes;
-    counts.input_failed = read.input_failed;
-    if let End::Ended(how) = &read.end {
-        counts.ended = Some(how.clone());
-    }
-    if spec.shape == Shape::Link {
-        counts.first_item = first_item.map(|at| at - t0);
-    }
-    let ending = match (reply_at, read.end) {
-        (Some(at), _) => Ending::Usable(at - t0),
-        (None, End::Ended(_)) => Ending::Ended(t0.elapsed()),
-        (None, _) => Ending::TimedOut(t0.elapsed()),
-    };
-    if !matches!(ending, Ending::Usable(_)) {
-        return Ok(sample_of(spec, ending, &counts, warmup));
-    }
-
-    // Stop the ticking and read what the program says it printed, to count what was lost.
-    let stopped = send_input(&carry.attachment, tick_bytes(0)).is_ok();
-    if stopped {
-        pump(
-            &mut carry.attachment,
-            Instant::now() + SAMPLE_TIMEOUT,
-            |item, _| {
-                take(item, &mut carry.scan, &mut carry.counter);
-                if carry.counter.count().end.is_some() {
-                    Flow::Stop
-                } else {
-                    Flow::Continue
-                }
-            },
-        );
-    }
-    counts.generated = carry.counter.count().end;
-    counts.tally = counts
-        .generated
-        .map(|n| tally(carry.after, n, carry.scan.numbers()));
-    Ok(sample_of(spec, ending, &counts, warmup))
+    Ok(finish(
+        spec, &mut carry, &marker, t0, deadline, counts, warmup,
+    ))
 }
 
 /// Why a case cannot run on this run's backend, when it cannot.
@@ -596,6 +624,12 @@ pub fn skip_reason(plan: &Plan, kind: BackendKind, spec: &Spec) -> Option<String
     if spec.shape == Shape::Data && kind == BackendKind::Herdr {
         return Some(
             "herdr-core carries everything on one connection, so its data cannot be cut alone"
+                .into(),
+        );
+    }
+    if plan.over_ssh {
+        return Some(
+            "the relay stands in front of a Unix socket, and this run is connected over ssh; `transport` measures the forward"
                 .into(),
         );
     }
@@ -812,6 +846,14 @@ mod tests {
         assert_eq!(skip_reason(&plan, BackendKind::Rex, &all[2]), None);
         plan.source = Some(Source::Stub(crate::source::Stub::Herdr));
         assert!(skip_reason(&plan, BackendKind::Rex, &all[0]).is_some());
+        // A run that is itself connected over ssh has no socket of its own for the relay to stand in front of.
+        plan.source = Some(Source::Socket(PathBuf::from("/tmp/x.sock")));
+        plan.over_ssh = true;
+        assert!(
+            skip_reason(&plan, BackendKind::Herdr, &all[0])
+                .unwrap()
+                .contains("over ssh")
+        );
     }
 
     /// The source through the relay speaks the backend's own protocol.

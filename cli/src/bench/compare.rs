@@ -166,6 +166,27 @@ pub fn compare(
     b: &BTreeMap<Key, Row>,
     force: bool,
 ) -> Result<Comparison, Error> {
+    compare_across(a, b, force, false)
+}
+
+/// Compares two runs, optionally across transports: the same backend reached straight on its socket and through an
+/// `ssh` forward (what the forward costs), or two backends each reached through one.
+///
+/// * `a` - the summaries of the first run.
+/// * `b` - the summaries of the second run.
+/// * `force` - compare even when the two were measured differently.
+/// * `across_transport` - accept a difference of transport (and so of hops), which is then the thing compared; it
+///   is written as a warning so that nobody reads the numbers as a comparison of backends alone. A difference of
+///   grid, credit policy, probe or unit is still refused.
+///
+/// Returns the comparison, with the same errors as [`compare`].
+// TEST:bench_compare[a_comparison_across_transports_needs_the_flag]
+pub fn compare_across(
+    a: &BTreeMap<Key, Row>,
+    b: &BTreeMap<Key, Row>,
+    force: bool,
+    across_transport: bool,
+) -> Result<Comparison, Error> {
     let mut pairs = Vec::new();
     let mut problems = Vec::new();
     let mut warnings = Vec::new();
@@ -178,12 +199,20 @@ pub fn compare(
             ("transport", &row_a.transport, &row_b.transport),
             ("unit", &row_a.unit, &row_b.unit),
         ] {
-            if left != right {
-                problems.push(format!(
-                    "{}: {what} differs ({left} and {right})",
+            if left == right {
+                continue;
+            }
+            if what == "transport" && across_transport {
+                warnings.push(format!(
+                    "{}: across transports ({left} and {right}); the difference includes what the transport adds",
                     key.label()
                 ));
+                continue;
             }
+            problems.push(format!(
+                "{}: {what} differs ({left} and {right})",
+                key.label()
+            ));
         }
         if row_a.hops != row_b.hops {
             warnings.push(format!(
@@ -428,6 +457,35 @@ mod tests {
         // No series in common is an error even when forced.
         let none = BTreeMap::new();
         assert!(compare(&a, &none, true).is_err());
+    }
+
+    /// A different transport is refused until the person says it is the thing compared; then it is a warning, and a
+    /// different grid is still refused.
+    // TEST:bench_compare[a_comparison_across_transports_needs_the_flag]
+    #[test]
+    fn a_comparison_across_transports_needs_the_flag() {
+        let a = read(&summary("herdr", "100x30", 100));
+        let forwarded = summary("herdr", "100x30", 160).replace("unix-socket", "ssh-forward");
+        let b = read(&forwarded);
+        let error = compare(&a, &b, false).unwrap_err();
+        assert!(
+            error.message.contains("transport differs"),
+            "{}",
+            error.message
+        );
+        let across = compare_across(&a, &b, false, true).unwrap();
+        assert!(
+            across
+                .warnings
+                .iter()
+                .any(|w| w.contains("across transports (unix-socket and ssh-forward)")),
+            "{:?}",
+            across.warnings
+        );
+        // The flag opens one door only: the grid must still match.
+        let other = read(&forwarded.replace("100x30", "120x40"));
+        let error = compare_across(&a, &other, false, true).unwrap_err();
+        assert!(error.message.contains("grid differs"), "{}", error.message);
     }
 
     /// The table has the ratio and the JSON has the same numbers.

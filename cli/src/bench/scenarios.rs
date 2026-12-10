@@ -12,6 +12,7 @@
 //! | `flood` | How much of a burst of output arrives and how fast, with a fast and a stalled caller (module `flood`). |
 //! | `scale` | Time and memory with 1, 8 and 32 attached terminals (module `scale`). |
 //! | `reconnect` | What a cut connection costs the caller and loses, through a relay that cuts it on purpose (module `reconnect`). |
+//! | `transport` | What the system `ssh` adds: opening the forward, the first use through it, and rebuilding it after its login is killed (module `transport`). |
 //!
 //! A sample that waits longer than [`SAMPLE_TIMEOUT`](super::harness::SAMPLE_TIMEOUT) is written as censored at the time
 //! it waited, so a slow backend cannot look faster by timing out.
@@ -37,8 +38,10 @@ use super::input_integrity;
 use super::reconnect;
 use super::record::{Header, Loss, Outcome, Recorder, Sample, Series, new_run_id};
 use super::scale;
+#[cfg(unix)]
+use super::transport;
 use super::world_latency;
-use crate::live::{self, Live};
+use crate::live::{self, Live, Route};
 use crate::probe;
 use crate::source::Source;
 
@@ -79,6 +82,9 @@ pub enum Scenario {
     /// What a cut connection costs the caller and loses.
     #[value(name = "reconnect")]
     Reconnect,
+    /// What the system `ssh` adds to opening, using and rebuilding a connection.
+    #[value(name = "transport")]
+    Transport,
 }
 
 impl Scenario {
@@ -96,6 +102,7 @@ impl Scenario {
             Scenario::Scale => scale::NAME,
             // The scenario needs a relay on a Unix socket, so its module exists on Unix only; the name does not.
             Scenario::Reconnect => "reconnect",
+            Scenario::Transport => "transport",
         }
     }
 
@@ -111,6 +118,8 @@ impl Scenario {
             Scenario::Scale => 5,
             // Four cases, each cut in a terminal of its own; a cut with an outage takes a second or more.
             Scenario::Reconnect => 5,
+            // Three series, one of them kills a login and builds the forward again for every sample.
+            Scenario::Transport => 5,
             _ => 30,
         }
     }
@@ -123,6 +132,7 @@ impl Scenario {
             Scenario::Flood => 1,
             Scenario::Scale => 1,
             Scenario::Reconnect => 1,
+            Scenario::Transport => 1,
             _ => 3,
         }
     }
@@ -134,7 +144,7 @@ impl Scenario {
             Scenario::LiveReady | Scenario::ReadyOffset => vec![0, 10_000, 100_000],
             // The link cases attach again after the cut: once with no history asked for, once with a screenful and
             // more of it (the probe's records fill the terminal's scrollback while it ticks).
-            Scenario::Reconnect => vec![0, 2_000],
+            Scenario::Reconnect | Scenario::Transport => vec![0, 2_000],
             // The history does not matter to the rest: they need a probe's screen or no screen, never its history.
             Scenario::EchoLatency
             | Scenario::ResizeSettle
@@ -169,6 +179,13 @@ pub struct Plan {
     /// Where the backend is, so that `reconnect` can put a relay in front of its socket; `None` when the caller does
     /// not know (the scenario then writes its cases as skipped).
     pub source: Option<Source>,
+    /// The scratch `ssh` server that `transport` forwards through, and, when the run's own connection is such a
+    /// forward, that one too; `None` when the caller has none (the scenario then writes its series as skipped).
+    #[cfg(unix)]
+    pub forward: Option<crate::sshd::Forward>,
+    /// Whether the run's own connection is a forward made by the system `ssh` (`--transport ssh`): the relay of
+    /// `reconnect` cannot stand in front of it.
+    pub over_ssh: bool,
 }
 
 impl Plan {
@@ -189,6 +206,9 @@ impl Plan {
             panes: scale::default_panes(),
             baseline: None,
             source: None,
+            #[cfg(unix)]
+            forward: None,
+            over_ssh: false,
         }
     }
 }
@@ -215,7 +235,12 @@ pub fn run(
         ));
     }
     let backend = live::snapshot(live)?.backend;
-    let route = live.route();
+    // `transport` makes its own forwards, so its records say so whatever the direct connection is.
+    let route = if plan.scenario == Scenario::Transport {
+        Route::SSH_FORWARD
+    } else {
+        live.route()
+    };
     let header = Header {
         run_id: new_run_id(),
         backend,
@@ -271,6 +296,20 @@ pub fn run(
         return Err(Error::new(
             ErrorKind::Unsupported,
             "reconnect puts a relay in front of a Unix socket; this system has none",
+        ));
+    }
+    if plan.scenario == Scenario::Transport {
+        #[cfg(unix)]
+        {
+            let mut series = Vec::new();
+            let result = transport::run(live, plan, transport::LIMIT, &mut series);
+            flush(&mut recorder, &series, notes)?;
+            return result;
+        }
+        #[cfg(not(unix))]
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "transport forwards a Unix socket through ssh; this system has none",
         ));
     }
     for &history in &plan.histories {
@@ -355,6 +394,10 @@ fn run_case(case: &mut Case<'_>, plan: &Plan, series: &mut Vec<Series>) -> Resul
         // Run by `run` itself: its terminals have the probe in tick mode and are reached through a relay.
         Scenario::Reconnect => Err(usage(
             "reconnect starts a terminal of its own for every sample",
+        )),
+        // Run by `run` itself: its terminals have the probe in tick mode and are reached through forwards it makes.
+        Scenario::Transport => Err(usage(
+            "transport starts a terminal of its own for every sample",
         )),
     }
 }

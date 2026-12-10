@@ -100,7 +100,7 @@ pub fn open(source: &Source, ssh: &SshFlags) -> Result<Box<dyn Terminals>, Error
 ///
 /// Returns the path, or an error for a source with no socket on this computer.
 #[cfg(unix)]
-fn backend_socket(source: &Source) -> Result<&std::path::Path, Error> {
+pub(crate) fn backend_socket(source: &Source) -> Result<&std::path::Path, Error> {
     use crate::source::RexAddress;
     match source {
         Source::Socket(path) | Source::Rex(RexAddress::Unix(path)) => Ok(path),

@@ -12,7 +12,7 @@ use clap::ValueEnum;
 use dogr_shell::{Error, ErrorKind, Size};
 
 use super::harness::usage;
-use super::scenarios::{self, Plan};
+use super::scenarios::{self, Plan, Scenario};
 use crate::live::{self, SshFlags};
 use crate::source::Source;
 
@@ -23,6 +23,17 @@ pub enum BackendChoice {
     Herdr,
     /// A scratch Rex server.
     Rex,
+}
+
+/// How the run's own connection reaches the backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum TransportChoice {
+    /// Straight on the backend's socket (the default).
+    #[default]
+    Unix,
+    /// Through one forward of the socket made by the system `ssh` to a scratch server on this computer, the way a
+    /// person's machine on another computer is reached (design D48). Only on a scratch instance.
+    Ssh,
 }
 
 /// Where the benchmark runs.
@@ -40,6 +51,8 @@ pub struct Target {
     pub rex_program: Option<PathBuf>,
     /// Whether the person agreed to run on a backend that is already running.
     pub allow_attach: bool,
+    /// How the run's own connection reaches the scratch backend.
+    pub transport: TransportChoice,
 }
 
 /// Parses a size written as `COLSxROWS`.
@@ -77,6 +90,18 @@ pub fn run_target(
     out: &mut dyn Write,
     notes: &mut dyn Write,
 ) -> Result<(), Error> {
+    if target.transport == TransportChoice::Ssh {
+        if plan.scenario == Scenario::Transport {
+            return Err(usage(
+                "the transport scenario makes its own forwards and measures the direct connection's terminal; leave out --transport ssh",
+            ));
+        }
+        if target.named.is_some() {
+            return Err(usage(
+                "--transport ssh needs a scratch instance (--backend): it forwards through a scratch ssh server",
+            ));
+        }
+    }
     match &target.named {
         Some(source) if source.is_live() => {
             if !target.allow_attach {
@@ -119,6 +144,7 @@ fn run_on_scratch(
     notes: &mut dyn Write,
 ) -> Result<(), Error> {
     use crate::instance::{HC_VARIABLE, REX_VARIABLE, Scratch, resolve_program};
+    use crate::sshd::ScratchSshd;
 
     let Some(choice) = target.backend else {
         return Err(usage(
@@ -140,12 +166,33 @@ fn run_on_scratch(
     let mut plan = plan.clone();
     plan.baseline = Some(scratch.baseline());
     plan.source = Some(scratch.source().clone());
-    let result = live::open(scratch.source(), &SshFlags::default()).and_then(|live| {
+    // A scratch `ssh` server is started when the run's own connection is a forward, or when the scenario forwards
+    // by itself. It is declared after the backend and stopped before it: the forwards live on the backend's socket.
+    let over_ssh = target.transport == TransportChoice::Ssh;
+    let mut sshd = if over_ssh || plan.scenario == Scenario::Transport {
+        match ScratchSshd::start() {
+            Ok(sshd) => Some(sshd),
+            Err(error) => {
+                let _ = scratch.shutdown();
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+    plan.forward = sshd.as_ref().map(ScratchSshd::forward);
+    plan.over_ssh = over_ssh;
+    let result = match &plan.forward {
+        Some(forward) if over_ssh => live::open_forwarded(scratch.source(), forward),
+        _ => live::open(scratch.source(), &SshFlags::default()),
+    }
+    .and_then(|live| {
         let result = scenarios::run(live.as_ref(), &plan, out, notes);
         live.close();
         result
     });
-    let leftover = scratch.shutdown();
+    let mut leftover = sshd.as_mut().map(ScratchSshd::shutdown).unwrap_or_default();
+    leftover.extend(scratch.shutdown());
     result?;
     if leftover.is_empty() {
         Ok(())
