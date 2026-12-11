@@ -246,7 +246,7 @@ impl Terminals for RexLive {
                     && !block.is_empty()
                     && !block.contains('/')
                     && !text.starts_with("herdr:")
-                    && !rest.contains(char::is_whitespace) =>
+                    && crate::commands::address_text_is_usable(rest) =>
             {
                 Ok(Terminal::Rex {
                     session: session.to_owned(),

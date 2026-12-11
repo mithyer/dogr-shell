@@ -458,9 +458,7 @@ impl FileTransfer for Connection {
         options: CallOptions,
     ) -> Result<String, Error> {
         require(self, "terminal.put")?;
-        if name.is_empty() || name.contains('/') {
-            return Err(invalid("the file name must be a name without a folder"));
-        }
+        crate::commands::check_put_name(name)?;
         // The core refuses more than 8 MiB in one call; a smaller limit of the connection holds as well. The check
         // comes first, so a file that is too large never fills the writer queue.
         let limit = self.limits().upload_bytes.min(PUT_LIMIT);
@@ -515,9 +513,7 @@ impl FileAccess for Connection {
         options: CallOptions,
     ) -> Result<FileText, Error> {
         require(self, "file.read")?;
-        if request.path.is_empty() {
-            return Err(invalid("a file read needs a path"));
-        }
+        crate::commands::check_read_path(&request.path, request.cwd.as_deref())?;
         // The core counts lines from 1; an offset of 0 would silently mean the first line, so say so before sending.
         if request.offset == Some(0) {
             return Err(invalid("lines are counted from 1: the offset cannot be 0"));
@@ -561,12 +557,7 @@ impl FileAccess for Connection {
             return Err(invalid("a file edit needs at least one replacement"));
         }
         // The core refuses an empty `old` too, but only after it read the file; say it before anything is sent.
-        if let Some(at) = request.edits.iter().position(|e| e.old.is_empty()) {
-            return Err(invalid(&format!(
-                "replacement {} has an empty old text",
-                at + 1
-            )));
-        }
+        crate::commands::check_old_texts(request.edits.iter().map(|edit| edit.old.as_str()))?;
         // The texts travel inside one call, so a connection limit smaller than the core's holds as well. The check
         // comes first, so replacements that are too large never fill the writer queue.
         let size: usize = request

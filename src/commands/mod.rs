@@ -8,6 +8,7 @@
 //! What a command means is fixed here, and a backend that cannot give that meaning answers `Unsupported`
 //! (and [`Terminals::supports`] says so beforehand) instead of doing something a little different.
 
+mod check;
 mod command;
 mod exec;
 mod file;
@@ -30,9 +31,11 @@ pub use command::{
 };
 pub use exec::{ExecJob, ExecOutcome};
 pub use file::FileSaved;
-// Only the herdr adapter checks a file path before sending it (Rex has no file calls), so the rex-only build leaves it out.
-#[cfg(feature = "herdr")]
-pub(crate) use file::needs_a_start;
+// The rules that need no backend: the adapters and the `dgr` tool apply these same functions (see the module).
+pub use check::{
+    address_text_is_usable, check_document_value, check_old_texts, check_put_name, check_read_path,
+    needs_a_start,
+};
 pub use key::{Key, KeyCode};
 pub use layout::{LayoutAction, LayoutPlacement, LayoutResult, LayoutSide};
 pub use machine::{MachineAdd, MachineEntry, find as find_machine};

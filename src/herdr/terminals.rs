@@ -261,11 +261,7 @@ impl Terminals for HerdrLive {
         call: CallOptions,
     ) -> Result<Document, Error> {
         // Both refusals come before the machine is looked at, so nothing reaches the core.
-        if value.is_null() {
-            return Err(invalid(
-                "a null value would delete the document; a document is written with a value that is not null",
-            ));
-        }
+        crate::commands::check_document_value(value)?;
         let size = serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len());
         if size > DOCUMENT_MAX_BYTES {
             return Err(invalid(&format!(
@@ -333,10 +329,7 @@ impl Terminals for HerdrLive {
         let address = text.strip_prefix(PREFIX).unwrap_or(text);
         // Another backend's prefix, or an address that is not one: the core would answer with a vague "no such
         // terminal", so refuse here with a clear text.
-        if address.is_empty()
-            || address.starts_with("rex:")
-            || address.contains(char::is_whitespace)
-        {
+        if !crate::commands::address_text_is_usable(address) || address.starts_with("rex:") {
             return Err(invalid(&format!(
                 "not a herdr-core terminal address: {text:?}"
             )));
