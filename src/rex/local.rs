@@ -5,6 +5,9 @@
 //! [`open_over_ssh`](super::open_over_ssh) puts to another computer, asked here with no `ssh` in between.
 //!
 //! The socket path found is what [`UnixDialer`](super::UnixDialer) connects to.
+//!
+//! Nothing in this module starts a server by itself. The one exception is [`start_server`], which a caller runs only
+//! when a person has asked for it (design D53).
 
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
@@ -37,6 +40,61 @@ pub fn find_program(path_var: Option<&OsStr>, home: Option<&Path>) -> Option<Pat
             std::fs::metadata(candidate)
                 .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         })
+}
+
+/// Starts the persistent Rex server of this computer on a person's explicit request, then reports where it listens.
+///
+/// The program is run as `rex server start`, which launches a detached server that stays until it is stopped or the
+/// person signs out (an automatically started one leaves about ten seconds after its last session closes). When a
+/// server is already running the command succeeds and leaves it as it is, so calling this twice is harmless. The
+/// start options are the program's own defaults. All three standard streams are closed for the program: the server
+/// it launches would otherwise inherit a pipe of this process and keep it open for as long as the server lives.
+///
+/// The library never calls this by itself; a caller does it only for a person's click (design D53).
+///
+/// # Parameters
+/// - `program`: the `rex` program (see [`find_program`]).
+/// - `timeout`: the longest the start and the following question may take, each.
+/// - `cancel`: stops the wait when cancelled.
+///
+/// # Returns
+/// The absolute path of the started server's Unix socket (the answer of [`local_socket`]).
+///
+/// # Errors
+/// `Transport` with `BackendMissing` when the program cannot be run, or `Transport` with the exit status when
+/// `rex server start` fails (none of the program's own words, they may hold paths); `Timeout` and `Cancelled`; and
+/// every error of [`local_socket`], which asks where the new server listens.
+// TEST:rex_local[start_runs_server_start_then_asks_for_the_socket, a_failed_start_is_a_transport_error, a_slow_start_times_out, a_cancelled_start_ends_at_once, a_missing_program_cannot_start]
+pub fn start_server(
+    program: &Path,
+    timeout: Duration,
+    cancel: Option<&CancelToken>,
+) -> Result<PathBuf, Error> {
+    let mut child = Command::new(program)
+        .args(["server", "start"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(spawn_error)?;
+    let status = wait_for(&mut child, timeout, cancel).map_err(|mut error| {
+        if error.kind == ErrorKind::Timeout {
+            // The shared wait speaks of "that computer"; this command ran here.
+            error.message = "`rex server start` did not finish in time".to_owned();
+        }
+        error
+    })?;
+    match status.code() {
+        Some(0) => local_socket(program, timeout, cancel),
+        Some(code) => Err(Error::new(
+            ErrorKind::Transport,
+            format!("`rex server start` failed (exit status {code})"),
+        )),
+        None => Err(Error::new(
+            ErrorKind::Transport,
+            "`rex server start` was ended by a signal",
+        )),
+    }
 }
 
 /// Asks the Rex program where the server of this computer listens.

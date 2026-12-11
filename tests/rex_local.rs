@@ -1,5 +1,5 @@
-//! Finding the Rex server of this computer (`rex::local`) against a fake `rex`: a shell script that prints what the real
-//! program prints, so the tests need no server. The real program is checked by the CLI's live tests.
+//! Finding and starting the Rex server of this computer (`rex::local`) against a fake `rex`: a shell script that prints
+//! what the real program prints, so the tests need no server. The real program is checked by the CLI's live tests.
 #![cfg(all(unix, feature = "rex"))]
 
 use std::os::unix::fs::PermissionsExt;
@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use dogr_shell::rex::local::{find_program, local_socket};
+use dogr_shell::rex::local::{find_program, local_socket, start_server};
 use dogr_shell::{ActionRequired, CancelToken, ErrorKind};
 
 /// A hand-written answer of `rex server status --json`, cut down to the fields the library reads.
@@ -131,6 +131,105 @@ fn a_cancelled_question_ends_at_once() {
     let error = local_socket(&rex, TIME, Some(&token)).unwrap_err();
     assert_eq!(error.kind, ErrorKind::Cancelled);
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+/// A fake `rex` that behaves like a computer with no server until `rex server start` runs: `server start` leaves a
+/// marker file next to the script, and `server status --json` answers only once the marker is there.
+fn fake_with_start(scratch: &Scratch) -> PathBuf {
+    scratch.script(
+        "rex",
+        &format!(
+            "D=$(dirname \"$0\")\ncase \"$*\" in\n\
+             \"server start\") : > \"$D/started\"; exit 0 ;;\n\
+             \"server status --json\") [ -e \"$D/started\" ] || {{ echo 'rex: the server is not running' >&2; exit 1; }}\n\
+             cat <<'EOF'\n{STATUS}\nEOF\n;;\n\
+             *) exit 9 ;;\nesac"
+        ),
+        0o755,
+    )
+}
+
+#[test]
+fn start_runs_server_start_then_asks_for_the_socket() {
+    let scratch = Scratch::new();
+    let rex = fake_with_start(&scratch);
+    // Before the start the fake says that no server runs.
+    assert_eq!(
+        local_socket(&rex, TIME, None).unwrap_err().kind,
+        ErrorKind::NotFound
+    );
+    let socket = start_server(&rex, TIME, None).unwrap();
+    assert_eq!(socket, PathBuf::from("/tmp/dst-fake/rex/server.sock"));
+    assert!(scratch.0.join("started").exists());
+    // A second start is harmless and gives the same answer.
+    assert_eq!(start_server(&rex, TIME, None).unwrap(), socket);
+}
+
+#[test]
+fn a_start_that_leaves_no_server_is_not_found() {
+    let scratch = Scratch::new();
+    // `server start` succeeds but the server is gone again when it is asked.
+    let rex = scratch.script(
+        "rex",
+        "[ \"$*\" = \"server start\" ] && exit 0\necho 'rex: the server is not running' >&2\nexit 1",
+        0o755,
+    );
+    let error = start_server(&rex, TIME, None).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NotFound);
+}
+
+#[test]
+fn a_failed_start_is_a_transport_error_without_the_programs_words() {
+    let scratch = Scratch::new();
+    let rex = scratch.script(
+        "rex",
+        "echo 'secret detail /Users/someone' >&2\nexit 3",
+        0o755,
+    );
+    let error = start_server(&rex, TIME, None).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Transport);
+    assert!(
+        error.message.contains("rex server start"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("exit status 3"), "{}", error.message);
+    assert!(!error.message.contains("secret"), "{}", error.message);
+}
+
+#[test]
+fn a_slow_start_times_out() {
+    let scratch = Scratch::new();
+    let rex = scratch.script("rex", "exec sleep 30", 0o755);
+    let started = Instant::now();
+    let error = start_server(&rex, Duration::from_millis(300), None).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Timeout);
+    assert!(
+        error.message.contains("rex server start"),
+        "{}",
+        error.message
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn a_cancelled_start_ends_at_once() {
+    let scratch = Scratch::new();
+    let rex = scratch.script("rex", "exec sleep 30", 0o755);
+    let token = CancelToken::new();
+    token.cancel();
+    let started = Instant::now();
+    let error = start_server(&rex, TIME, Some(&token)).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn a_missing_program_cannot_start() {
+    let scratch = Scratch::new();
+    let error = start_server(&scratch.0.join("no-such-rex"), TIME, None).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Transport);
+    assert_eq!(error.action, Some(ActionRequired::BackendMissing));
 }
 
 #[test]
