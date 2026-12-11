@@ -32,5 +32,5 @@ pub use layout::{NewWindow, Placement, Side};
 pub use live::RexLive;
 pub use snapshot::{SnapshotShape, snapshot_shape};
 #[cfg(unix)]
-pub use tunnel::{OverSsh, RemoteSocket, SshTunnel, TunnelOptions, open_over_ssh};
+pub use tunnel::{OverSsh, RemoteSocket, SshTunnel, TunnelOptions, open_over_ssh, percent_decode};
 pub use watch::{SourceKind, SourceStatus, Watch, WatchConfig, WatchState, WatchStatus};

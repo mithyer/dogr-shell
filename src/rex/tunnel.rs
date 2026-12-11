@@ -465,13 +465,15 @@ pub(crate) fn parse_status(text: &str) -> Result<String, Error> {
 
 /// Turns the percent escapes of a URL path back into the characters they stand for (`%20` is a space).
 ///
+/// Public so that a caller reading a `unix://` text a person pasted decodes it by the same rule as the status answer.
+///
 /// # Parameters
 /// - `text`: the path part of a `unix://` endpoint.
 ///
 /// # Returns
 /// The decoded text, or `None` when an escape is cut short or not hexadecimal, or the bytes are not UTF-8.
 // TEST:rex_tunnel[the_status_names_the_socket, an_endpoint_with_escapes_is_decoded]
-pub(crate) fn percent_decode(text: &str) -> Option<String> {
+pub fn percent_decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
