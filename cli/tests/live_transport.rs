@@ -86,7 +86,8 @@ fn the_scratch_sshd_forwards_a_socket_and_is_cut() {
             .expect("the forward opens through the real ssh");
         assert!(tunnel.is_up());
         // The forward reaches the backend: its local end accepts a connection.
-        UnixStream::connect(tunnel.local_socket()).expect("the local end of the forward accepts");
+        UnixStream::connect(tunnel.local_socket().expect("the forward ends in a socket"))
+            .expect("the local end of the forward accepts");
 
         // The logins are looked up first, then ended; the forward notices within a moment.
         let logins = forward.logins();
@@ -97,7 +98,8 @@ fn the_scratch_sshd_forwards_a_socket_and_is_cut() {
         UnixStream::connect(&socket).expect("the backend still listens");
         let again = forward.open_tunnel(&socket).expect("a new forward opens");
         assert!(again.is_up());
-        UnixStream::connect(again.local_socket()).expect("the new forward accepts");
+        UnixStream::connect(again.local_socket().expect("the forward ends in a socket"))
+            .expect("the new forward accepts");
 
         tunnel.close();
         again.close();

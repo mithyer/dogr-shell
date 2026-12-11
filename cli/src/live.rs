@@ -186,7 +186,7 @@ mod unix {
     };
     use dogr_shell::ssh::{SshOptions, SshTarget};
     use dogr_shell::transport::UnixTransport;
-    use dogr_shell::{ConnectionId, Error, Limits};
+    use dogr_shell::{ConnectionId, Error, ErrorKind, Limits};
 
     use super::{Route, STEP, SshFlags, Terminals};
 
@@ -218,8 +218,12 @@ mod unix {
     ///
     /// * `tunnel` - the forward; the connection holds it and ends it when it is closed.
     pub(super) fn herdr_over(tunnel: Arc<SshTunnel>) -> Result<Box<dyn Terminals>, Error> {
+        // The tool opens its forwards with the default local end, which is a socket on every system it runs on.
+        let socket = tunnel
+            .local_socket()
+            .ok_or_else(|| Error::new(ErrorKind::Transport, "the forward has no local socket"))?;
         let connection = herdr::Connection::open(
-            Box::new(UnixTransport::connect(tunnel.local_socket())),
+            Box::new(UnixTransport::connect(socket)),
             herdr::OpenOptions {
                 limits: Limits::default(),
                 cancel: None,

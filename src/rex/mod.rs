@@ -17,7 +17,6 @@ mod mapping;
 mod snapshot;
 mod terminal;
 mod terminals;
-#[cfg(unix)]
 mod tunnel;
 pub mod watch;
 mod ws;
@@ -31,6 +30,7 @@ pub use control::{
 pub use layout::{NewWindow, Placement, Side};
 pub use live::RexLive;
 pub use snapshot::{SnapshotShape, snapshot_shape};
-#[cfg(unix)]
-pub use tunnel::{OverSsh, RemoteSocket, SshTunnel, TunnelOptions, open_over_ssh, percent_decode};
+pub use tunnel::{
+    LocalEnd, OverSsh, RemoteSocket, SshTunnel, TunnelOptions, open_over_ssh, percent_decode,
+};
 pub use watch::{SourceKind, SourceStatus, Watch, WatchConfig, WatchState, WatchStatus};

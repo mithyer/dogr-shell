@@ -1,10 +1,12 @@
-//! Byte streams under the protocols (design sections 3 and 8): a Unix socket, a child process's standard streams,
-//! and anything else a caller builds from a reader, a writer and a way to shut them down.
+//! Byte streams under the protocols (design sections 3 and 8): a Unix socket, a loopback TCP port (the local end of
+//! an `ssh` forward on a system without Unix sockets), a child process's standard streams, and anything else a caller
+//! builds from a reader, a writer and a way to shut them down.
 //!
 //! A transport only moves bytes. Framing, JSON-RPC and everything above live in the backend modules.
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
@@ -215,7 +217,59 @@ impl Transport for ChildTransport {
     }
 }
 
-/// A Unix domain socket (Unix only; a named pipe for Windows is open question Q8).
+/// How long a connection to a loopback port may take. The port is on this computer, so a longer wait means that
+/// nothing listens or the listener is stuck.
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A TCP connection to a port of this computer: the local end of an `ssh -L` forward, on every OS (a Unix socket
+/// does not exist on Windows). It refuses an address that is not a loopback one, so the library never speaks
+/// plain TCP to another computer.
+// TEST:transport_tcp[a_tcp_transport_moves_bytes_and_closes, a_tcp_transport_refuses_a_remote_address, a_closed_port_is_an_error]
+pub struct TcpTransport {
+    /// The port to connect to.
+    addr: SocketAddr,
+}
+
+impl TcpTransport {
+    /// A transport that connects to `addr` when it opens.
+    ///
+    /// # Parameters
+    /// - `addr`: the address; only a loopback one is accepted, checked when the transport opens.
+    pub fn connect(addr: SocketAddr) -> Self {
+        TcpTransport { addr }
+    }
+}
+
+/// Shuts both directions of a TCP stream down, which makes a blocked read on a clone return at once.
+struct TcpCloser(TcpStream);
+
+impl Closer for TcpCloser {
+    fn close(&self) {
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
+}
+
+impl Transport for TcpTransport {
+    fn open(self: Box<Self>) -> io::Result<TransportParts> {
+        if !self.addr.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "only a port of this computer can be used as a transport",
+            ));
+        }
+        let stream = TcpStream::connect_timeout(&self.addr, TCP_CONNECT_TIMEOUT)?;
+        // The protocols above send small frames and wait for answers: a delayed send would add its delay to each.
+        let _ = stream.set_nodelay(true);
+        Ok(TransportParts {
+            reader: Box::new(stream.try_clone()?),
+            writer: Box::new(stream.try_clone()?),
+            closer: Arc::new(TcpCloser(stream)),
+            diagnostics: None,
+        })
+    }
+}
+
+/// A Unix domain socket (Unix only; Windows has no Unix socket path to dial, see [`TcpTransport`]).
 #[cfg(unix)]
 pub struct UnixTransport {
     /// The connected stream, or the path to connect to.

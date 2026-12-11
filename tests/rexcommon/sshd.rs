@@ -16,7 +16,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use dogr_shell::rex::{RemoteSocket, TunnelOptions};
+use dogr_shell::rex::{LocalEnd, RemoteSocket, TunnelOptions};
 use dogr_shell::ssh::{SshOptions, SshTarget};
 
 use super::isolated::{IsolatedRex, RemoteEnv, environment};
@@ -230,6 +230,7 @@ impl ScratchSshd {
             ssh,
             socket_dir: self.root.join("t"),
             remote,
+            local_end: LocalEnd::Auto,
             discover_timeout: Duration::from_secs(30),
             open_timeout: Duration::from_secs(30),
             cancel: None,

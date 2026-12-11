@@ -1,10 +1,12 @@
 //! The Rex tunnel (`rex::tunnel`) against a fake `ssh`: a shell script that stands in for the program, so the tests
 //! need no network and no server. The fake records the arguments it was given, prints what a real `ssh` or `rex`
-//! would, and a test thread binds the local socket the way a real `ssh -L` does.
+//! would, and a test thread binds the local socket (or port) the way a real `ssh -L` does.
 //!
-//! The real thing is checked in `tests/rex_ssh_live.rs` against a scratch `sshd`.
+//! The real thing is checked in `tests/rex_ssh_live.rs` against a scratch `sshd`. The forward that ends in a port (what
+//! Windows uses) is written `LocalEnd::Tcp` here, so that it runs on this system too.
 #![cfg(all(unix, feature = "rex"))]
 
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use dogr_shell::rex::{RemoteSocket, SshTunnel, TunnelOptions};
+use dogr_shell::rex::{LocalEnd, RemoteSocket, SshTunnel, TunnelOptions};
 use dogr_shell::ssh::{SshOptions, SshTarget};
 use dogr_shell::transport::Spawner;
 use dogr_shell::{ActionRequired, CancelToken, ErrorKind};
@@ -82,6 +84,8 @@ fn options(scratch: &Scratch, script: String) -> TunnelOptions {
         },
         socket_dir: scratch.0.clone(),
         remote: RemoteSocket::Path("/remote/rex/server.sock".into()),
+        // The tests below are about the socket unless one says otherwise.
+        local_end: LocalEnd::Socket,
         discover_timeout: Duration::from_secs(10),
         open_timeout: Duration::from_secs(10),
         cancel: None,
@@ -177,7 +181,8 @@ fn the_forward_opens_and_closes() {
     let (listener, socket) = binder.join().unwrap();
     // The status question gave the socket on the other computer.
     assert_eq!(tunnel.remote_socket(), "/remote/rex/server.sock");
-    assert_eq!(tunnel.local_socket(), socket);
+    assert_eq!(tunnel.local_socket(), Some(socket.as_path()));
+    assert_eq!(tunnel.local_addr(), None);
     assert!(tunnel.is_up());
 
     // The two runs: first the question (no forward, forwards cleared), then the forward.
@@ -435,4 +440,198 @@ fn a_missing_ssh_program_is_reported() {
     assert_eq!(error.kind, ErrorKind::Transport);
     assert_eq!(error.action, Some(ActionRequired::BackendMissing));
     assert!(scratch.tunnel_folders().is_empty());
+}
+
+/// The last `-L` value of the fake ssh's record that holds `runs` runs, as the port it names.
+///
+/// # Parameters
+/// - `log`: the record of the fake ssh.
+/// - `forwards`: which run of `ssh -L` to read, counting from 1.
+///
+/// # Returns
+/// The loopback address of that run's forward and the remote socket it names; `None` when the record has not got
+/// that many forwards yet.
+fn forwarded_port(log: &str, forwards: usize) -> Option<(SocketAddr, String)> {
+    let lines: Vec<&str> = log.lines().collect();
+    let values: Vec<&str> = lines
+        .windows(2)
+        .filter(|pair| pair[0] == "-L")
+        .map(|pair| pair[1])
+        .collect();
+    let value = values.get(forwards - 1)?;
+    // `127.0.0.1:PORT:/remote/socket`
+    let (addr, remote) = value.rsplit_once(":/")?;
+    Some((addr.parse().ok()?, format!("/{remote}")))
+}
+
+/// Plays the part of `ssh -L` for a forward that ends in a port: waits until the fake ssh has recorded its
+/// `forwards`-th `-L`, binds the port it names and keeps the listener until the returned handle is joined.
+///
+/// # Parameters
+/// - `scratch`: the test's scratch folder, where the record is.
+/// - `forwards`: which forward to answer, counting from 1.
+// TEST:rex_tunnel[a_port_forward_opens_and_closes, a_taken_port_is_tried_again]
+fn bind_port_when_ready(
+    scratch: &Scratch,
+    forwards: usize,
+) -> std::thread::JoinHandle<(TcpListener, SocketAddr)> {
+    let log = scratch.file("argv.log");
+    std::thread::spawn(move || {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            if let Some((addr, _)) = forwarded_port(&text, forwards) {
+                let listener = TcpListener::bind(addr).expect("bind the local port");
+                return (listener, addr);
+            }
+            assert!(
+                Instant::now() < end,
+                "the fake ssh never recorded a forward"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    })
+}
+
+#[test]
+fn a_port_forward_opens_and_closes() {
+    let scratch = Scratch::new();
+    let mut opts = options(&scratch, recording(&scratch));
+    opts.local_end = LocalEnd::Tcp;
+    let binder = bind_port_when_ready(&scratch, 1);
+    let tunnel = Arc::new(SshTunnel::open(&target(), &opts).expect("open the forward"));
+    let (listener, addr) = binder.join().unwrap();
+    // A port has no socket path and no folder; its address is on the loopback interface.
+    assert_eq!(tunnel.local_socket(), None);
+    assert_eq!(tunnel.local_addr(), Some(addr));
+    assert_eq!(addr.ip(), Ipv4Addr::LOCALHOST);
+    assert_eq!(tunnel.remote_socket(), "/remote/rex/server.sock");
+    assert!(tunnel.is_up());
+    assert!(scratch.tunnel_folders().is_empty());
+
+    let log = wait_for_runs(&scratch, 1);
+    let forward: Vec<&str> = log.lines().collect();
+    assert!(forward.contains(&"ExitOnForwardFailure=yes"), "{log}");
+    // The socket-only options are not given: they would mean nothing to a port.
+    assert!(!forward.contains(&"StreamLocalBindUnlink=yes"), "{log}");
+    // The bind address is written out, so `GatewayPorts` of the user's configuration cannot widen it.
+    assert_eq!(
+        forwarded_port(&log, 1),
+        Some((addr, "/remote/rex/server.sock".to_owned())),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!("\n127.0.0.1:{}:/remote", addr.port())),
+        "{log}"
+    );
+    assert_eq!(
+        &forward[forward.len() - 3..],
+        ["--", "alice@box.example", "cat"]
+    );
+
+    // `open` looked at the port with a connection or two; take them off the listener before the real one.
+    listener.set_nonblocking(true).unwrap();
+    let mut probes = 0;
+    while listener.accept().is_ok() {
+        probes += 1;
+    }
+    assert!(probes >= 1, "the port was never looked at");
+    listener.set_nonblocking(false).unwrap();
+
+    // The dialer reaches the port.
+    let dialer = tunnel.dialer();
+    let accepted = std::thread::spawn(move || listener.accept().map(|(_, peer)| peer));
+    let transport = dialer.dial().expect("dial while the forward is up");
+    let parts = transport.open().expect("connect to the local port");
+    let peer = accepted
+        .join()
+        .unwrap()
+        .expect("the listener saw the connection");
+    assert_eq!(peer.ip(), Ipv4Addr::LOCALHOST);
+    parts.closer.close();
+
+    // Closing ends ssh, and the dialer refuses from then on.
+    let pid: u32 = std::fs::read_to_string(scratch.file("ssh.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(alive(pid));
+    tunnel.close();
+    tunnel.close();
+    assert!(!tunnel.is_up());
+    let end = Instant::now() + Duration::from_secs(5);
+    while alive(pid) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!alive(pid), "ssh is still running after close");
+    let error = dialer.dial().err().expect("a closed forward is not dialed");
+    assert_eq!(error.kind(), std::io::ErrorKind::NotConnected);
+}
+
+#[test]
+fn a_taken_port_is_tried_again() {
+    let scratch = Scratch::new();
+    // The first forward ends the way `ssh` does when another process holds the port; the second one stays up.
+    let script = format!(
+        r#"{{ echo "--run--"; printf '%s\n' "$@"; }} >> '{log}'
+if [ ! -f '{seen}' ]; then
+  touch '{seen}'
+  echo 'bind [127.0.0.1]:1: Address already in use' >&2
+  echo 'channel_setup_fwd_listener_tcpip: cannot listen to port: 1' >&2
+  echo 'Could not request local forwarding.' >&2
+  exit 255
+fi
+echo $$ > '{pid}'
+exec sleep 30"#,
+        log = scratch.file("argv.log").display(),
+        seen = scratch.file("seen").display(),
+        pid = scratch.file("ssh.pid").display(),
+    );
+    let mut opts = options(&scratch, script);
+    opts.local_end = LocalEnd::Tcp;
+    let binder = bind_port_when_ready(&scratch, 2);
+    let tunnel = SshTunnel::open(&target(), &opts).expect("the second port opens");
+    let (_listener, addr) = binder.join().unwrap();
+    assert_eq!(tunnel.local_addr(), Some(addr));
+    let log = wait_for_runs(&scratch, 2);
+    assert_eq!(log.matches("--run--\n").count(), 2, "{log}");
+}
+
+#[test]
+fn a_failed_login_on_a_port_is_not_tried_again() {
+    let scratch = Scratch::new();
+    let script = format!(
+        r#"{{ echo "--run--"; printf '%s\n' "$@"; }} >> '{log}'
+echo 'alice@box.example: Permission denied (publickey).' >&2
+exit 255"#,
+        log = scratch.file("argv.log").display(),
+    );
+    let mut opts = options(&scratch, script);
+    opts.local_end = LocalEnd::Tcp;
+    let error = SshTunnel::open(&target(), &opts).err().expect("a refusal");
+    assert_eq!(error.action, Some(ActionRequired::AuthFailed));
+    // Only a taken port is a reason to try again: a refusal is final.
+    let log = std::fs::read_to_string(scratch.file("argv.log")).unwrap();
+    assert_eq!(log.matches("--run--\n").count(), 1, "{log}");
+}
+
+#[test]
+fn a_slow_login_on_a_port_times_out() {
+    let scratch = Scratch::new();
+    let script = format!(
+        "echo $$ > '{}'; exec sleep 30",
+        scratch.file("ssh.pid").display()
+    );
+    let mut opts = options(&scratch, script);
+    opts.local_end = LocalEnd::Tcp;
+    opts.open_timeout = Duration::from_millis(300);
+    let error = SshTunnel::open(&target(), &opts).err().expect("a timeout");
+    assert_eq!(error.kind, ErrorKind::Timeout);
+    let pid: u32 = std::fs::read_to_string(scratch.file("ssh.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(!alive(pid), "ssh is still running");
 }

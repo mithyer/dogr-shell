@@ -1,13 +1,17 @@
 //! Reaching a Rex server on another computer through the system `ssh` (design section 8).
 //!
 //! A Rex server listens on a Unix socket, and its own command line and the third-party client rexy reach a remote one
-//! the same way: ask that computer where the socket is, then forward it to a local socket and connect to that. One
+//! the same way: ask that computer where the socket is, then forward it to a local end and connect to that. One
 //! forward serves the control stream and every terminal's data stream, because each of them is a new connection to
-//! the local socket.
+//! the local end.
+//!
+//! The local end is a Unix socket where the system has them, and a port of this computer (`127.0.0.1`) where it has
+//! not (Windows); [`LocalEnd`] chooses. `ssh -L` takes either form with the same remote socket.
 //!
 //! ```text
-//! this computer                          the other computer
-//!   RexConnection --> local.sock ==ssh== > server.sock (Rex)
+//! this computer                           the other computer
+//!   RexConnection --> local end ==ssh== > server.sock (Rex)
+//!                     (socket or port)
 //! ```
 //!
 //! The library starts nothing on the other computer except `rex server status` (read only, with
@@ -15,16 +19,23 @@
 //! server there is a decision of the caller.
 //!
 //! **No orphans.** The remote `cat` ends when its input ends, and its input is a pipe this process holds. If this
-//! process dies the pipe closes, `cat` ends, `ssh` ends and the forward goes with it. The local socket lives in a
+//! process dies the pipe closes, `cat` ends, `ssh` ends and the forward goes with it. A Unix socket lives in a
 //! folder only this user can enter (mode 0700, owner checked by making it fresh), and both are removed when the
-//! tunnel is closed or dropped. A process killed hard leaves that one folder behind; nothing else.
+//! tunnel is closed or dropped; a process killed hard leaves that one folder behind. A port leaves nothing behind.
+//!
+//! **A port is less private than a socket.** The folder of the socket keeps other users out; a port on `127.0.0.1`
+//! can be opened by any process of this computer while the forward is up, and what it reaches on the other computer
+//! is reached as the user who logged in. The port is chosen free at the moment of opening, lives only as long as the
+//! tunnel, and is bound to the loopback address alone; there is nothing more `ssh` offers. A caller on a computer
+//! with several users decides whether that is acceptable.
 
 use std::ffi::OsString;
 use std::io;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,7 +45,9 @@ use super::control::{Dialer, OpenOptions, RexConnection};
 use crate::cancel::CancelToken;
 use crate::error::{ActionRequired, Error, ErrorKind};
 use crate::ssh::{SshOptions, SshTarget, failure};
-use crate::transport::{Diagnostics, Transport, UnixTransport};
+#[cfg(unix)]
+use crate::transport::UnixTransport;
+use crate::transport::{Diagnostics, TcpTransport, Transport};
 
 /// What the remote status command runs. Rex's installer puts a personal `rex` in `~/.local/bin`, which the shell
 /// `ssh` runs a command in often has not been told about. `REX_AUTOSTART=0` makes a missing server an answer, not a
@@ -50,10 +63,18 @@ pub(super) const STDERR_CAP: usize = 4 * 1024;
 
 /// The longest local socket path accepted. A Unix socket path is limited to 104 bytes on macOS and 108 on Linux,
 /// including the end mark; the check leaves room.
+#[cfg(unix)]
 const MAX_SOCKET_PATH: usize = 100;
 
 /// How long the loops that wait for a process sleep between looks.
 const POLL: Duration = Duration::from_millis(25);
+
+/// How long one look at the local port waits for an answer. The port is on this computer: it either accepts at once
+/// or nothing listens yet.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// How many times a forward on a port is tried when another process took the chosen port first.
+const PORT_ATTEMPTS: usize = 3;
 
 /// Which Unix socket on the other computer to forward.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,16 +85,48 @@ pub enum RemoteSocket {
     Path(String),
 }
 
+/// What the forward ends in on this computer.
+// TEST:rex_tunnel[the_forward_opens_and_closes, a_port_forward_opens_and_closes]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum LocalEnd {
+    /// A Unix socket where the system has them (macOS, Linux), a port of this computer elsewhere (Windows).
+    #[default]
+    Auto,
+    /// A Unix socket in a private folder (mode 0700) of its own. Not on Windows.
+    #[cfg(unix)]
+    Socket,
+    /// A port of `127.0.0.1`, chosen free when the forward opens. Works on every system, which also lets the path
+    /// that Windows takes be tested elsewhere. See the module's note on how private a port is.
+    Tcp,
+}
+
+impl LocalEnd {
+    /// Whether this choice ends in a port on this system. Only asked where a socket is possible: elsewhere the
+    /// answer is always yes.
+    #[cfg(unix)]
+    fn uses_port(self) -> bool {
+        match self {
+            LocalEnd::Tcp => true,
+            #[cfg(unix)]
+            LocalEnd::Socket => false,
+            LocalEnd::Auto => !cfg!(unix),
+        }
+    }
+}
+
 /// How a tunnel is opened.
 #[derive(Debug, Clone)]
 pub struct TunnelOptions {
     /// How `ssh` is run.
     pub ssh: SshOptions,
-    /// The folder in which the tunnel makes its own private folder for the local socket. It must exist and its path
-    /// must stay short.
+    /// The folder in which the tunnel makes its own private folder for a local socket. It must exist and its path
+    /// must stay short. Not used when the forward ends in a port.
     pub socket_dir: PathBuf,
     /// Which socket to forward.
     pub remote: RemoteSocket,
+    /// What the forward ends in on this computer.
+    pub local_end: LocalEnd,
     /// How long the status question may take, from the start of `ssh` to its answer.
     pub discover_timeout: Duration,
     /// How long the forward may take to open (login included), counted after the status question.
@@ -83,13 +136,14 @@ pub struct TunnelOptions {
 }
 
 impl Default for TunnelOptions {
-    /// The user's own `ssh` configuration, the system's temporary folder for the socket, and the remote socket found
-    /// by asking.
+    /// The user's own `ssh` configuration, the system's temporary folder for a socket, the remote socket found by
+    /// asking, and the local end the system suits ([`LocalEnd::Auto`]).
     fn default() -> Self {
         TunnelOptions {
             ssh: SshOptions::default(),
             socket_dir: std::env::temp_dir(),
             remote: RemoteSocket::Discover,
+            local_end: LocalEnd::Auto,
             discover_timeout: Duration::from_secs(20),
             open_timeout: Duration::from_secs(20),
             cancel: None,
@@ -105,23 +159,61 @@ struct Live {
     _stdin: Option<ChildStdin>,
 }
 
-/// A forward of a Rex server's socket to a local one. Dropping it (or [`SshTunnel::close`]) ends the forward and
-/// removes the socket and its folder.
-// TEST:rex_tunnel[a_failed_login_is_classified, a_slow_login_times_out, a_cancel_stops_the_wait], rex_ssh_live[the_world_through_a_forward]
+/// Where the local end of a forward is.
+enum Local {
+    /// A Unix socket, and the private folder that holds it.
+    #[cfg(unix)]
+    Socket {
+        /// The socket path.
+        path: PathBuf,
+        /// The private folder that holds it.
+        dir: PathBuf,
+    },
+    /// A port of the loopback address.
+    Port(SocketAddr),
+}
+
+impl Local {
+    /// Whether the forward answers at its local end now: the socket exists, or the port accepts a connection.
+    fn is_open(&self) -> bool {
+        match self {
+            #[cfg(unix)]
+            Local::Socket { path, .. } => is_socket(path),
+            // `ssh` listens on the port only once it has logged in and set the forward up, so a connection that is
+            // accepted means the forward is there. The connection is closed at once; `ssh` finds nothing to carry.
+            Local::Port(addr) => TcpStream::connect_timeout(addr, PROBE_TIMEOUT).is_ok(),
+        }
+    }
+}
+
+/// A forward of a Rex server's socket to a local socket or port. Dropping it (or [`SshTunnel::close`]) ends the
+/// forward and removes the socket and its folder.
+// TEST:rex_tunnel[a_failed_login_is_classified, a_slow_login_times_out, a_cancel_stops_the_wait, a_port_forward_opens_and_closes], rex_ssh_live[the_world_through_a_forward]
 pub struct SshTunnel {
     /// The running process; `None` once closed.
     live: Mutex<Option<Live>>,
-    /// The local socket path.
-    local: PathBuf,
-    /// The private folder that holds the local socket.
-    dir: PathBuf,
+    /// The local end.
+    local: Local,
     /// The socket on the other computer that this forward reaches.
     remote: String,
 }
 
+/// How one start of `ssh` ended while the forward was awaited.
+enum Attempt {
+    /// The local end answers and `ssh` is still running.
+    Open(SshTunnel),
+    /// `ssh` ended first: what it wrote to its error output, and its exit status.
+    Ended {
+        /// The error output, for [`failure`] and for the check for a taken port.
+        text: String,
+        /// The exit status, when the system gave one.
+        code: Option<i32>,
+    },
+}
+
 impl SshTunnel {
-    /// Opens the forward: finds the remote socket when asked to, starts `ssh` and waits until the local socket
-    /// exists.
+    /// Opens the forward: finds the remote socket when asked to, starts `ssh` and waits until the local end
+    /// answers.
     ///
     /// # Parameters
     /// - `target`: the computer to log in to.
@@ -132,7 +224,7 @@ impl SshTunnel {
     /// output of `ssh`; `NotFound` when no Rex server runs there (with `BackendMissing` when there is no `rex`
     /// program); `Unsupported` when the server listens on no Unix socket or a value cannot be given to `ssh`;
     /// `Timeout` and `Cancelled` while waiting.
-    // TEST:rex_tunnel[a_failed_login_is_classified, a_slow_login_times_out, a_cancel_stops_the_wait]
+    // TEST:rex_tunnel[a_failed_login_is_classified, a_slow_login_times_out, a_cancel_stops_the_wait, a_port_forward_opens_and_closes]
     pub fn open(target: &SshTarget, options: &TunnelOptions) -> Result<SshTunnel, Error> {
         let remote = match &options.remote {
             RemoteSocket::Path(path) => {
@@ -143,107 +235,29 @@ impl SshTunnel {
             }
             RemoteSocket::Discover => discover(target, options)?,
         };
-        let dir = make_private_dir(&options.socket_dir)?;
-        let local = dir.join("s");
-        // The forward's own syntax is `local:remote`, so a colon in the local path would split it in the wrong place.
-        if local.as_os_str().len() > MAX_SOCKET_PATH || local.to_string_lossy().contains(':') {
-            let _ = std::fs::remove_dir(&dir);
-            return Err(invalid(
-                "the folder for the local socket has a path that is too long or has a colon",
-            ));
+        #[cfg(unix)]
+        if !options.local_end.uses_port() {
+            return open_socket(target, options, remote);
         }
-        let extra: Vec<OsString> = [
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-o",
-            "StreamLocalBindUnlink=yes",
-            "-o",
-            // Mode 0600: the socket is for this user only.
-            "StreamLocalBindMask=0177",
-            "-L",
-        ]
-        .into_iter()
-        .map(OsString::from)
-        .chain(std::iter::once(OsString::from(format!(
-            "{}:{remote}",
-            local.display()
-        ))))
-        .collect();
-        let spawned = options
-            .ssh
-            .command(target, &extra, Some("cat"))
-            .and_then(|mut command| {
-                command
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .map_err(spawn_error)
-            });
-        let mut child = match spawned {
-            Ok(child) => child,
-            Err(error) => {
-                let _ = std::fs::remove_dir(&dir);
-                return Err(error);
-            }
-        };
-        let stderr = child.stderr.take();
-        let stdin = child.stdin.take();
-        // From here the tunnel owns the process and the folder: any early return drops it, which cleans up.
-        let tunnel = SshTunnel {
-            live: Mutex::new(Some(Live {
-                child,
-                _stdin: stdin,
-            })),
-            local,
-            dir,
-            remote,
-        };
-        let diagnostics = match stderr.map(|pipe| Diagnostics::drain(pipe, STDERR_CAP)) {
-            Some(Ok(diagnostics)) => diagnostics,
-            _ => {
-                return Err(Error::new(
-                    ErrorKind::Transport,
-                    "cannot read the output of ssh",
-                ));
-            }
-        };
-        let started = Instant::now();
-        loop {
-            if options
-                .cancel
-                .as_ref()
-                .is_some_and(CancelToken::is_cancelled)
-            {
-                return Err(Error::new(
-                    ErrorKind::Cancelled,
-                    "the connection was cancelled",
-                ));
-            }
-            // The exit is looked at before the socket: a process that has ended leaves no forward behind, whatever
-            // file it made on the way.
-            if let Some(status) = tunnel.exit_status() {
-                return Err(failure(
-                    &diagnostics.text(Duration::from_secs(1)),
-                    status.code(),
-                ));
-            }
-            if is_socket(&tunnel.local) {
-                return Ok(tunnel);
-            }
-            if started.elapsed() >= options.open_timeout {
-                return Err(
-                    Error::new(ErrorKind::Timeout, "ssh did not open the forward in time")
-                        .with_action(ActionRequired::Unreachable),
-                );
-            }
-            std::thread::sleep(POLL);
+        open_port(target, options, remote)
+    }
+
+    /// The path of the local socket, when the forward ends in one.
+    pub fn local_socket(&self) -> Option<&Path> {
+        match &self.local {
+            #[cfg(unix)]
+            Local::Socket { path, .. } => Some(path),
+            Local::Port(_) => None,
         }
     }
 
-    /// The path of the local socket.
-    pub fn local_socket(&self) -> &Path {
-        &self.local
+    /// The loopback address of the local port, when the forward ends in one.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        match &self.local {
+            #[cfg(unix)]
+            Local::Socket { .. } => None,
+            Local::Port(addr) => Some(*addr),
+        }
     }
 
     /// The socket on the other computer that this forward reaches.
@@ -260,8 +274,8 @@ impl SshTunnel {
         }
     }
 
-    /// Ends the forward: closes the remote `cat`'s input, stops `ssh`, and removes the socket and its folder. Does
-    /// nothing the second time.
+    /// Ends the forward: closes the remote `cat`'s input, stops `ssh`, and removes the socket and its folder (a
+    /// port needs no removal). Does nothing the second time.
     pub fn close(&self) {
         let taken = self.live.lock().unwrap().take();
         if let Some(Live { mut child, _stdin }) = taken {
@@ -269,13 +283,16 @@ impl SshTunnel {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let _ = std::fs::remove_file(&self.local);
-        let _ = std::fs::remove_dir(&self.dir);
+        #[cfg(unix)]
+        if let Local::Socket { path, dir } = &self.local {
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 
-    /// A dialer for the local socket, for [`RexConnection::open`]. It holds the tunnel, so the forward lives as long
+    /// A dialer for the local end, for [`RexConnection::open`]. It holds the tunnel, so the forward lives as long
     /// as the connection does; it refuses to dial once `ssh` has ended, so a dead forward is an error at once
-    /// instead of a connection to a socket nobody serves.
+    /// instead of a connection to a socket or port nobody serves.
     pub fn dialer(self: &Arc<Self>) -> Arc<dyn Dialer> {
         Arc::new(TunnelDialer(self.clone()))
     }
@@ -293,6 +310,228 @@ impl Drop for SshTunnel {
     }
 }
 
+/// Opens a forward that ends in a Unix socket.
+///
+/// # Parameters
+/// - `target`: the computer to log in to.
+/// - `options`: how `ssh` runs and how long to wait.
+/// - `remote`: the socket path on the other computer.
+///
+/// # Errors
+/// As [`SshTunnel::open`].
+#[cfg(unix)]
+fn open_socket(
+    target: &SshTarget,
+    options: &TunnelOptions,
+    remote: String,
+) -> Result<SshTunnel, Error> {
+    let dir = make_private_dir(&options.socket_dir)?;
+    let path = dir.join("s");
+    // The forward's own syntax is `local:remote`, so a colon in the local path would split it in the wrong place.
+    if path.as_os_str().len() > MAX_SOCKET_PATH || path.to_string_lossy().contains(':') {
+        let _ = std::fs::remove_dir(&dir);
+        return Err(invalid(
+            "the folder for the local socket has a path that is too long or has a colon",
+        ));
+    }
+    let extra: Vec<OsString> = [
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "StreamLocalBindUnlink=yes",
+        "-o",
+        // Mode 0600: the socket is for this user only.
+        "StreamLocalBindMask=0177",
+        "-L",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .chain(std::iter::once(OsString::from(format!(
+        "{}:{remote}",
+        path.display()
+    ))))
+    .collect();
+    // From here the tunnel owns the folder (it is removed when the value is dropped, whatever the way out).
+    let local = Local::Socket { path, dir };
+    match attempt(target, options, extra, local, remote)? {
+        Attempt::Open(tunnel) => Ok(tunnel),
+        Attempt::Ended { text, code } => Err(failure(&text, code)),
+    }
+}
+
+/// Opens a forward that ends in a port of the loopback address.
+///
+/// A free port is found by binding port 0 and letting it go, because `ssh` cannot report the port it picked itself.
+/// Another process may take the port in between; `ssh` then fails to listen (`ExitOnForwardFailure`) and the attempt
+/// is repeated with a new port.
+///
+/// # Parameters
+/// - `target`: the computer to log in to.
+/// - `options`: how `ssh` runs and how long to wait.
+/// - `remote`: the socket path on the other computer.
+///
+/// # Errors
+/// As [`SshTunnel::open`].
+// TEST:rex_tunnel[a_port_forward_opens_and_closes, a_taken_port_is_tried_again]
+fn open_port(
+    target: &SshTarget,
+    options: &TunnelOptions,
+    remote: String,
+) -> Result<SshTunnel, Error> {
+    for tries_left in (0..PORT_ATTEMPTS).rev() {
+        let addr = free_loopback_port()?;
+        let extra: Vec<OsString> = vec![
+            "-o".into(),
+            "ExitOnForwardFailure=yes".into(),
+            "-L".into(),
+            // `127.0.0.1` is written out: a bare port would follow `GatewayPorts` of the user's configuration.
+            format!("{addr}:{remote}").into(),
+        ];
+        match attempt(target, options, extra, Local::Port(addr), remote.clone())? {
+            Attempt::Open(tunnel) => return Ok(tunnel),
+            Attempt::Ended { text, .. } if tries_left > 0 && port_was_taken(&text) => {}
+            Attempt::Ended { text, code } => return Err(failure(&text, code)),
+        }
+    }
+    // The loop returns on its last turn; this only satisfies the compiler.
+    Err(Error::new(
+        ErrorKind::Transport,
+        "no free port for the forward",
+    ))
+}
+
+/// Starts `ssh` with the forward and waits until its local end answers or `ssh` ends.
+///
+/// # Parameters
+/// - `target`: the computer to log in to.
+/// - `options`: how `ssh` runs and how long to wait.
+/// - `extra`: the arguments that make the forward.
+/// - `local`: the local end those arguments make; the returned tunnel owns it.
+/// - `remote`: the socket path on the other computer.
+///
+/// # Errors
+/// `Timeout` and `Cancelled` while waiting, and what starting `ssh` gives. An `ssh` that ends is not an error here:
+/// it is [`Attempt::Ended`], so that the caller can look at its output.
+fn attempt(
+    target: &SshTarget,
+    options: &TunnelOptions,
+    extra: Vec<OsString>,
+    local: Local,
+    remote: String,
+) -> Result<Attempt, Error> {
+    // The tunnel is made first and holds no process yet: whatever way out follows, dropping it removes the socket
+    // folder the caller made.
+    let tunnel = SshTunnel {
+        live: Mutex::new(None),
+        local,
+        remote,
+    };
+    let mut child = options
+        .ssh
+        .command(target, &extra, Some("cat"))
+        .and_then(|mut command| {
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(spawn_error)
+        })?;
+    let stderr = child.stderr.take();
+    let stdin = child.stdin.take();
+    *tunnel.live.lock().unwrap() = Some(Live {
+        child,
+        _stdin: stdin,
+    });
+    let diagnostics = match stderr.map(|pipe| Diagnostics::drain(pipe, STDERR_CAP)) {
+        Some(Ok(diagnostics)) => diagnostics,
+        _ => {
+            return Err(Error::new(
+                ErrorKind::Transport,
+                "cannot read the output of ssh",
+            ));
+        }
+    };
+    let ended = |status: ExitStatus| -> Result<Attempt, Error> {
+        Ok(Attempt::Ended {
+            text: diagnostics.text(Duration::from_secs(1)),
+            code: status.code(),
+        })
+    };
+    let started = Instant::now();
+    loop {
+        if options
+            .cancel
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
+        {
+            return Err(Error::new(
+                ErrorKind::Cancelled,
+                "the connection was cancelled",
+            ));
+        }
+        // The exit is looked at before the local end: a process that has ended leaves no forward behind, whatever
+        // file it made on the way.
+        if let Some(status) = tunnel.exit_status() {
+            return ended(status);
+        }
+        if tunnel.local.is_open() {
+            // A socket that exists is `ssh`'s own: the folder is fresh and private.
+            if !matches!(tunnel.local, Local::Port(_)) {
+                return Ok(Attempt::Open(tunnel));
+            }
+            // A port that answers may be another process's, taken between the choice of the port and the start of
+            // `ssh`; `ssh` would then end within moments (it must listen, `ExitOnForwardFailure`). A short wait and
+            // a second look tell the two apart.
+            std::thread::sleep(POLL);
+            if let Some(status) = tunnel.exit_status() {
+                return ended(status);
+            }
+            if tunnel.local.is_open() {
+                return Ok(Attempt::Open(tunnel));
+            }
+        }
+        if started.elapsed() >= options.open_timeout {
+            return Err(
+                Error::new(ErrorKind::Timeout, "ssh did not open the forward in time")
+                    .with_action(ActionRequired::Unreachable),
+            );
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Finds a port of the loopback address that nothing listens on now.
+///
+/// # Errors
+/// `Transport` when no port can be bound.
+fn free_loopback_port() -> Result<SocketAddr, Error> {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .and_then(|listener| listener.local_addr())
+        .map_err(|e| {
+            Error::new(
+                ErrorKind::Transport,
+                format!("cannot find a free local port: {}", e.kind()),
+            )
+        })
+}
+
+/// Whether the error output of `ssh` says that it could not listen on the port it was given.
+///
+/// The texts are those of OpenSSH (`bind [127.0.0.1]:PORT: Address already in use`, `cannot listen to port`, `Could
+/// not request local forwarding`); Windows words the first one differently (a refused bind), which `bind [` covers.
+///
+/// # Parameters
+/// - `text`: what `ssh` wrote to its error output.
+// TEST:rex_tunnel[a_taken_port_is_tried_again, a_failed_login_on_a_port_is_not_tried_again], tunnel::tests[a_taken_port_is_recognised]
+fn port_was_taken(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.contains("address already in use")
+        || text.contains("bind [")
+        || text.contains("cannot listen to port")
+        || text.contains("could not request local forwarding")
+}
+
 /// Dials the local end of a forward.
 struct TunnelDialer(Arc<SshTunnel>);
 
@@ -304,7 +543,11 @@ impl Dialer for TunnelDialer {
                 "the ssh forward has ended",
             ));
         }
-        Ok(Box::new(UnixTransport::connect(self.0.local.clone())))
+        Ok(match &self.0.local {
+            #[cfg(unix)]
+            Local::Socket { path, .. } => Box::new(UnixTransport::connect(path.clone())),
+            Local::Port(addr) => Box::new(TcpTransport::connect(*addr)),
+        })
     }
 }
 
@@ -514,7 +757,9 @@ fn valid_remote_path(path: &str) -> Option<String> {
 ///
 /// # Errors
 /// `Transport` when no folder could be made.
+#[cfg(unix)]
 fn make_private_dir(base: &Path) -> Result<PathBuf, Error> {
+    use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
     for _ in 0..100 {
         let dir = base.join(format!(
@@ -540,6 +785,7 @@ fn make_private_dir(base: &Path) -> Result<PathBuf, Error> {
 }
 
 /// Whether `path` is a socket (not following a link).
+#[cfg(unix)]
 fn is_socket(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
 }
@@ -691,6 +937,29 @@ mod tests {
                 ErrorKind::Protocol,
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn a_taken_port_is_recognised() {
+        // What OpenSSH prints when it cannot listen, alone and together, and the Windows wording.
+        for text in [
+            "bind [127.0.0.1]:50000: Address already in use",
+            "channel_setup_fwd_listener_tcpip: cannot listen to port: 50000",
+            "Could not request local forwarding.",
+            "bind [127.0.0.1]:50000: Permission denied",
+            "BIND [127.0.0.1]:50000: ADDRESS ALREADY IN USE",
+        ] {
+            assert!(port_was_taken(text), "{text}");
+        }
+        // A refusal to log in, an unreachable computer and a changed host key are final.
+        for text in [
+            "alice@box.example: Permission denied (publickey).",
+            "ssh: connect to host box.example port 22: Connection refused",
+            "Host key verification failed.",
+            "",
+        ] {
+            assert!(!port_was_taken(text), "{text}");
         }
     }
 

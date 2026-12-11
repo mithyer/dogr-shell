@@ -18,7 +18,7 @@ mod rexcommon;
 
 use std::time::{Duration, Instant};
 
-use dogr_shell::rex::{RemoteSocket, open_over_ssh};
+use dogr_shell::rex::{LocalEnd, RemoteSocket, open_over_ssh};
 use dogr_shell::{ActionRequired, ErrorKind, Input, ResizeOutcome, StreamItem};
 use rexcommon::isolated::{IsolatedRex, RemoteEnv};
 use rexcommon::live::{Reader, STEP, create_session, pane_of, watch_of, world_until};
@@ -27,19 +27,37 @@ use rexcommon::sshd::ScratchSshd;
 /// What a stop of the scratch pieces must report: nothing left behind.
 const NOTHING: Vec<u32> = Vec::new();
 
-/// The whole world through a forward: a session, a watch, a shell that runs what is typed and a resize, all over the
-/// tunnel; then the tunnel ends and nothing is left.
+/// The whole world through a forward that ends in a Unix socket: a session, a watch, a shell that runs what is typed
+/// and a resize, all over the tunnel; then the tunnel ends and nothing is left.
 // TEST:rex_ssh_live[the_world_through_a_forward]
 #[test]
 #[ignore = "needs a Rex server program: set DOGR_SHELL_REX"]
 fn the_world_through_a_forward() {
+    world_through_a_forward(LocalEnd::Auto);
+}
+
+/// The same through a forward that ends in a port of `127.0.0.1`, which is what Windows uses (no Unix sockets there).
+/// Run here with the real `ssh` and `sshd` of this system; the Windows `ssh` itself is not covered by it.
+// TEST:rex_ssh_live[the_world_through_a_port_forward]
+#[test]
+#[ignore = "needs a Rex server program: set DOGR_SHELL_REX"]
+fn the_world_through_a_port_forward() {
+    world_through_a_forward(LocalEnd::Tcp);
+}
+
+/// The body of the two tests above.
+///
+/// # Parameters
+/// - `end`: what the forward ends in on this computer.
+fn world_through_a_forward(end: LocalEnd) {
     let mut rex = IsolatedRex::start();
     let mut sshd = ScratchSshd::start(&rex.remote_env());
     {
-        let opts = sshd.tunnel_options(
+        let mut opts = sshd.tunnel_options(
             RemoteSocket::Path(rex.socket.to_string_lossy().into_owned()),
             sshd.ssh_options(),
         );
+        opts.local_end = end;
         let over =
             open_over_ssh(&sshd.target(), opts, Default::default()).expect("open Rex over ssh");
         assert!(over.tunnel.is_up());
@@ -76,9 +94,30 @@ fn the_world_through_a_forward() {
 
         drop(reader);
         drop(watch);
-        let socket = over.tunnel.local_socket().to_owned();
+        let socket = over.tunnel.local_socket().map(std::path::Path::to_owned);
+        let port = over.tunnel.local_addr();
+        assert_eq!(
+            (socket.is_some(), port.is_some()),
+            (end != LocalEnd::Tcp, end == LocalEnd::Tcp),
+            "the forward ends where it was asked to"
+        );
         over.close();
-        assert!(!socket.exists(), "the local socket is removed");
+        if let Some(socket) = socket {
+            assert!(!socket.exists(), "the local socket is removed");
+        }
+        if let Some(port) = port {
+            // The listener went with `ssh`: nothing answers on the port any more.
+            let end = Instant::now() + Duration::from_secs(5);
+            while std::net::TcpStream::connect_timeout(&port, Duration::from_millis(200)).is_ok()
+                && Instant::now() < end
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(
+                std::net::TcpStream::connect_timeout(&port, Duration::from_millis(200)).is_err(),
+                "the local port still answers"
+            );
+        }
     }
     assert_eq!(sshd.tunnel_folders(), Vec::<String>::new());
     assert_eq!(sshd.shutdown(), NOTHING, "sshd processes left behind");

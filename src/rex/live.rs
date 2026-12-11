@@ -1,6 +1,5 @@
 //! A Rex connection as a [`Live`]: the six calls both backends share, made on one [`RexConnection`].
 
-#[cfg(unix)]
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -14,7 +13,6 @@ use crate::stream::AttachOptions;
 use crate::watch::WorldWatch;
 
 use super::control::RexConnection;
-#[cfg(unix)]
 use super::tunnel::{OverSsh, SshTunnel};
 use super::watch::{Watch, WatchConfig};
 
@@ -31,7 +29,6 @@ pub struct RexLive {
     /// The name of the server's machine in the world.
     machine_name: String,
     /// The forward the connection runs over, when it is one.
-    #[cfg(unix)]
     tunnel: Option<Arc<SshTunnel>>,
     /// How the connection was reached.
     route: Route,
@@ -48,7 +45,6 @@ impl RexLive {
             connection,
             id,
             machine_name: "rex".to_owned(),
-            #[cfg(unix)]
             tunnel: None,
             route: Route::UNIX_SOCKET,
         }
@@ -59,7 +55,6 @@ impl RexLive {
     /// # Parameters
     /// - `over`: what [`super::open_over_ssh`] returned.
     /// - `id`: the id the connection's worlds carry.
-    #[cfg(unix)]
     pub fn over_ssh(over: OverSsh, id: ConnectionId) -> RexLive {
         RexLive {
             connection: over.connection,
@@ -226,7 +221,6 @@ impl Live for RexLive {
 
     fn close(&self) {
         self.connection.close();
-        #[cfg(unix)]
         if let Some(tunnel) = &self.tunnel {
             tunnel.close();
         }
