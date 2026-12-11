@@ -858,3 +858,85 @@ fn the_endpoint_rules_find_the_scratch_core() {
     assert!(!other.exists(), "{other:?}");
     assert_ne!(other, socket);
 }
+
+/// An environment given at the start is added to the core's own (design D52, D55): the variables named arrive as given,
+/// and the ones not named stay what the core has, so a start can put a folder first in `PATH` without losing the rest.
+///
+/// What the desktop relies on: it passes `TERM` and, for a terminal on this computer, a `PATH` with the folder of its
+/// `dgr` link in front, and a program must still see the core's `XDG_*` folders and `HOME`.
+// TEST:herdr_live[an_environment_given_at_start_is_added_to_the_cores_own]
+#[test]
+#[ignore = "starts an isolated herdr-core session; set DOGR_SHELL_HC"]
+fn an_environment_given_at_start_is_added_to_the_cores_own() {
+    let core = IsolatedCore::start();
+    let connection = core.connect();
+    let watch = watch_of(&core, &connection);
+    let machine = local_machine(&watch.world());
+    // The core's own state folder, as it was started with.
+    let state = core
+        .env
+        .iter()
+        .find(|(k, _)| k == "XDG_STATE_HOME")
+        .map(|(_, v)| v.to_string_lossy().into_owned())
+        .expect("the scratch core has a state folder");
+    let mut options = RunOptions::shell(machine);
+    options.argv = shell_argv();
+    options.size = Some(Size {
+        cols: 120,
+        rows: 30,
+    });
+    options.env = BTreeMap::from([
+        ("DOGR_ENV_PROBE".to_owned(), "given-7".to_owned()),
+        (
+            "PATH".to_owned(),
+            "/tmp/dogr-first:/usr/bin:/bin".to_owned(),
+        ),
+    ]);
+    let pane = connection
+        .run(&options, CallOptions::default())
+        .expect("terminal.run with an environment");
+    let attachment = connection
+        .attach(
+            &pane,
+            Size {
+                cols: 120,
+                rows: 30,
+            },
+            &desktop_options(),
+            CallOptions::default(),
+        )
+        .expect("terminal.attach");
+    let mut reader = Reader {
+        attachment,
+        output: Vec::new(),
+        ended: None,
+    };
+    let handle = reader.attachment.handle().clone();
+    reader.until(|out| !out.is_empty(), "the first paint");
+    // `printf` with `%s` makes the typed line differ from its own output, so only the values can match.
+    handle
+        .send(Input::Bytes(
+            b"printf 'A=%s;B=%s;C=%s;\\n' \"$DOGR_ENV_PROBE\" \"$XDG_STATE_HOME\" \"$PATH\"\r"
+                .to_vec(),
+        ))
+        .expect("type the command");
+    // A given variable arrives as given, and the PATH is the given one, not the core's.
+    reader.until(
+        |out| contains(out, "A=given-7;"),
+        "the variable the start named",
+    );
+    reader.until(
+        |out| contains(out, &format!("B={state};")),
+        "the core's own XDG_STATE_HOME, which the start did not name",
+    );
+    reader.until(
+        |out| contains(out, "C=/tmp/dogr-first:/usr/bin:/bin;"),
+        "the PATH the start gave",
+    );
+    connection
+        .kill(&pane, CallOptions::default())
+        .expect("terminal.kill");
+    drop(watch);
+    connection.close();
+    assert!(core.shutdown().is_empty(), "nothing had to be killed");
+}
