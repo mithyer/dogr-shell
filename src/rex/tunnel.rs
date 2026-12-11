@@ -434,10 +434,13 @@ pub(crate) fn parse_status(text: &str) -> Result<String, Error> {
             "`rex server status --json` on that computer did not print JSON (is its Rex too old?)",
         )
     })?;
+    // The endpoint is a URL: Rex writes a space as `%20` (`Application%20Support` on macOS), so it is decoded before
+    // it is used as a path. A text that does not decode falls through to the listeners, whose addresses are plain paths.
     let from_endpoint = status["endpoint"]
         .as_str()
         .and_then(|endpoint| endpoint.strip_prefix("unix://"))
-        .and_then(valid_remote_path);
+        .and_then(percent_decode)
+        .and_then(|path| valid_remote_path(&path));
     let listeners = status["listeners"].as_array().into_iter().flatten();
     let unix = |listener: &&Value| listener["transport"] == "unix";
     let first_address = |listener: &Value| {
@@ -458,6 +461,33 @@ pub(crate) fn parse_status(text: &str) -> Result<String, Error> {
         )
         .with_action(ActionRequired::Incompatible)
     })
+}
+
+/// Turns the percent escapes of a URL path back into the characters they stand for (`%20` is a space).
+///
+/// # Parameters
+/// - `text`: the path part of a `unix://` endpoint.
+///
+/// # Returns
+/// The decoded text, or `None` when an escape is cut short or not hexadecimal, or the bytes are not UTF-8.
+// TEST:rex_tunnel[the_status_names_the_socket, an_endpoint_with_escapes_is_decoded]
+pub(crate) fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            // Two hexadecimal digits must follow; anything else is a broken escape, not a literal percent sign.
+            let digits = bytes.get(i + 1..i + 3)?;
+            let hex = std::str::from_utf8(digits).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Checks a path on the other computer and returns it back when it can be given to the forward.
@@ -612,6 +642,32 @@ mod tests {
         // No primary one: the first Unix listener.
         let unlisted = r#"{"listeners": [{"transport": "unix", "addresses": ["/tmp/only.sock"]}]}"#;
         assert_eq!(parse_status(unlisted).unwrap(), "/tmp/only.sock");
+    }
+
+    #[test]
+    fn an_endpoint_with_escapes_is_decoded() {
+        // What Rex 1.0.1 printed on macOS (2026-12-11): the endpoint is encoded, the listener address is plain.
+        let mac = r#"{"endpoint": "unix:///Users/a/Library/Application%20Support/rex/server.sock",
+            "listeners": [{"transport": "unix", "primary": true,
+            "addresses": ["/Users/a/Library/Application Support/rex/server.sock"]}]}"#;
+        assert_eq!(
+            parse_status(mac).unwrap(),
+            "/Users/a/Library/Application Support/rex/server.sock"
+        );
+        // Without listeners the endpoint alone still gives the plain path.
+        let alone = r#"{"endpoint": "unix:///a%20b/s%25x.sock"}"#;
+        assert_eq!(parse_status(alone).unwrap(), "/a b/s%x.sock");
+        // A broken escape is not guessed at: the endpoint is skipped and the listeners decide.
+        let broken = r#"{"endpoint": "unix:///a%2/s.sock", "listeners": [{"transport": "unix", "addresses": ["/tmp/l.sock"]}]}"#;
+        assert_eq!(parse_status(broken).unwrap(), "/tmp/l.sock");
+        let broken_alone = r#"{"endpoint": "unix:///a%zz/s.sock"}"#;
+        assert!(parse_status(broken_alone).is_err());
+        // An escape may not smuggle in the forward's separator or a control character.
+        assert!(parse_status(r#"{"endpoint": "unix:///a%3Ab.sock"}"#).is_err());
+        assert!(parse_status(r#"{"endpoint": "unix:///a%0Ab.sock"}"#).is_err());
+        assert_eq!(percent_decode("/plain").unwrap(), "/plain");
+        assert!(percent_decode("/%").is_none());
+        assert!(percent_decode("/%ff").is_none());
     }
 
     #[test]

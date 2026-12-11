@@ -63,6 +63,20 @@ fn the_status_names_the_local_socket() {
 }
 
 #[test]
+fn a_socket_path_with_a_space_comes_back_plain() {
+    // What the real Rex 1.0.1 printed on macOS (2026-12-11): the endpoint is a URL with `%20`, the listener is plain.
+    // Handing the encoded text on made every connection fail with "entity not found".
+    let scratch = Scratch::new();
+    let status = r#"{"endpoint": "unix:///tmp/dst%20fake/Application%20Support/rex/server.sock", "listeners": [{"transport": "unix", "addresses": ["/tmp/dst fake/Application Support/rex/server.sock"], "primary": true}]}"#;
+    let rex = scratch.script("rex", &format!("cat <<'EOF'\n{status}\nEOF"), 0o755);
+    let socket = local_socket(&rex, TIME, None).unwrap();
+    assert_eq!(
+        socket,
+        PathBuf::from("/tmp/dst fake/Application Support/rex/server.sock")
+    );
+}
+
+#[test]
 fn no_server_running_is_not_found() {
     let scratch = Scratch::new();
     let rex = scratch.script(
