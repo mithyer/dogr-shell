@@ -32,10 +32,11 @@ Where a backend has no counterpart, a command ends with exit status 3 and sends 
 
 ## Used by
 
-**[Dogr Desktop](https://dogr.dev/desktop)** is a native desktop app (macOS first) for terminals and coding agents,
-on this computer and on machines reached over SSH. It is built on this library: when you add a machine you choose
-herdr-core or Rex, and every screen above is the same for both. Its source is not public yet; it is planned to be
-opened later.
+**[Dogr Desktop](https://dogr.dev/desktop)** is a native desktop app (macOS, Windows and Linux) for terminals and
+coding agents, on this computer and on machines reached over SSH. It is built on this
+library: when you add a machine you choose herdr-core or Rex, and every screen above is the same for both. Its source
+is open (Apache-2.0): [mithyer/dogr-desktop](https://github.com/mithyer/dogr-desktop) holds this library as the
+`dogr-shell/` submodule, so it is also the largest example of using it.
 
 ## Scope
 

@@ -150,7 +150,7 @@ dogr-shell/
   `[workspace]` section (the crate must still build when nested in another workspace) and gains `members`.
 - Backends sit behind cargo features `herdr` and `rex`, both on by default. The command-line crate enables both. Features
   decide which adapters exist; what a running server can do is discovered at run time (section 4.2).
-- The library must not depend on the private Dogr Desktop repository or on a UI toolkit. Things the desktop
+- The library must not depend on the Dogr Desktop repository or on a UI toolkit. Things the desktop
   customizes (for example how a child process is spawned on each OS) are injected through a small `Spawner`
   trait with a plain `std::process::Command` default.
 - Why not a long-running daemon: an extra IPC hop would pollute the measurements and defeat the point of G2.
