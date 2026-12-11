@@ -1453,6 +1453,34 @@ it does not refuse the request. No request was sent to a real current backend: s
 risk implied by the fallback, not an action performed by these tests. To roll back the fix, revert its commit (the
 twelve tests then fail again); no machine or backend state needs restoring.
 
+### 11.4 Third-round preflight and CLI regressions (2026-12-11)
+
+**Status: unfixed (2026-12-11).** The starting commit is `fa6c1b5`, where all 584 existing tests pass (including all 23
+first- and second-round cases in `cli/tests/cli_preflight.rs`) and 58 live tests are ignored. This round adds 26
+ordinary, failing regression tests (25 black-box cases in `cli/tests/cli_preflight.rs` and 1 unit test in
+`cli/src/term.rs`), with no production changes yet.
+
+| Requirement | New tests | Verified behavior at `fa6c1b5` |
+|---|---:|---|
+| `--herdr` and bare `--rex` discovery must not hide local argument errors (D30, D51). | 2 | `run_shell` calls `named_source()` before `check_arguments()` (and `check_edit_pairs` lives later in `run_terminal`), so `--herdr=absent` and bare `--rex` exit 1 (`NotFound`) instead of diagnosing invalid `--timeout`, `--size`, `--env` or mismatched `--old`/`--new`. |
+| Unusable sources (`--stub`, `--fixture`, no backend, unknown `-c`) must be rejected before reading stdin or local files (D30, D50, D51). | 3 | With an open empty pipe, `exec --stdin` hangs on `--stub`, `--fixture`, no backend and `-c ghost`; `--stub` with `put --file` or `file write --from` reports `cannot read` instead of rejecting sample data. |
+| `doc set` cannot write `null` via `--value` or `--stdin` (D39). | 2 | Both reach the missing socket and exit 1 because `document_value` checks only JSON syntax. |
+| `file write`, `file edit` and `file read` must validate paths, `--cwd` and empty `--old` before reading input or connecting (D34, D41, D42). | 4 | `file write` hangs on open stdin for relative/empty paths or empty `--cwd`, and tries to open `--from` before rejecting a relative path; `file edit` and `file read ""` exit 1 at the missing socket. |
+| `put --name` cannot contain a folder separator `/` (D40). | 2 | `put --stdin --name dir/file.txt` hangs waiting for stdin; `put --file <missing> --name ../x` reports `cannot read` instead of rejecting the folder separator. |
+| Empty `--on`, invalid `machine add` combinations and empty machine selectors/new names are locally invalid (D36–D39, D42). | 3 | `--on ""` hangs on open stdin for `exec`, `file write` and `doc set`; empty or mixed `machine add` fields and empty `machine rm/connect/rename` arguments exit 1 at the missing socket. |
+| Empty or whitespace-containing terminal addresses are invalid on every backend (D30). | 2 | `put "" --stdin` hangs on open stdin; `get ""` and `wait "has space"` exit 1 at the missing socket. |
+| `watch --count 0` must print zero worlds on `--stub` and `--fixture` as it does on live watches. | 1 | `Opened::Data(_)` ignores `count` and prints one world JSON line. |
+| `dgr use` must validate its arguments before reading a broken `connections.json`, and reject `--ssh-config`/`--ssh-identity` when not saving an `ssh://` Rex address. | 2 | Invalid `use` flags exit 1 on a truncated `connections.json`; `--list --ssh-config` and `lab --herdr --ssh-config` exit 0 (the latter persisting `ssh_config` on a herdr connection). |
+| `dgr bench run` must check `--samples`, `--panes`, `--probe-path`, `--allow-attach`, `--backend` conflicts and `--transport ssh` before probing `--herdr` or connecting. | 2 | Invalid plan options reach the missing socket (exit 1), and invalid target flags with `--herdr=absent` fail at socket discovery (exit 1). |
+| `dgr scratch start` must validate `--use` names before requiring a config dir, and reject the other backend's program flag. | 2 | Bad `--use` with unset `HOME`/`XDG_CONFIG_HOME`/`DGR_CONFIG_DIR` exits 1 (`no place for the saved files`); `--rex-program` on `herdr` and `--hc` on `rex` are ignored instead of refused with status 2. |
+| A damaged `made.json` must not break read-only commands (`ls`) or `--force` commands (`kill --force`). | 1 | `term::run` unconditionally calls `Made::load(dir)?`, failing read-only and forced commands with a `Protocol` error. |
+
+**Isolation and cleanup.** Every black-box case isolates `DGR_CONFIG_DIR`, `HOME` and `XDG_*`, removes `DGR_BACKEND`,
+`HC_SOCKET`, `HC_SESSION`, `DOGR_SHELL_HC` and `DOGR_SHELL_REX` (and sets an empty `PATH` for the bare `--rex` case),
+and deletes its folder on drop. Open-pipe tests kill and reap only their own child after three seconds. The unit test
+uses an in-memory `FakeTerminals` and removes its temporary folder before asserting. No backend, SSH connection or
+agent is started, and no ignored live test is enabled.
+
 ## 12. Benchmarks
 
 ### 12.1 The probe program

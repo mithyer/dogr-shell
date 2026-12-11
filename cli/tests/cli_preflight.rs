@@ -1,8 +1,8 @@
 //! Black-box regression cases for checks that must precede backend connections or reads of local input.
 //!
-//! These are ordinary tests, not ignored tests or assertions of today's wrong behavior. Design sections 11.2 and
-//! 11.3 record the first round and its follow-up. Each case has private configuration and missing sockets or
-//! conflicting source flags; no running backend is used.
+//! These are ordinary tests, not ignored tests or assertions of today's wrong behavior. Design sections 11.2, 11.3
+//! and 11.4 record each round. Each case has private configuration, isolated home and XDG folders, and missing sockets
+//! or conflicting source flags; no running backend is used.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -28,17 +28,26 @@ impl Case {
         Self { dir }
     }
 
-    /// Builds a child process with only this case's connection configuration.
+    /// Builds a child process with only this case's connection configuration and isolated home/XDG folders.
     ///
     /// * `args` - the complete command line, including `shell` when it is needed.
     ///
-    /// Returns the unstarted process; no shell or user's terminal is involved.
+    /// Returns the unstarted process; no shell or user's terminal is involved, and discovery variables cannot reach an
+    /// owner's running herdr-core or Rex instance.
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_dgr"));
         command
             .args(args)
             .env("DGR_CONFIG_DIR", &self.dir)
-            .env_remove("DGR_BACKEND");
+            .env("HOME", self.dir.join("home"))
+            .env("XDG_CONFIG_HOME", self.dir.join("xdg-config"))
+            .env("XDG_STATE_HOME", self.dir.join("xdg-state"))
+            .env("XDG_RUNTIME_DIR", self.dir.join("xdg-runtime"))
+            .env_remove("DGR_BACKEND")
+            .env_remove("HC_SOCKET")
+            .env_remove("HC_SESSION")
+            .env_remove("DOGR_SHELL_HC")
+            .env_remove("DOGR_SHELL_REX");
         command
     }
 
@@ -126,6 +135,20 @@ impl Case {
         );
         output
     }
+
+    /// Runs an offline `dgr shell --rex=<missing>` command while its input pipe stays open and empty.
+    ///
+    /// * `args` - the words after `dgr shell --rex=...`.
+    ///
+    /// Returns the captured refusal, failing if the command waits for stdin.
+    fn offline_with_open_stdin(&self, args: &[&str]) -> Output {
+        let address = format!("--rex={}", self.dir.join("missing.sock").display());
+        let mut full = Vec::with_capacity(args.len() + 2);
+        full.push("shell");
+        full.push(&address);
+        full.extend_from_slice(args);
+        self.with_open_stdin(&full)
+    }
 }
 
 impl Drop for Case {
@@ -133,6 +156,21 @@ impl Drop for Case {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Checks a user-input refusal against any of several expected diagnostic fragments, ensuring a local refusal
+/// rather than a connection or file-open error.
+///
+/// * `output` - the captured command result.
+/// * `reasons` - at least one fragment must appear in standard error.
+fn assert_refused_any(output: &Output, reasons: &[&str]) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
+    assert!(output.stdout.is_empty(), "no envelope before a connection");
+    assert!(
+        reasons.iter().any(|reason| stderr.contains(reason)),
+        "expected one of {reasons:?}; stderr: {stderr}"
+    );
 }
 
 /// Checks a user-input refusal, including its reason: status 2 alone can hide a missing backend or another error.
@@ -483,4 +521,553 @@ fn an_empty_connection_name_does_not_fall_back_to_current() {
         stderr.contains("-c") || stderr.contains("--conn") || stderr.contains("name"),
         "the diagnostic must identify the empty connection choice; stderr: {stderr}"
     );
+}
+
+/// Session discovery for `--herdr` must not hide local argument errors behind a missing-core failure (D30, D51).
+// TEST:cli_preflight[herdr_discovery_does_not_hide_invalid_arguments]
+#[test]
+fn herdr_discovery_does_not_hide_invalid_arguments() {
+    let case = Case::new("herdr-invalid-args");
+    for (args, reason) in [
+        (
+            &["shell", "--herdr=absent", "wait", "t1", "--timeout=0"][..],
+            "--timeout",
+        ),
+        (
+            &["shell", "--herdr=absent", "run", "--size", "0x24"][..],
+            "COLUMNSxROWS",
+        ),
+        (
+            &[
+                "shell",
+                "--herdr=absent",
+                "file",
+                "edit",
+                "/tmp/a",
+                "--old",
+                "a",
+                "--old",
+                "b",
+                "--new",
+                "c",
+            ][..],
+            "--old",
+        ),
+    ] {
+        let output = case.command(args).output().unwrap();
+        assert_refused(&output, reason);
+    }
+}
+
+/// A bare `--rex` flag must not look up or spawn `rex` before local argument checks run (D30, D51).
+// TEST:cli_preflight[bare_rex_discovery_does_not_hide_invalid_arguments]
+#[test]
+fn bare_rex_discovery_does_not_hide_invalid_arguments() {
+    let case = Case::new("bare-rex-invalid-args");
+    let empty_bin = case.dir.join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    let output = case
+        .command(&["shell", "--rex", "exec", "--env", "NO_EQUALS", "--", "true"])
+        .env("PATH", &empty_bin)
+        .output()
+        .unwrap();
+    assert_refused(&output, "--env");
+}
+
+/// Sample sources (`--stub` and `--fixture`) have no terminals, so terminal commands must reject them before waiting
+/// for standard input or opening local source files (D30, D50).
+// TEST:cli_preflight[sample_sources_are_rejected_before_reading_stdin_or_files]
+#[test]
+fn sample_sources_are_rejected_before_reading_stdin_or_files() {
+    let case = Case::new("sample-source-preflight");
+    let missing_json = case.dir.join("missing.json");
+    let missing_bin = case.dir.join("missing.bin");
+
+    let stub_stdin =
+        case.with_open_stdin(&["shell", "--stub", "rex", "exec", "--stdin", "--", "true"]);
+    assert_refused(&stub_stdin, "no terminals");
+
+    let fixture_stdin = case.with_open_stdin(&[
+        "shell",
+        "--fixture",
+        missing_json.to_str().unwrap(),
+        "exec",
+        "--stdin",
+        "--",
+        "true",
+    ]);
+    assert_refused(&fixture_stdin, "no terminals");
+
+    let stub_put = case
+        .command(&[
+            "shell",
+            "--stub",
+            "rex",
+            "put",
+            "s/b",
+            "--file",
+            missing_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_refused(&stub_put, "no terminals");
+
+    let stub_write = case
+        .command(&[
+            "shell",
+            "--stub",
+            "rex",
+            "file",
+            "write",
+            "/tmp/x",
+            "--from",
+            missing_bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_refused(&stub_write, "no terminals");
+}
+
+/// A terminal command with no configured backend must report that before waiting on a piped producer (D30, D50).
+// TEST:cli_preflight[missing_backend_is_rejected_before_reading_stdin]
+#[test]
+fn missing_backend_is_rejected_before_reading_stdin() {
+    let case = Case::new("no-backend-stdin");
+    let output = case.with_open_stdin(&["shell", "exec", "--stdin", "--", "true"]);
+    assert_refused(&output, "no backend chosen");
+}
+
+/// Naming a saved connection that does not exist must fail before waiting on standard input (D30, D51).
+// TEST:cli_preflight[unknown_saved_connection_is_rejected_before_reading_stdin]
+#[test]
+fn unknown_saved_connection_is_rejected_before_reading_stdin() {
+    let case = Case::new("unknown-conn-stdin");
+    let output = case.with_open_stdin(&["shell", "-c", "ghost", "exec", "--stdin", "--", "true"]);
+    assert_refused(&output, "no saved connection");
+}
+
+/// A `null` document value would delete the document and is refused by the library without needing a backend (D39).
+// TEST:cli_preflight[null_document_value_is_rejected_before_connecting]
+#[test]
+fn null_document_value_is_rejected_before_connecting() {
+    let case = Case::new("doc-null-value");
+    let output = case.offline(&["doc", "set", "notes", "--version", "0", "--value", "null"]);
+    assert_refused(&output, "null");
+}
+
+/// A piped `null` document is equally invalid once EOF arrives and must be rejected before connecting (D39).
+// TEST:cli_preflight[null_piped_document_is_rejected_before_connecting]
+#[test]
+fn null_piped_document_is_rejected_before_connecting() {
+    let case = Case::new("doc-null-stdin");
+    let output = case.offline_with_input(
+        &["doc", "set", "notes", "--version", "0", "--stdin"],
+        b"null",
+    );
+    assert_refused(&output, "null");
+}
+
+/// `file write` must reject a relative path without `--cwd`, an empty path or an empty `--cwd` before waiting for
+/// standard input (D41, D42).
+// TEST:cli_preflight[invalid_file_write_paths_are_rejected_before_reading_stdin]
+#[test]
+fn invalid_file_write_paths_are_rejected_before_reading_stdin() {
+    let case = Case::new("file-write-path-stdin");
+    let relative = case.offline_with_open_stdin(&["file", "write", "rel.txt", "--stdin"]);
+    assert_refused_any(&relative, &["absolute", "--cwd"]);
+
+    let empty_path = case.offline_with_open_stdin(&["file", "write", "", "--stdin"]);
+    assert_refused(&empty_path, "path");
+
+    let empty_cwd =
+        case.offline_with_open_stdin(&["file", "write", "rel.txt", "--cwd", "", "--stdin"]);
+    assert_refused_any(&empty_cwd, &["empty", "--cwd"]);
+}
+
+/// A relative `file write` without `--cwd` is locally invalid and must be refused before opening `--from` (D42).
+// TEST:cli_preflight[relative_file_write_is_rejected_before_opening_source_file]
+#[test]
+fn relative_file_write_is_rejected_before_opening_source_file() {
+    let case = Case::new("file-write-rel-from");
+    let missing = case.dir.join("missing.bin");
+    let output = case.offline(&[
+        "file",
+        "write",
+        "rel.txt",
+        "--from",
+        missing.to_str().unwrap(),
+    ]);
+    assert_refused_any(&output, &["absolute", "--cwd"]);
+}
+
+/// `file edit` must reject a relative path without `--cwd`, an empty `--cwd` and an empty `--old` before connecting
+/// (D41).
+// TEST:cli_preflight[invalid_file_edit_paths_and_empty_old_are_rejected_before_connecting]
+#[test]
+fn invalid_file_edit_paths_and_empty_old_are_rejected_before_connecting() {
+    let case = Case::new("file-edit-local");
+    let relative = case.offline(&["file", "edit", "rel.txt", "--old", "a", "--new", "b"]);
+    assert_refused_any(&relative, &["absolute", "--cwd"]);
+
+    let empty_cwd = case.offline(&[
+        "file", "edit", "/tmp/a", "--cwd", "", "--old", "a", "--new", "b",
+    ]);
+    assert_refused_any(&empty_cwd, &["empty", "--cwd"]);
+
+    let empty_old = case.offline(&["file", "edit", "/tmp/a", "--old", "", "--new", "b"]);
+    assert_refused_any(&empty_old, &["empty", "old"]);
+}
+
+/// Reading a file with an empty path is invalid before any backend connection is attempted (D34).
+// TEST:cli_preflight[empty_file_read_path_is_rejected_before_connecting]
+#[test]
+fn empty_file_read_path_is_rejected_before_connecting() {
+    let case = Case::new("file-read-empty");
+    let output = case.offline(&["file", "read", ""]);
+    assert_refused(&output, "path");
+}
+
+/// A `put --name` carrying a directory separator is invalid without reading standard input (D40).
+// TEST:cli_preflight[put_name_with_folder_separator_is_rejected_before_reading_stdin]
+#[test]
+fn put_name_with_folder_separator_is_rejected_before_reading_stdin() {
+    let case = Case::new("put-name-slash-stdin");
+    let output = case.offline_with_open_stdin(&["put", "s/b", "--stdin", "--name", "dir/file.txt"]);
+    assert_refused(&output, "without a folder");
+}
+
+/// A `put --name` carrying a directory separator must be refused before opening `--file` (D40).
+// TEST:cli_preflight[put_name_with_folder_separator_is_rejected_before_opening_file]
+#[test]
+fn put_name_with_folder_separator_is_rejected_before_opening_file() {
+    let case = Case::new("put-name-slash-file");
+    let missing = case.dir.join("missing.bin");
+    let output = case.offline(&[
+        "put",
+        "s/b",
+        "--file",
+        missing.to_str().unwrap(),
+        "--name",
+        "../x",
+    ]);
+    assert_refused(&output, "without a folder");
+}
+
+/// An empty `--on` selector is always invalid and must be rejected before waiting for standard input (D38, D39, D42).
+// TEST:cli_preflight[empty_on_machine_is_rejected_before_reading_stdin]
+#[test]
+fn empty_on_machine_is_rejected_before_reading_stdin() {
+    let case = Case::new("empty-on-stdin");
+    for args in [
+        &["exec", "--on", "", "--stdin", "--", "true"][..],
+        &["file", "write", "/tmp/x", "--on", "", "--stdin"][..],
+        &[
+            "doc",
+            "set",
+            "notes",
+            "--version",
+            "0",
+            "--on",
+            "",
+            "--stdin",
+        ][..],
+    ] {
+        let output = case.offline_with_open_stdin(args);
+        assert_refused_any(&output, &["machine", "--on", "empty"]);
+    }
+}
+
+/// Empty machine fields, missing connection methods and mixed backend options are locally invalid on `machine add`
+/// (D36).
+// TEST:cli_preflight[invalid_machine_add_arguments_are_rejected_before_connecting]
+#[test]
+fn invalid_machine_add_arguments_are_rejected_before_connecting() {
+    let case = Case::new("machine-add-local");
+    let empty_name = case.offline(&["machine", "add", "", "--ssh", "me@box"]);
+    assert_refused(&empty_name, "empty");
+
+    let empty_endpoint = case.offline(&["machine", "add", "box", "--endpoint", "   "]);
+    assert_refused(&empty_endpoint, "empty");
+
+    let no_route = case.offline(&["machine", "add", "box"]);
+    assert_refused_any(&no_route, &["--ssh", "--via", "--endpoint", "reach"]);
+
+    let mixed = case.offline(&[
+        "machine",
+        "add",
+        "box",
+        "--ssh",
+        "me@box",
+        "--endpoint",
+        "box.invalid",
+    ]);
+    assert_refused_any(&mixed, &["--ssh", "--endpoint"]);
+}
+
+/// Empty machine selectors and an empty new name on `machine rename` need no backend to reject (D36, D37).
+// TEST:cli_preflight[empty_machine_selectors_and_new_names_are_rejected_before_connecting]
+#[test]
+fn empty_machine_selectors_and_new_names_are_rejected_before_connecting() {
+    let case = Case::new("machine-empty-args");
+    for args in [
+        &["machine", "rm", ""][..],
+        &["machine", "connect", ""][..],
+        &["machine", "rename", "", "shelf"][..],
+        &["machine", "rename", "box", ""][..],
+    ] {
+        let output = case.offline(args);
+        assert_refused(&output, "empty");
+    }
+}
+
+/// No backend accepts an empty terminal address; `put --stdin` must refuse it before waiting on the pipe (D30, D40).
+// TEST:cli_preflight[empty_terminal_address_is_rejected_before_reading_stdin]
+#[test]
+fn empty_terminal_address_is_rejected_before_reading_stdin() {
+    let case = Case::new("empty-terminal-stdin");
+    let output = case.offline_with_open_stdin(&["put", "", "--stdin", "--name", "a.txt"]);
+    assert_refused_any(&output, &["terminal", "address", "empty"]);
+}
+
+/// Neither backend accepts an empty or whitespace-containing terminal address, so both can be rejected locally (D30).
+// TEST:cli_preflight[empty_or_whitespace_terminal_addresses_are_rejected_before_connecting]
+#[test]
+fn empty_or_whitespace_terminal_addresses_are_rejected_before_connecting() {
+    let case = Case::new("bad-terminal-address");
+    for args in [&["get", ""][..], &["wait", "has space"][..]] {
+        let output = case.offline(args);
+        assert_refused_any(&output, &["terminal", "address"]);
+    }
+}
+
+/// `watch --count 0` must print zero worlds on sample data (`--stub` and `--fixture`), matching live watches.
+// TEST:cli_preflight[watch_with_zero_count_prints_no_world_on_sample_data]
+#[test]
+fn watch_with_zero_count_prints_no_world_on_sample_data() {
+    let case = Case::new("watch-count-zero");
+    let stub = case
+        .command(&["shell", "--stub", "herdr", "watch", "--count", "0"])
+        .output()
+        .unwrap();
+    assert!(
+        stub.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&stub.stderr)
+    );
+    assert!(
+        stub.stdout.is_empty(),
+        "expected no world for --count 0; got {} bytes",
+        stub.stdout.len()
+    );
+
+    let world = case
+        .command(&["shell", "--stub", "herdr", "world", "--json"])
+        .output()
+        .unwrap();
+    assert!(world.status.success());
+    let fixture_path = case.dir.join("world.json");
+    std::fs::write(&fixture_path, &world.stdout).unwrap();
+    let fixture = case
+        .command(&[
+            "shell",
+            "--fixture",
+            fixture_path.to_str().unwrap(),
+            "watch",
+            "--count",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        fixture.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&fixture.stderr)
+    );
+    assert!(
+        fixture.stdout.is_empty(),
+        "expected no world for fixture --count 0; got {} bytes",
+        fixture.stdout.len()
+    );
+}
+
+/// `dgr use` must validate its own arguments before reporting a broken `connections.json`, and leave the broken file
+/// untouched.
+// TEST:cli_preflight[use_validates_arguments_before_reading_broken_connections]
+#[test]
+fn use_validates_arguments_before_reading_broken_connections() {
+    let case = Case::new("use-broken-config");
+    let path = case.dir.join("connections.json");
+    let broken = b"{\"current\":";
+    std::fs::write(&path, broken).unwrap();
+
+    let contradictory = case
+        .command(&["use", "--list", "--forget"])
+        .output()
+        .unwrap();
+    assert_refused(&contradictory, "use:");
+
+    let address = format!("--rex={}", case.dir.join("missing.sock").display());
+    let bad_name = case
+        .command(&["use", "Bad Name", &address])
+        .output()
+        .unwrap();
+    assert_refused(&bad_name, "connection name");
+    assert_eq!(std::fs::read(&path).unwrap(), broken);
+}
+
+/// `--ssh-config` and `--ssh-identity` apply only when saving an `ssh://` Rex address; `use` must not silently accept
+/// them on `--list` or persist them on a `--herdr` connection.
+// TEST:cli_preflight[use_rejects_ssh_options_without_an_ssh_rex_address]
+#[test]
+fn use_rejects_ssh_options_without_an_ssh_rex_address() {
+    let case = Case::new("use-stray-ssh");
+    let list = case
+        .command(&["use", "--list", "--ssh-config", "/tmp/c"])
+        .output()
+        .unwrap();
+    assert_refused_any(&list, &["ssh", "use:"]);
+
+    let herdr = case
+        .command(&["use", "lab", "--herdr", "--ssh-config", "/tmp/c"])
+        .output()
+        .unwrap();
+    assert_refused_any(&herdr, &["ssh", "--ssh-config", "ssh://"]);
+    assert!(!case.dir.join("connections.json").exists());
+}
+
+/// `dgr bench run` must validate sample counts, scale pane lists and probe paths before connecting to a backend.
+// TEST:cli_preflight[bench_run_validates_plan_arguments_before_connecting]
+#[test]
+fn bench_run_validates_plan_arguments_before_connecting() {
+    let case = Case::new("bench-plan-args");
+    let address = format!("--rex={}", case.dir.join("missing.sock").display());
+    for (args, reason) in [
+        (
+            &[
+                "bench",
+                "run",
+                "echo_latency",
+                "--samples",
+                "0",
+                &address,
+                "--allow-attach",
+            ][..],
+            "sample",
+        ),
+        (
+            &[
+                "bench",
+                "run",
+                "scale",
+                "--panes",
+                "0",
+                &address,
+                "--allow-attach",
+            ][..],
+            "between 1 and 64",
+        ),
+        (
+            &[
+                "bench",
+                "run",
+                "scale",
+                "--panes",
+                "4,4",
+                &address,
+                "--allow-attach",
+            ][..],
+            "twice",
+        ),
+        (
+            &[
+                "bench",
+                "run",
+                "echo_latency",
+                "--probe-path",
+                "bad'path",
+                &address,
+                "--allow-attach",
+            ][..],
+            "quote",
+        ),
+    ] {
+        let output = case.command(args).output().unwrap();
+        assert_refused(&output, reason);
+    }
+}
+
+/// `dgr bench run` must check `--allow-attach`, `--backend` conflicts and `--transport ssh` before probing a `--herdr`
+/// socket on disk.
+// TEST:cli_preflight[bench_run_validates_target_flags_before_discovering_herdr]
+#[test]
+fn bench_run_validates_target_flags_before_discovering_herdr() {
+    let case = Case::new("bench-herdr-flags");
+    for (args, reason) in [
+        (
+            &["bench", "run", "echo_latency", "--herdr=absent"][..],
+            "--allow-attach",
+        ),
+        (
+            &[
+                "bench",
+                "run",
+                "echo_latency",
+                "--herdr=absent",
+                "--backend",
+                "herdr",
+            ][..],
+            "--backend",
+        ),
+        (
+            &[
+                "bench",
+                "run",
+                "transport",
+                "--transport",
+                "ssh",
+                "--herdr=absent",
+            ][..],
+            "--transport ssh",
+        ),
+    ] {
+        let output = case.command(args).output().unwrap();
+        assert_refused(&output, reason);
+    }
+}
+
+/// An invalid `--use` connection name on `dgr scratch start` is a usage error even when no config directory is set in
+/// the environment.
+// TEST:cli_preflight[scratch_start_validates_use_name_before_requiring_config_dir]
+#[test]
+fn scratch_start_validates_use_name_before_requiring_config_dir() {
+    let case = Case::new("scratch-bad-use-no-home");
+    let output = case
+        .command(&[
+            "scratch", "start", "herdr", "--hc", "/bin/sh", "--use", "Bad Name",
+        ])
+        .env_remove("DGR_CONFIG_DIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("HOME")
+        .output()
+        .unwrap();
+    assert_refused(&output, "connection name");
+}
+
+/// Passing `--rex-program` for `scratch start herdr` or `--hc` for `scratch start rex` is a flag mismatch and must be
+/// rejected with status 2 instead of being ignored.
+// TEST:cli_preflight[scratch_start_rejects_program_flag_for_the_other_backend]
+#[test]
+fn scratch_start_rejects_program_flag_for_the_other_backend() {
+    let case = Case::new("scratch-wrong-program-flag");
+    let herdr_with_rex = case
+        .command(&["scratch", "start", "herdr", "--rex-program", "/bin/sh"])
+        .output()
+        .unwrap();
+    assert_refused_any(&herdr_with_rex, &["--rex-program", "rex"]);
+
+    let rex_with_hc = case
+        .command(&["scratch", "start", "rex", "--hc", "/bin/sh"])
+        .output()
+        .unwrap();
+    assert_refused_any(&rex_with_hc, &["--hc", "herdr"]);
 }

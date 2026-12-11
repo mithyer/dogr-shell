@@ -2504,4 +2504,185 @@ mod tests {
         assert_eq!(exit_code(&Error::new(ErrorKind::Transport, "x")), 1);
         assert_eq!(exit_code(&Error::new(ErrorKind::NotFound, "x")), 1);
     }
+
+    /// Minimal in-memory backend for `term::run` regression tests that need no live socket.
+    struct FakeTerminals;
+
+    impl dogr_shell::live::Live for FakeTerminals {
+        fn kind(&self) -> dogr_shell::BackendKind {
+            dogr_shell::BackendKind::Rex
+        }
+
+        fn route(&self) -> dogr_shell::live::Route {
+            dogr_shell::live::Route::UNIX_SOCKET
+        }
+
+        fn watch(&self, _epoch: u64) -> Result<Box<dyn dogr_shell::watch::WorldWatch>, Error> {
+            Err(Error::new(ErrorKind::Unsupported, "unused in fake"))
+        }
+
+        fn start(
+            &self,
+            _options: &dogr_shell::live::StartOptions,
+            _call: dogr_shell::CallOptions,
+        ) -> Result<Terminal, Error> {
+            Err(Error::new(ErrorKind::Unsupported, "unused in fake"))
+        }
+
+        fn start_support(&self) -> dogr_shell::live::StartSupport {
+            dogr_shell::live::StartSupport::NONE
+        }
+
+        fn attach(
+            &self,
+            _terminal: &Terminal,
+            _size: dogr_shell::Size,
+            _options: &dogr_shell::AttachOptions,
+            _call: dogr_shell::CallOptions,
+        ) -> Result<dogr_shell::Attachment, Error> {
+            Err(Error::new(ErrorKind::Unsupported, "unused in fake"))
+        }
+
+        fn stop(&self, _terminal: &Terminal, _call: dogr_shell::CallOptions) -> Result<(), Error> {
+            Err(Error::new(ErrorKind::Unsupported, "unused in fake"))
+        }
+
+        fn close(&self) {}
+    }
+
+    impl Terminals for FakeTerminals {
+        fn info(&self) -> dogr_shell::BackendInfo {
+            dogr_shell::BackendInfo {
+                kind: dogr_shell::BackendKind::Rex,
+                version: "1.0.1".to_owned(),
+                generation: None,
+                revision: Some(31),
+                capabilities: Vec::new(),
+            }
+        }
+
+        fn supports(&self, command: CommandName) -> bool {
+            matches!(command, CommandName::Ls | CommandName::Kill)
+        }
+
+        fn terminal(&self, text: &str) -> Result<Terminal, Error> {
+            parse(text)
+        }
+
+        fn list(
+            &self,
+            _call: dogr_shell::CallOptions,
+        ) -> Result<Vec<dogr_shell::commands::TerminalEntry>, Error> {
+            Ok(Vec::new())
+        }
+
+        fn kill(&self, _terminal: &Terminal, _call: dogr_shell::CallOptions) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn rm(&self, _terminal: &Terminal, _call: dogr_shell::CallOptions) -> Result<(), Error> {
+            Err(Error::new(ErrorKind::Unsupported, "unused in fake"))
+        }
+
+        fn label(
+            &self,
+            _terminal: &Terminal,
+            _labels: &[(String, String)],
+            _call: dogr_shell::CallOptions,
+        ) -> Result<(), Error> {
+            Err(Error::new(ErrorKind::Unsupported, "unused in fake"))
+        }
+
+        fn keep(
+            &self,
+            _terminal: &Terminal,
+            _keep: bool,
+            _call: dogr_shell::CallOptions,
+        ) -> Result<(), Error> {
+            Err(Error::new(ErrorKind::Unsupported, "unused in fake"))
+        }
+
+        fn send(
+            &self,
+            _terminal: &Terminal,
+            _text: &str,
+            _submit: bool,
+            _call: dogr_shell::CallOptions,
+        ) -> Result<(), Error> {
+            Err(Error::new(ErrorKind::Unsupported, "unused in fake"))
+        }
+
+        fn keys(
+            &self,
+            _terminal: &Terminal,
+            _keys: &[Key],
+            _call: dogr_shell::CallOptions,
+        ) -> Result<(), Error> {
+            Err(Error::new(ErrorKind::Unsupported, "unused in fake"))
+        }
+
+        fn interrupt(
+            &self,
+            _terminal: &Terminal,
+            _call: dogr_shell::CallOptions,
+        ) -> Result<(), Error> {
+            Err(Error::new(ErrorKind::Unsupported, "unused in fake"))
+        }
+
+        fn read(
+            &self,
+            _terminal: &Terminal,
+            _scope: ReadScope,
+            _call: dogr_shell::CallOptions,
+        ) -> Result<dogr_shell::commands::ReadOutput, Error> {
+            Err(Error::new(ErrorKind::Unsupported, "unused in fake"))
+        }
+
+        fn wait(
+            &self,
+            _terminal: &Terminal,
+            _spec: &WaitSpec,
+            _call: dogr_shell::CallOptions,
+        ) -> Result<WaitOutcome, Error> {
+            Err(Error::new(ErrorKind::Unsupported, "unused in fake"))
+        }
+    }
+
+    /// A damaged `made.json` must not break read-only commands or `--force` commands that do not consult the ownership
+    /// record, and the damaged file must stay untouched.
+    // TEST:term[read_only_and_forced_commands_bypass_broken_made_file]
+    #[test]
+    fn read_only_and_forced_commands_bypass_broken_made_file() {
+        let dir = std::env::temp_dir().join(format!("dgr-term-made-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("made.json");
+        let broken = b"{\"terminals\":";
+        std::fs::write(&path, broken).unwrap();
+
+        let ls = run(&chosen(true), &FakeTerminals, &Request::Ls, false, &dir);
+        let forced_kill = run(
+            &chosen(true),
+            &FakeTerminals,
+            &Request::Kill {
+                terminal: "s/b".into(),
+            },
+            true,
+            &dir,
+        );
+        let still = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(still, broken, "the damaged file must not be rewritten");
+        assert!(
+            matches!(ls.envelope.outcome, Ok(Reply::Ls(ref entries)) if entries.is_empty()),
+            "read-only `ls` must not fail on a damaged made.json; got: {:?}",
+            ls.envelope.outcome
+        );
+        assert!(
+            matches!(forced_kill.envelope.outcome, Ok(Reply::Kill)),
+            "forced `kill` must not fail on a damaged made.json; got: {:?}",
+            forced_kill.envelope.outcome
+        );
+    }
 }
