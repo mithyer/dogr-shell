@@ -1,6 +1,6 @@
 # Dogr Shell design
 
-Status: design draft, revision 31, 2026-12-10. Revision 2 answered an independent review (2 blockers, 16 major, 3 minor
+Status: design draft, revision 32, 2026-12-11. Revision 2 answered an independent review (2 blockers, 16 major, 3 minor
 findings). Revision 3 merged three source audits of the desktop's current code (world model, services and
 lifecycle, terminal stream and input) and listed seven proposals; revision 4 records that the owner accepted all of
 them as D12 to D18; revision 5 records the packaging decisions D19 to D21 (one command-line tool named `dgr`,
@@ -10,6 +10,8 @@ Revision 30 records eleven deliberately failing command-line preflight regressio
 (section 11.2).
 Revision 31 verifies their fix at `51f6b0d` and adds twelve further failing CLI regressions, without changing the
 implementation (section 11.3).
+Revision 32 (2026-12-11) states the project's position in section 1: the backend adapter for ADEs (agentic
+development environments), with three more goals (G3 to G5); it changes no behavior.
 Milestone 1 is implemented (2026-12-07): the model types with serde, the typed error, the `Backend` trait with a
 fixture backend, the pure change detection of D13, redaction, and the `info` and `world` commands. Milestone 2 (the
 herdr-core adapter and the services, section 14) is implemented too, and so are milestones 3 and 4 (the Rex adapter,
@@ -20,13 +22,18 @@ settle before code depends on it).
 
 ## 1. Purpose
 
-Dogr Shell lets one client (Dogr Desktop) work with different terminal backends through one model and one
-output format, and lets us measure the backends against each other.
+Dogr Shell is the backend adapter for ADEs (agentic development environments; owner, 2026-12-11). It lets a client
+(first Dogr Desktop) work with different terminal backends through one model and one output format, and lets us
+measure the backends against each other. It is the layer an ADE stands on, not an ADE: the name of the repository, the
+crate and the tool stay as they are, and the position is stated in the README and the crate descriptions.
 
 | Goal | What it means |
 |---|---|
 | G1. One interface for the UI | When a machine is created, the person picks a backend (first herdr-core, then Rex). Everything above Dogr Shell sees the same machines, workspaces, tabs, panes, terminal stream and input API. The UI never branches on the backend's name; it reads the backend's information and its capabilities. |
 | G2. Comparable performance | A command-line tool built on the same library measures each backend through the same code path, so the numbers can be compared. |
+| G3. A new backend can join | A better backend is added by implementing the library's traits (section 11.1, "Adding a backend later"); what it cannot do is `unsupported`, and the interface above does not change. Today there is no shared conformance test and `dgr` needs a source flag for it. |
+| G4. Use without a screen | The same calls are a command line with structured output, so an agent, a script or a CI job can start, type into, read and wait for terminals on either backend. |
+| G5. Work without a live backend | Synthetic worlds, saved world files and golden files let an interface be built and tested before any backend runs, and scratch backends let a live test stay away from the session in use. |
 
 Non-goals: rendering, terminal emulation, desktop UI, machine configuration storage, installing backends, and
 Dogr-specific policy (agent names and icons, floating-window rules, the contents of Dogr's own documents).

@@ -1,30 +1,41 @@
 # Dogr Shell
 
-Dogr Shell is an early-stage Rust library for connecting to terminal session backends.
-The first backend is [herdr-core](https://github.com/herdrdev/herdr-core); [Rex](https://www.superlogical.com/rex/docs/reference/api)
-is the second. The goal is to let Dogr use the same machine, workspace, tab, and pane model with either backend.
+**The backend adapter for ADEs (agentic development environments).** One model of machines, workspaces, tabs and panes,
+and one set of terminal commands, over whichever terminal backend sits underneath. Change the backend; what stands above
+it stays the same.
 
-**Status:** Milestones 1 and 2 are done: the unified model, the typed error, a fixture backend, the herdr-core adapter
-(connection, world watch, terminal attachments with input and resize) and the services a desktop needs (documents,
-machine administration, running a program, starting and killing terminals, file transfer). Milestone 3, the Rex adapter
-for a server on this computer, is built (control connection, world watch, terminal attachments with snapshot restore,
-input, resize and size ownership) and checked against a real Rex on an isolated socket. Milestone 4 is built: Rex over SSH
-(the system `ssh` program forwards the server's Unix socket, and a scratch `sshd` checks it), the `dgr` command-line tool
-with live sources (`--herdr`, `--rex`, `-c`), and the benchmark (`dgr bench run` and `dgr bench compare`) that measures herdr-core
-and Rex with the same scenarios. The library side of Milestone 5 is built too: the small `live::Live` trait (the calls both
-backends share: show the world, start a terminal, attach, stop, close; implemented by `herdr::HerdrLive` and
-`rex::RexLive`), closing one Rex block without ending its session, and the Rex layout calls (split, move, swap, resize a
-border, new window). Dogr Desktop uses both backends through them. The first phase of the terminal commands (design D30)
-is built too: `dgr shell ls`, `get`, `run`, `kill`, `rm`, `label`, `keep`, `send`, `keys` and `interrupt` work on either
-backend through one library trait (`terminals::Terminals`), `dgr use` saves connections, and `dgr scratch` starts a
-backend that is not yours to try them on. So is the second phase: `dgr shell read` prints what a terminal shows, and `dgr shell wait`
-holds until a program ends, reaches an activity, prints a text or runs out of time. The first part of the third phase is
-built as well: `dgr shell layout` splits, moves, swaps and resizes the terminals of a Rex window (herdr-core keeps its layout in a
-document, so there it is not supported). So are the read-only commands of the rest: `dgr shell machine ls`, `dgr shell file read` and
-`dgr shell doc get` read the machine list, lines of a text file and a named document. `machine ls` works on both backends (on Rex
-the list is the server's host list: addresses, not connected machines); `file read` and `doc get` are herdr-core only (Rex has
-no counterpart, so there they end with exit status 3). `dgr shell machine add`, `rm` and `connect` change the machine list: herdr-core connects the machine it is given, while Rex only keeps the host's addresses (so `connect` is herdr-core only); `dgr shell machine rename` gives an added machine a new name on either backend, and `dgr shell exec` runs a program on a herdr-core machine and prints its output, with the exit status 5 for a program that ran and failed, and `dgr shell doc set` writes a herdr-core document only if nobody wrote it since you read it (a stale version is a conflict, exit status 1); `dgr shell put` saves a file of this computer beside a terminal, on the terminal's machine, and prints its path (herdr-core only, up to 8 MiB); `dgr shell file edit` replaces exact texts in a text file of a herdr-core machine, all or none (the path must be absolute or come with `--cwd`); `dgr shell file write` writes a whole file on a herdr-core machine and by default only makes one that is not there (`--replace` replaces it; up to 8 MiB). The remaining benchmark scenarios (Milestone 6) are not built. A stable API and releases do not exist yet. Until the first tag
-the API may change at any time.
+Dogr Shell is a Rust library plus a command-line tool, `dgr`. It is not an ADE, a user interface or a terminal emulator:
+it is the layer an ADE stands on, and it depends on no UI toolkit. Today it speaks to
+[herdr-core](https://github.com/herdrdev/herdr-core) and [Rex](https://www.superlogical.com/rex/docs/reference/api).
+
+## What it is for
+
+| Use | What you get | State |
+|---|---|---|
+| Build your own ADE | One session model (machines, workspaces, tabs, panes), terminal attachments with live output, input and resize, and the same calls on every backend. Pick a backend for each machine, change it later, and the interface above does not change. [Dogr Desktop](#used-by) is built this way. | Built. Dogr Desktop runs on both backends. |
+| Measure the backends against each other | `dgr bench run` runs the same eleven scenarios on each backend (first byte, echo latency, resize, floods of output, many terminals, reconnection, the cost of SSH, and more), and every record counts what was lost. `dgr bench compare` refuses to compare runs whose setups differ. | Built. The first numbers are in `docs/design.md`, section 12.4; a real network is not measured yet. |
+| Bring your own backend | Implement the library's traits (`Terminals`, `Live` and the services) for a new backend, and say what it cannot do (`unsupported`). The interface above and the `dgr shell` commands then work on it, and a better backend can be set beside the existing ones. | Designed for it: the steps are in `docs/design.md`, section 11.1 ("Adding a backend later"). There is no third backend yet and no shared conformance test, and `dgr` needs a source flag for the new backend. |
+| Drive terminals without a screen | `dgr shell run`, `send`, `keys`, `read` and `wait` start, type into, read and wait for terminals on either backend, and `--json` prints a structured envelope, so an agent, a script or a CI job can operate a workspace. | Built. |
+| Develop an interface without a live backend | Built-in synthetic worlds (`--stub`), saved world files (`--fixture`) and golden files give an interface something to draw before any backend runs. | Built. |
+| Try a backend safely | `dgr scratch` starts an isolated herdr-core or Rex of its own and removes it afterwards, so a test never touches the session you work in. | Built. |
+
+## Backends
+
+| Backend | How it is reached | What only it has here |
+|---|---|---|
+| [herdr-core](https://github.com/herdrdev/herdr-core) | The core of this computer, by session name or socket. Its other machines are reached by the core itself. | Files, named documents, running a program on a machine, saving a file beside a terminal, labels and keep-alive. No `layout` commands: the layout is a document the client edits. |
+| [Rex](https://www.superlogical.com/rex/docs/reference/api) | A server on this computer, or `ssh://` (the system `ssh` forwards the server's Unix socket). | `layout` (split, move, swap, resize, new window) and a screen snapshot on attach. No files, documents, program running, labels or keep-alive. |
+| Yours | Implement the traits; see "Bring your own backend" above. | Whatever it offers; the rest is `unsupported`. |
+
+Where a backend has no counterpart, a command ends with exit status 3 and sends nothing. The tables under
+"The `dgr` tool" list every call each backend is asked.
+
+## Used by
+
+**[Dogr Desktop](https://dogr.dev/desktop)** is a native desktop app (macOS first) for terminals and coding agents,
+on this computer and on machines reached over SSH. It is built on this library: when you add a machine you choose
+herdr-core or Rex, and every screen above is the same for both. Its source is not public yet; it is planned to be
+opened later.
 
 ## Scope
 
@@ -43,6 +54,22 @@ the API may change at any time.
 Cargo features: `herdr` (the herdr-core adapter) and `rex` (the Rex adapter; it brings in `tungstenite` for the WebSocket framing), both on by default.
 
 **Rust version.** The crate follows the newest stable compiler (`rust-version` and `rust-toolchain.toml` say which: 1.100.1 on 2026-12-10), the same one Dogr Desktop uses, and promises no older minimum. It happens to compile on 1.98.1 and 1.94.1 today; do not depend on that. **Growing enums.** Most public enums (errors, capabilities, states, outcomes, input kinds) are `#[non_exhaustive]`: keep a catch-all arm in a `match`. The list and the rule are in `docs/design.md`, D49.
+
+## Status
+
+Early stage. There is no tag and no stable API: until the first tag the API may change at any time.
+
+| Part | State |
+|---|---|
+| Unified model, typed error, fixture backend | Done. |
+| herdr-core adapter | Done: connection, world watch, terminal attachments with input and resize, and the services a desktop needs (documents, machine administration, running a program, starting and killing terminals, file transfer). |
+| Rex adapter | Done, for a server on this computer and over SSH: control connection, world watch, terminal attachments with snapshot restore, input, resize and size ownership. Checked against a real Rex on an isolated socket, and over SSH against a scratch `sshd`. |
+| Calls Dogr Desktop uses | Done: the small `live::Live` trait (show the world, start a terminal, attach, stop, close; implemented by `herdr::HerdrLive` and `rex::RexLive`), closing one Rex block without ending its session, and the Rex layout calls (split, move, swap, resize a border, new window). |
+| `dgr shell` terminal commands | Done, through one library trait (`terminals::Terminals`): `ls`, `get`, `run`, `kill`, `rm`, `label`, `keep`, `send`, `keys`, `interrupt`, `read`, `wait`, `layout`, `machine ls`, `machine add`, `machine rm`, `machine connect`, `machine rename`, `exec`, `doc get`, `doc set`, `put`, `file read`, `file edit` and `file write`. Not commands yet: `attach`, the size of a terminal and a view of the arrangement (see "What `dgr` does not do yet"). |
+| `dgr use` and `dgr scratch` | Done: saved connections, and scratch backends to try commands on. |
+| Benchmark | Done: `dgr bench run` (eleven scenarios, both backends) and `dgr bench compare`. |
+| Shared conformance test for a new backend | Not built. A backend today passes the tests the two existing ones have. |
+| Release | None. There is no tag and no install step: build with `cargo build --release -p dogr-shell-cli`. The workflow is green on macOS and Linux (design D49). |
 
 ## The `dgr` tool: commands and the backend calls behind them
 
