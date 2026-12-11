@@ -281,3 +281,30 @@ fn bench_compare_reads_two_files() {
     assert_eq!(missing.status.code(), Some(1));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A host program that carries the command line (design D55) decides by its own name: only the file name `dgr` counts, in
+/// any folder and through a link, and nothing that merely looks like it.
+#[test]
+fn a_program_started_as_dgr_is_recognised() {
+    use dogr_shell_cli::command::is_program_name;
+    use std::ffi::OsStr;
+    for yes in [
+        "dgr",
+        "./dgr",
+        "/usr/local/bin/dgr",
+        "dgr.exe",
+        "C:/x/dgr.exe",
+    ] {
+        assert!(is_program_name(OsStr::new(yes)), "{yes} is dgr");
+    }
+    for no in [
+        "",
+        "dogr-app",
+        "dgr-old",
+        "mydgr",
+        "/Applications/Dogr.app/Contents/MacOS/dogr-app",
+        "/dgr/x",
+    ] {
+        assert!(!is_program_name(OsStr::new(no)), "{no} is not dgr");
+    }
+}
