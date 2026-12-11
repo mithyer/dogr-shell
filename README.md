@@ -24,7 +24,7 @@ it is the layer an ADE stands on, and it depends on no UI toolkit. Today it spea
 | Backend | How it is reached | What only it has here |
 |---|---|---|
 | [herdr-core](https://github.com/herdrdev/herdr-core) | The core of this computer, by session name or socket. Its other machines are reached by the core itself. | Files, named documents, running a program on a machine, saving a file beside a terminal, labels and keep-alive. No `layout` commands: the layout is a document the client edits. |
-| [Rex](https://www.superlogical.com/rex/docs/reference/api) | A server on this computer, or `ssh://` (the system `ssh` forwards the server's Unix socket). | `layout` (split, move, swap, resize, new window) and a screen snapshot on attach. No files, documents, program running, labels or keep-alive. |
+| [Rex](https://www.superlogical.com/rex/docs/reference/api) | The Rex server, on this computer or by `ssh://` (the system `ssh` forwards the server's Unix socket). The library speaks the server's socket API. The `rex` command-line program is used only to find the socket (`rex server status`), to start a local server when a caller asks (`rex server start`) and to run scratch servers for tests; how the server was started does not matter, and the Rex app is not required. | `layout` (split, move, swap, resize, new window) and a screen snapshot on attach. No files, documents, program running, labels or keep-alive. |
 | Yours | Implement the traits; see "Bring your own backend" above. | Whatever it offers; the rest is `unsupported`. |
 
 Where a backend has no counterpart, a command ends with exit status 3 and sends nothing. The tables under
@@ -252,7 +252,7 @@ DOGR_SHELL_HC=$(command -v hc) cargo test --test herdr_live -- --ignored --test-
 ```
 
 The Rex live tests (`tests/rex_live.rs`) do the same with a scratch Rex server (own socket, state folder and `HOME`, under
-`/tmp`). They need the `rex` program of a Rex installation, and there is deliberately no default for it:
+`/tmp`). They need the `rex` program (the one inside the Rex app's `Rex Server.rex`, or the standalone one from Rex's release list; both have been run, see the design, section 13), and there is deliberately no default for it:
 
 ```sh
 DOGR_SHELL_REX="/path/to/Rex Server.rex/Contents/MacOS/rex" cargo test --test rex_live -- --ignored --test-threads=1

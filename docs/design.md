@@ -1737,6 +1737,13 @@ the harness now retries and counts such an answer, and that no run of the later 
     reports every process below it that is still alive after the stop (the terminals' `login` and shells) and every new
     Rex server. Run: `DOGR_SHELL_REX="<path>/Rex Server.rex/Contents/MacOS/rex" cargo test --test rex_live --
     --ignored --test-threads=1`. Three checks pass in about 2 seconds (first world, echo and resize, size owner).
+    **Checked with the standalone program (2026-12-11).** Rex's release list (`blob.superlogical.com/api/releases/rex/stable`,
+    version 1.0.1, commit `fd6318a2`) offers the `rex` program as a zip of its own. The macOS arm64 zip was downloaded to a
+    scratch folder (its SHA-256 matched the list) and used as `DOGR_SHELL_REX`. It is the same build as the program inside
+    `Rex Server.rex` (same version, commit and build time) but not the same file: it is thin (arm64 only) and ad-hoc signed,
+    where the bundle's is universal and signed with the vendor's Developer ID. `rex_live` (4 checks) and `commands_rex_live`
+    (6 checks) passed against it on a scratch server, and no Rex process was left. Not run with it: `rex_ssh_live`, the
+    benchmark, the Intel zip, Linux and Windows. The scratch folder was removed.
   - SSH: a scratch `sshd` on a spare port with a scratch host key, and a **controlled client**: scratch ssh
     configuration (`-F`), explicit identity (`-i`, `IdentitiesOnly=yes`) and scratch `UserKnownHostsFile`, because
     `ssh` ignores `$HOME` and would otherwise read the owner's real keys and known hosts.
