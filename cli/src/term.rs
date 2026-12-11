@@ -18,7 +18,9 @@ use std::str::FromStr;
 
 use dogr_shell::commands::{
     BackendRef, Command, CommandName, Envelope, ExecJob, Key, LayoutAction, LayoutPlacement,
-    LayoutSide, MachineAdd, ReadScope, Reply, Terminals, WaitReason, WaitSpec, find_machine,
+    LayoutSide, MachineAdd, ReadScope, Reply, Terminals, WaitReason, WaitSpec,
+    address_text_is_usable, check_document_value, check_old_texts, check_put_name, check_read_path,
+    find_machine, needs_a_start,
 };
 use dogr_shell::live::Terminal;
 use dogr_shell::{
@@ -593,26 +595,26 @@ fn key_list(keys: &[String]) -> Result<Vec<Key>, Error> {
 ///
 /// * `name` - the name as typed, or filled from the file's own.
 ///
-/// Returns the name; `Err` (exit status 2) when there is none, it is empty, or it contains a folder separator.
+/// Returns the name; `Err` (exit status 2) when there is none (the message names the flag), or when the library's own
+/// rule ([`check_put_name`]) refuses it: it is empty or contains a folder separator.
 // TEST:cli_preflight[empty_put_name_is_rejected_before_reading_stdin, put_name_with_folder_separator_is_rejected_before_reading_stdin, put_name_with_folder_separator_is_rejected_before_opening_file]
 fn put_name(name: Option<&str>) -> Result<String, Error> {
     let name = name
         .filter(|name| !name.is_empty())
         .ok_or_else(|| invalid("name the file with --name"))?;
-    if name.contains('/') {
-        return Err(invalid("the file name must be a name without a folder"));
-    }
+    check_put_name(name)?;
     Ok(name.to_owned())
 }
 
-/// Checks that a terminal address is not empty and carries no whitespace (neither backend accepts either).
+/// Checks that a terminal address is not empty and carries no whitespace (neither backend accepts either; both use the
+/// library's [`address_text_is_usable`]).
 ///
 /// * `text` - the terminal address as typed.
 ///
 /// Returns an invalid-input error (exit status 2) for an empty or whitespace-containing address.
 // TEST:cli_preflight[empty_terminal_address_is_rejected_before_reading_stdin, empty_or_whitespace_terminal_addresses_are_rejected_before_connecting]
 fn check_terminal_address(text: &str) -> Result<(), Error> {
-    if text.is_empty() || text.contains(char::is_whitespace) {
+    if !address_text_is_usable(text) {
         return Err(invalid(format!("not a terminal address: {text:?}")));
     }
     Ok(())
@@ -631,47 +633,8 @@ fn check_on_machine(on: Option<&str>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Checks that a file mutation path has a sure starting point: non-empty path, non-empty `--cwd` when given, and
-/// `--cwd` whenever the path is not absolute (matching `dogr_shell::commands::file::needs_a_start`).
-///
-/// * `path` - the file path as typed.
-/// * `cwd` - the folder a relative path starts from, if given.
-///
-/// Returns an invalid-input error (exit status 2) when the path cannot be safely resolved.
-// TEST:cli_preflight[invalid_file_write_paths_are_rejected_before_reading_stdin, relative_file_write_is_rejected_before_opening_source_file, invalid_file_edit_paths_and_empty_old_are_rejected_before_connecting]
-fn check_file_start(path: &str, cwd: Option<&str>) -> Result<(), Error> {
-    if path.is_empty() {
-        return Err(invalid("the file needs a path"));
-    }
-    if cwd.is_some_and(str::is_empty) {
-        return Err(invalid("the folder to start from cannot be empty"));
-    }
-    if !path.starts_with('/') && cwd.is_none() {
-        return Err(invalid(format!(
-            "{path} is not an absolute path: give the whole path, or the folder it starts from with --cwd"
-        )));
-    }
-    Ok(())
-}
-
-/// Checks the path and optional `--cwd` of `file read`.
-///
-/// * `path` - the file path as typed.
-/// * `cwd` - the folder a relative path starts from, if given.
-///
-/// Returns an invalid-input error (exit status 2) when the path or `--cwd` is empty.
-// TEST:cli_preflight[empty_file_read_path_is_rejected_before_connecting]
-fn check_file_read_path(path: &str, cwd: Option<&str>) -> Result<(), Error> {
-    if path.is_empty() {
-        return Err(invalid("a file read needs a path"));
-    }
-    if cwd.is_some_and(str::is_empty) {
-        return Err(invalid("the folder to start from cannot be empty"));
-    }
-    Ok(())
-}
-
-/// Checks the `--old` and `--new` lists of `file edit`: equal counts, non-empty list, and no empty `--old` text.
+/// Checks the `--old` and `--new` lists of `file edit`: equal counts, non-empty list (the command line's own rule), and
+/// no empty `--old` text (the library's [`check_old_texts`]).
 ///
 /// * `old` - the texts to replace.
 /// * `new` - what takes the place of each of them.
@@ -680,29 +643,7 @@ fn check_file_read_path(path: &str, cwd: Option<&str>) -> Result<(), Error> {
 // TEST:cli_preflight[herdr_discovery_does_not_hide_invalid_arguments, invalid_file_edit_paths_and_empty_old_are_rejected_before_connecting]
 fn check_edit_texts(old: &[String], new: &[String]) -> Result<(), Error> {
     check_edit_pairs(old, new)?;
-    if let Some(at) = old.iter().position(String::is_empty) {
-        return Err(invalid(format!(
-            "replacement {} has an empty old text",
-            at + 1
-        )));
-    }
-    Ok(())
-}
-
-/// Checks a `doc set` value that has already been parsed as JSON: `null` is refused because writing `null` would
-/// delete the document (D39).
-///
-/// * `value` - the parsed JSON document value.
-///
-/// Returns an invalid-input error (exit status 2) when the value is `null`.
-// TEST:cli_preflight[null_document_value_is_rejected_before_connecting, null_piped_document_is_rejected_before_connecting]
-fn check_non_null_document(value: &serde_json::Value) -> Result<(), Error> {
-    if value.is_null() {
-        return Err(invalid(
-            "a null value would delete the document; a document is written with a value that is not null",
-        ));
-    }
-    Ok(())
+    check_old_texts(old.iter().map(String::as_str))
 }
 
 /// Checks the backend-independent rules of `machine add`: no blank text fields, no mixing of herdr-core fields with
@@ -896,7 +837,7 @@ impl Request {
             }
             Request::FileRead { on, path, cwd, .. } => {
                 check_on_machine(on.as_deref())?;
-                check_file_read_path(path, cwd.as_deref())?;
+                check_read_path(path, cwd.as_deref())?;
             }
             Request::FileEdit {
                 on,
@@ -906,12 +847,12 @@ impl Request {
                 new,
             } => {
                 check_on_machine(on.as_deref())?;
-                check_file_start(path, cwd.as_deref())?;
+                needs_a_start(path, cwd.as_deref())?;
                 check_edit_texts(old, new)?;
             }
             Request::FileWrite { on, path, cwd, .. } => {
                 check_on_machine(on.as_deref())?;
-                check_file_start(path, cwd.as_deref())?;
+                needs_a_start(path, cwd.as_deref())?;
             }
             Request::DocGet { on, .. } => {
                 check_on_machine(on.as_deref())?;
@@ -925,7 +866,7 @@ impl Request {
             } => {
                 check_on_machine(on.as_deref())?;
                 let parsed = document_value(value.as_deref().unwrap_or_default())?;
-                check_non_null_document(&parsed)?;
+                check_document_value(&parsed)?;
             }
             Request::DocSet {
                 on, stdin: true, ..
@@ -1009,7 +950,7 @@ impl Request {
         } = self
         {
             let parsed = piped_document(input)?;
-            check_non_null_document(&parsed)?;
+            check_document_value(&parsed)?;
         }
         Ok(())
     }
@@ -1308,6 +1249,30 @@ fn targets(command: &Command) -> Vec<&Terminal> {
     }
 }
 
+/// Tells whether a command that changes something is let through without asking who made what it touches.
+///
+/// A new terminal and a new machine are ours by definition. A program run beside the terminals touches none of them,
+/// and a connection saved with `--write` is the person's permission to change what it reaches (D38). A document write
+/// touches neither; its own guard is the version the person must name (D39). [`allow`] and the decision whether
+/// `made.json` has to be read at all ([`run`]) both ask this one function, so they cannot disagree.
+///
+/// * `name` - the command.
+///
+/// Returns `true` when the command is not held to the list of what this tool made.
+// TEST:term[a_change_needs_a_terminal_this_tool_made, a_machine_change_needs_a_machine_this_tool_added, the_commands_that_are_let_through_are_the_ones_that_make_something_new]
+// TEST:term[read_only_and_forced_commands_bypass_broken_made_file]
+fn ownership_exempt(name: CommandName) -> bool {
+    matches!(
+        name,
+        CommandName::Run
+            | CommandName::MachineAdd
+            | CommandName::Exec
+            | CommandName::DocSet
+            | CommandName::FileEdit
+            | CommandName::FileWrite
+    )
+}
+
 /// Decides whether a command may go to the backend (design D30 (6)).
 ///
 /// * `chosen` - the backend and how it was chosen.
@@ -1334,18 +1299,7 @@ pub fn allow(
             "the saved connection `{name}` is read-only; save it again with `dgr use {name} --write`"
         )));
     }
-    // A new terminal and a new machine are ours by definition. A program run beside the terminals touches none of
-    // them, and a connection saved with `--write` is the person's permission to change what it reaches (D38). A
-    // document write touches neither; its own guard is the version the person must name (D39).
-    if matches!(
-        command.name(),
-        CommandName::Run
-            | CommandName::MachineAdd
-            | CommandName::Exec
-            | CommandName::DocSet
-            | CommandName::FileEdit
-            | CommandName::FileWrite
-    ) {
+    if ownership_exempt(command.name()) {
         return Ok(());
     }
     // A machine is ours when this tool added it. `run` has already turned the typed name into the machine's id, so
@@ -1476,15 +1430,7 @@ pub fn run(
             && name.changes()
             && chosen.writable
             && !force
-            && !matches!(
-                name,
-                CommandName::Run
-                    | CommandName::MachineAdd
-                    | CommandName::Exec
-                    | CommandName::DocSet
-                    | CommandName::FileEdit
-                    | CommandName::FileWrite
-            );
+            && !ownership_exempt(name);
         let made = if needs_made {
             Made::load(dir)?
         } else {
@@ -2922,6 +2868,31 @@ mod tests {
         ) -> Result<WaitOutcome, Error> {
             Err(Error::new(ErrorKind::Unsupported, "unused in fake"))
         }
+    }
+
+    /// The commands that are let through without the list of what this tool made are exactly the ones that make
+    /// something new or touch nothing the list names, and every one of them changes something (a read is never in it:
+    /// it is let through earlier, by `changes`). A command added to the library is held to the list until someone
+    /// decides otherwise here, and this test says so.
+    // TEST:term[the_commands_that_are_let_through_are_the_ones_that_make_something_new]
+    #[test]
+    fn the_commands_that_are_let_through_are_the_ones_that_make_something_new() {
+        let exempt: Vec<CommandName> = CommandName::ALL
+            .into_iter()
+            .filter(|name| ownership_exempt(*name))
+            .collect();
+        assert_eq!(
+            exempt,
+            [
+                CommandName::Run,
+                CommandName::MachineAdd,
+                CommandName::Exec,
+                CommandName::DocSet,
+                CommandName::FileEdit,
+                CommandName::FileWrite,
+            ]
+        );
+        assert!(exempt.iter().all(|name| name.changes()));
     }
 
     /// A damaged `made.json` must not break read-only commands or `--force` commands that do not consult the ownership

@@ -259,23 +259,12 @@ impl SourceArgs {
         if self.address.is_named() {
             return Ok(());
         }
-        let env_name = std::env::var(saved::BACKEND_VARIABLE).ok();
-        let name = self.conn.clone().or(env_name);
-        let saved = match saved::config_dir() {
-            Ok(dir) => Saved::load(&dir)?,
-            Err(error) if name.as_deref().is_some_and(|name| !name.is_empty()) => {
-                return Err(error);
-            }
-            Err(_) => Saved::default(),
-        };
-        if let Some(name) = name.as_deref().filter(|name| !name.is_empty()) {
-            saved.get(name)?;
-            Ok(())
-        } else if let Some(current) = &saved.current {
-            saved.get(current)?;
-            Ok(())
-        } else {
-            Err(term::no_backend())
+        // The choice is made by the very function that makes it for the command itself (`-c`, `DGR_BACKEND`, the
+        // current connection), so what is refused here and what is refused later cannot differ. It only reads
+        // `connections.json` and builds the source; nothing is probed or started.
+        match self.saved_choice(None)? {
+            Some(_) => Ok(()),
+            None => Err(term::no_backend()),
         }
     }
 

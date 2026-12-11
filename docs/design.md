@@ -1498,6 +1498,22 @@ at the exact limit).
 (584 existing + 26 new), with 0 failures and 58 ignored live tests. `cargo fmt --all --check`,
 `cargo clippy --locked --workspace --all-targets -- -D warnings` and `git diff --check` all pass.
 
+**Follow-up from the review of that fix (2026-12-11).** The fix worked, but it had copied some of the library's rules
+into the command line and written three lists twice. Nothing was wrong yet; each copy was a place where the two
+sides could later disagree. They were removed, with no change of any message:
+
+| Copy | Now |
+|---|---|
+| The rules of a file's start (`needs_a_start`, until now crate-private), of a file read's path, of an upload's name, of an edit's empty old text, of a `null` document and of a usable address text were written once in the library and again in `cli/src/term.rs`. | One new module, `src/commands/check.rs`, holds them as public functions (`needs_a_start`, `check_read_path`, `check_put_name`, `check_old_texts`, `check_document_value`, `address_text_is_usable`). Both adapters and the command line call them. Tests: `tests/commands_check.rs` (6). The only behaviour that grew in the library is that a file read now also refuses an empty `cwd`, as the command line already did and as a change to a file already did. |
+| The six commands that need no check of "who made it" were listed in `allow` and again in `run` (to decide whether `made.json` is read). | One function, `ownership_exempt`, asked by both; a unit test pins its list (`the_commands_that_are_let_through_are_the_ones_that_make_something_new`). |
+| `SourceArgs::check_terminal_source` repeated how `saved_choice` finds the saved connection (`-c`, `DGR_BACKEND`, the current one). | It asks `saved_choice(None)`, so the early refusal and the later choice cannot differ. It is also a little stricter early: a saved connection whose address cannot be used is refused before any input is read, as it was always refused after. |
+| The sixteen `assert_refused_any` checks accepted a list of fragments such as "machine", "path" or "empty", which many unrelated messages contain. | Each is now `assert_refused` with the exact fragment its command prints; the helper is gone. |
+| The comment of `scratch::check_program_flags` spoke of flags "supplied" where the parameters are paths. | Corrected. |
+
+After this follow-up the full workspace has 617 passing tests (610, six in `commands_check` and the pinned list), 0
+failures and 58 ignored live tests; `cargo clippy` is clean also with `--no-default-features` and with only `rex` or
+only `herdr`. To roll back, revert the follow-up commit; the fix above stays.
+
 **Isolation and cleanup.** Every black-box case isolates `DGR_CONFIG_DIR`, `HOME` and `XDG_*`, removes `DGR_BACKEND`,
 `HC_SOCKET`, `HC_SESSION`, `DOGR_SHELL_HC` and `DOGR_SHELL_REX` (and sets an empty `PATH` for the bare `--rex` case),
 and deletes its folder on drop. Open-pipe tests kill and reap only their own child after three seconds. The unit test

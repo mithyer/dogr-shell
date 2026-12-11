@@ -46,8 +46,8 @@ pub struct Stopped {
 /// `--hc` for `rex` is refused with status 2 instead of silently ignored.
 ///
 /// * `backend` - the scratch backend requested.
-/// * `hc` - whether `--hc` was supplied.
-/// * `rex_program` - whether `--rex-program` was supplied.
+/// * `hc` - the `--hc` program, when it was supplied.
+/// * `rex_program` - the `--rex-program` program, when it was supplied.
 ///
 /// Returns an invalid-input error when the wrong backend's program flag was passed.
 // TEST:cli_preflight[scratch_start_rejects_program_flag_for_the_other_backend]

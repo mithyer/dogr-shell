@@ -158,21 +158,6 @@ impl Drop for Case {
     }
 }
 
-/// Checks a user-input refusal against any of several expected diagnostic fragments, ensuring a local refusal
-/// rather than a connection or file-open error.
-///
-/// * `output` - the captured command result.
-/// * `reasons` - at least one fragment must appear in standard error.
-fn assert_refused_any(output: &Output, reasons: &[&str]) {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
-    assert!(output.stdout.is_empty(), "no envelope before a connection");
-    assert!(
-        reasons.iter().any(|reason| stderr.contains(reason)),
-        "expected one of {reasons:?}; stderr: {stderr}"
-    );
-}
-
 /// Checks a user-input refusal, including its reason: status 2 alone can hide a missing backend or another error.
 ///
 /// * `output` - the captured command result.
@@ -674,14 +659,14 @@ fn null_piped_document_is_rejected_before_connecting() {
 fn invalid_file_write_paths_are_rejected_before_reading_stdin() {
     let case = Case::new("file-write-path-stdin");
     let relative = case.offline_with_open_stdin(&["file", "write", "rel.txt", "--stdin"]);
-    assert_refused_any(&relative, &["absolute", "--cwd"]);
+    assert_refused(&relative, "is not an absolute path");
 
     let empty_path = case.offline_with_open_stdin(&["file", "write", "", "--stdin"]);
     assert_refused(&empty_path, "path");
 
     let empty_cwd =
         case.offline_with_open_stdin(&["file", "write", "rel.txt", "--cwd", "", "--stdin"]);
-    assert_refused_any(&empty_cwd, &["empty", "--cwd"]);
+    assert_refused(&empty_cwd, "folder to start from cannot be empty");
 }
 
 /// A relative `file write` without `--cwd` is locally invalid and must be refused before opening `--from` (D42).
@@ -697,7 +682,7 @@ fn relative_file_write_is_rejected_before_opening_source_file() {
         "--from",
         missing.to_str().unwrap(),
     ]);
-    assert_refused_any(&output, &["absolute", "--cwd"]);
+    assert_refused(&output, "is not an absolute path");
 }
 
 /// `file edit` must reject a relative path without `--cwd`, an empty `--cwd` and an empty `--old` before connecting
@@ -707,15 +692,15 @@ fn relative_file_write_is_rejected_before_opening_source_file() {
 fn invalid_file_edit_paths_and_empty_old_are_rejected_before_connecting() {
     let case = Case::new("file-edit-local");
     let relative = case.offline(&["file", "edit", "rel.txt", "--old", "a", "--new", "b"]);
-    assert_refused_any(&relative, &["absolute", "--cwd"]);
+    assert_refused(&relative, "is not an absolute path");
 
     let empty_cwd = case.offline(&[
         "file", "edit", "/tmp/a", "--cwd", "", "--old", "a", "--new", "b",
     ]);
-    assert_refused_any(&empty_cwd, &["empty", "--cwd"]);
+    assert_refused(&empty_cwd, "folder to start from cannot be empty");
 
     let empty_old = case.offline(&["file", "edit", "/tmp/a", "--old", "", "--new", "b"]);
-    assert_refused_any(&empty_old, &["empty", "old"]);
+    assert_refused(&empty_old, "has an empty old text");
 }
 
 /// Reading a file with an empty path is invalid before any backend connection is attempted (D34).
@@ -773,7 +758,7 @@ fn empty_on_machine_is_rejected_before_reading_stdin() {
         ][..],
     ] {
         let output = case.offline_with_open_stdin(args);
-        assert_refused_any(&output, &["machine", "--on", "empty"]);
+        assert_refused(&output, "the machine's name or id is empty");
     }
 }
 
@@ -790,7 +775,7 @@ fn invalid_machine_add_arguments_are_rejected_before_connecting() {
     assert_refused(&empty_endpoint, "empty");
 
     let no_route = case.offline(&["machine", "add", "box"]);
-    assert_refused_any(&no_route, &["--ssh", "--via", "--endpoint", "reach"]);
+    assert_refused(&no_route, "to reach the machine");
 
     let mixed = case.offline(&[
         "machine",
@@ -801,7 +786,7 @@ fn invalid_machine_add_arguments_are_rejected_before_connecting() {
         "--endpoint",
         "box.invalid",
     ]);
-    assert_refused_any(&mixed, &["--ssh", "--endpoint"]);
+    assert_refused(&mixed, "endpoints belong to a Rex host");
 }
 
 /// Empty machine selectors and an empty new name on `machine rename` need no backend to reject (D36, D37).
@@ -826,7 +811,7 @@ fn empty_machine_selectors_and_new_names_are_rejected_before_connecting() {
 fn empty_terminal_address_is_rejected_before_reading_stdin() {
     let case = Case::new("empty-terminal-stdin");
     let output = case.offline_with_open_stdin(&["put", "", "--stdin", "--name", "a.txt"]);
-    assert_refused_any(&output, &["terminal", "address", "empty"]);
+    assert_refused(&output, "not a terminal address");
 }
 
 /// Neither backend accepts an empty or whitespace-containing terminal address, so both can be rejected locally (D30).
@@ -836,7 +821,7 @@ fn empty_or_whitespace_terminal_addresses_are_rejected_before_connecting() {
     let case = Case::new("bad-terminal-address");
     for args in [&["get", ""][..], &["wait", "has space"][..]] {
         let output = case.offline(args);
-        assert_refused_any(&output, &["terminal", "address"]);
+        assert_refused(&output, "not a terminal address");
     }
 }
 
@@ -925,13 +910,13 @@ fn use_rejects_ssh_options_without_an_ssh_rex_address() {
         .command(&["use", "--list", "--ssh-config", "/tmp/c"])
         .output()
         .unwrap();
-    assert_refused_any(&list, &["ssh", "use:"]);
+    assert_refused(&list, "apply only when saving an ssh:// Rex address");
 
     let herdr = case
         .command(&["use", "lab", "--herdr", "--ssh-config", "/tmp/c"])
         .output()
         .unwrap();
-    assert_refused_any(&herdr, &["ssh", "--ssh-config", "ssh://"]);
+    assert_refused(&herdr, "apply only to an ssh:// Rex address");
     assert!(!case.dir.join("connections.json").exists());
 }
 
@@ -1063,11 +1048,14 @@ fn scratch_start_rejects_program_flag_for_the_other_backend() {
         .command(&["scratch", "start", "herdr", "--rex-program", "/bin/sh"])
         .output()
         .unwrap();
-    assert_refused_any(&herdr_with_rex, &["--rex-program", "rex"]);
+    assert_refused(
+        &herdr_with_rex,
+        "--rex-program belongs to `scratch start rex`",
+    );
 
     let rex_with_hc = case
         .command(&["scratch", "start", "rex", "--hc", "/bin/sh"])
         .output()
         .unwrap();
-    assert_refused_any(&rex_with_hc, &["--hc", "herdr"]);
+    assert_refused(&rex_with_hc, "--hc belongs to `scratch start herdr`");
 }
