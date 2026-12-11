@@ -19,5 +19,7 @@ pub mod stats;
 pub mod transport;
 pub mod world_latency;
 
-pub use launch::{BackendChoice, Target, TransportChoice, parse_grid, run_target};
+pub use launch::{
+    BackendChoice, Target, TransportChoice, check_target_flags, parse_grid, run_target,
+};
 pub use scenarios::{Plan, Scenario, run};

@@ -218,9 +218,12 @@ fn exec_reads_its_input_up_to_the_limit() {
     use std::io::Write;
     use std::process::Stdio;
     let dir = config("exec-input");
+    let address = format!("--rex={}", dir.join("missing.sock").display());
     let with_input = |size: usize| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_dgr"))
-            .args(common::behind_shell(&["exec", "--stdin", "--", "true"]))
+            .args(common::behind_shell(&[
+                &address, "exec", "--stdin", "--", "true",
+            ]))
             .env("DGR_CONFIG_DIR", &dir)
             .env_remove("DGR_BACKEND")
             .stdin(Stdio::piped())
@@ -246,10 +249,10 @@ fn exec_reads_its_input_up_to_the_limit() {
         stderr(&long)
     );
     let exact = with_input(limit);
-    assert_eq!(exact.status.code(), Some(2));
+    assert_eq!(exact.status.code(), Some(1));
     let text = stderr(&exact);
     assert!(
-        text.contains("--herdr") && !text.contains("8 MiB"),
+        text.contains("cannot open the connection") && !text.contains("8 MiB"),
         "{text}"
     );
 }
@@ -318,9 +321,11 @@ fn doc_set_reads_its_value_up_to_the_limit() {
     use std::io::Write;
     use std::process::Stdio;
     let dir = config("doc-set-input");
+    let address = format!("--rex={}", dir.join("missing.sock").display());
     let with_input = |size: usize| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_dgr"))
             .args(common::behind_shell(&[
+                &address,
                 "doc",
                 "set",
                 "notes",
@@ -357,10 +362,10 @@ fn doc_set_reads_its_value_up_to_the_limit() {
         stderr(&long)
     );
     let exact = with_input(limit);
-    assert_eq!(exact.status.code(), Some(2));
+    assert_eq!(exact.status.code(), Some(1));
     let text = stderr(&exact);
     assert!(
-        text.contains("--herdr") && !text.contains("1 MiB"),
+        text.contains("cannot open the connection") && !text.contains("1 MiB"),
         "{text}"
     );
 }
@@ -510,11 +515,19 @@ fn file_write_needs_a_path_and_one_source() {
 #[test]
 fn file_write_reads_a_file_up_to_the_limit() {
     let dir = config("file-write-file");
+    let address = format!("--rex={}", dir.join("missing.sock").display());
     let limit = 8 << 20;
     let write = |path: &Path| {
         run(
             &dir,
-            &["file", "write", "/tmp/x", "--from", path.to_str().unwrap()],
+            &[
+                &address,
+                "file",
+                "write",
+                "/tmp/x",
+                "--from",
+                path.to_str().unwrap(),
+            ],
         )
     };
 
@@ -543,10 +556,10 @@ fn file_write_reads_a_file_up_to_the_limit() {
     let exact = dir.join("exact.bin");
     std::fs::write(&exact, vec![0u8; limit]).unwrap();
     let output = write(&exact);
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(1));
     let text = stderr(&output);
     assert!(
-        text.contains("--herdr") && !text.contains("8 MiB"),
+        text.contains("cannot open the connection") && !text.contains("8 MiB"),
         "{text}"
     );
 }
@@ -558,11 +571,12 @@ fn file_write_reads_stdin_up_to_the_limit() {
     use std::io::Write;
     use std::process::Stdio;
     let dir = config("file-write-stdin");
+    let address = format!("--rex={}", dir.join("missing.sock").display());
     let limit = 8 << 20;
     let with_input = |size: usize| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_dgr"))
             .args(common::behind_shell(&[
-                "file", "write", "/tmp/x", "--stdin",
+                &address, "file", "write", "/tmp/x", "--stdin",
             ]))
             .env("DGR_CONFIG_DIR", &dir)
             .env_remove("DGR_BACKEND")
@@ -588,8 +602,12 @@ fn file_write_reads_stdin_up_to_the_limit() {
         stderr(&long)
     );
     let exact = with_input(limit);
-    assert_eq!(exact.status.code(), Some(2));
-    assert!(stderr(&exact).contains("--herdr"), "{}", stderr(&exact));
+    assert_eq!(exact.status.code(), Some(1));
+    let text = stderr(&exact);
+    assert!(
+        text.contains("cannot open the connection") && !text.contains("8 MiB"),
+        "{text}"
+    );
 }
 
 /// A put needs exactly one place for the content, and a name when the content comes from the pipe; the command line
@@ -621,8 +639,20 @@ fn put_needs_one_source_and_a_name_for_stdin() {
 #[test]
 fn put_reads_a_file_up_to_the_limit() {
     let dir = config("put-file");
+    let address = format!("--rex={}", dir.join("missing.sock").display());
     let limit = 8 << 20;
-    let put = |path: &Path| run(&dir, &["put", "herdr:t1", "--file", path.to_str().unwrap()]);
+    let put = |path: &Path| {
+        run(
+            &dir,
+            &[
+                &address,
+                "put",
+                "herdr:t1",
+                "--file",
+                path.to_str().unwrap(),
+            ],
+        )
+    };
 
     let long = dir.join("long.bin");
     std::fs::write(&long, vec![0u8; limit + 1]).unwrap();
@@ -649,10 +679,10 @@ fn put_reads_a_file_up_to_the_limit() {
     let exact = dir.join("exact.bin");
     std::fs::write(&exact, vec![0u8; limit]).unwrap();
     let output = put(&exact);
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(1));
     let text = stderr(&output);
     assert!(
-        text.contains("--herdr") && !text.contains("8 MiB"),
+        text.contains("cannot open the connection") && !text.contains("8 MiB"),
         "{text}"
     );
 }
@@ -664,11 +694,12 @@ fn put_reads_stdin_up_to_the_limit() {
     use std::io::Write;
     use std::process::Stdio;
     let dir = config("put-stdin");
+    let address = format!("--rex={}", dir.join("missing.sock").display());
     let limit = 8 << 20;
     let with_input = |size: usize| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_dgr"))
             .args(common::behind_shell(&[
-                "put", "herdr:t1", "--stdin", "--name", "a.bin",
+                &address, "put", "herdr:t1", "--stdin", "--name", "a.bin",
             ]))
             .env("DGR_CONFIG_DIR", &dir)
             .env_remove("DGR_BACKEND")
@@ -694,8 +725,12 @@ fn put_reads_stdin_up_to_the_limit() {
         stderr(&long)
     );
     let exact = with_input(limit);
-    assert_eq!(exact.status.code(), Some(2));
-    assert!(stderr(&exact).contains("--herdr"), "{}", stderr(&exact));
+    assert_eq!(exact.status.code(), Some(1));
+    let text = stderr(&exact);
+    assert!(
+        text.contains("cannot open the connection") && !text.contains("8 MiB"),
+        "{text}"
+    );
 }
 
 /// A connection is saved, listed, made current, given write permission and forgotten.

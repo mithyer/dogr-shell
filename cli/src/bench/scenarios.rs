@@ -211,6 +211,29 @@ impl Plan {
             over_ssh: false,
         }
     }
+
+    /// Checks every part of the plan that can be validated without a backend: sample count, history list, `scale`
+    /// pane counts and probe path syntax.
+    ///
+    /// Returns `Ok` when the plan is valid, or an invalid-input error (exit status 2).
+    // TEST:cli_preflight[bench_run_validates_plan_arguments_before_connecting]
+    pub fn check(&self) -> Result<(), Error> {
+        if self.samples == 0 || self.histories.is_empty() {
+            return Err(usage(
+                "a run needs at least one sample and one history size",
+            ));
+        }
+        if self.scenario == Scenario::Scale {
+            scale::check_panes(&self.panes)?;
+        }
+        let exe = self.probe_exe.to_string_lossy();
+        if exe.contains('\'') || exe.contains('\n') || exe.contains('\r') {
+            return Err(usage(
+                "the probe program's path must not contain a quote or a line break",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Runs a plan against a live backend and writes the records.
@@ -229,11 +252,7 @@ pub fn run(
     out: &mut dyn Write,
     notes: &mut dyn Write,
 ) -> Result<(), Error> {
-    if plan.samples == 0 || plan.histories.is_empty() {
-        return Err(usage(
-            "a run needs at least one sample and one history size",
-        ));
-    }
+    plan.check()?;
     let backend = live::snapshot(live)?.backend;
     // `transport` makes its own forwards, so its records say so whatever the direct connection is.
     let route = if plan.scenario == Scenario::Transport {

@@ -42,6 +42,35 @@ pub struct Stopped {
     pub left: Vec<u32>,
 }
 
+/// Checks that the program flag matches the selected scratch backend, so passing `--rex-program` for `herdr` or
+/// `--hc` for `rex` is refused with status 2 instead of silently ignored.
+///
+/// * `backend` - the scratch backend requested.
+/// * `hc` - whether `--hc` was supplied.
+/// * `rex_program` - whether `--rex-program` was supplied.
+///
+/// Returns an invalid-input error when the wrong backend's program flag was passed.
+// TEST:cli_preflight[scratch_start_rejects_program_flag_for_the_other_backend]
+pub fn check_program_flags(
+    backend: BackendChoice,
+    hc: Option<&Path>,
+    rex_program: Option<&Path>,
+) -> Result<(), Error> {
+    match backend {
+        BackendChoice::Herdr if rex_program.is_some() => Err(Error::new(
+            dogr_shell::ErrorKind::Unsupported,
+            "--rex-program belongs to `scratch start rex`; use --hc for herdr",
+        )
+        .with_action(dogr_shell::ActionRequired::InvalidInput)),
+        BackendChoice::Rex if hc.is_some() => Err(Error::new(
+            dogr_shell::ErrorKind::Unsupported,
+            "--hc belongs to `scratch start herdr`; use --rex-program for rex",
+        )
+        .with_action(dogr_shell::ActionRequired::InvalidInput)),
+        _ => Ok(()),
+    }
+}
+
 /// Starts a scratch backend that stays until `scratch stop`.
 ///
 /// * `backend` - which backend to start.
@@ -63,6 +92,7 @@ pub fn start(
     config_dir: Option<&Path>,
 ) -> Result<Started, Error> {
     // Everything that can be wrong with the request is checked before a process is started.
+    check_program_flags(backend, hc, rex_program)?;
     if let Some(name) = use_name {
         saved::check_name(name)?;
     }

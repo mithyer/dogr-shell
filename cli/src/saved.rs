@@ -200,6 +200,7 @@ impl SavedConnection {
         ssh: &SshFlags,
         write: bool,
     ) -> Result<SavedConnection, Error> {
+        let mut is_ssh_rex = false;
         let (kind, address) = match (herdr, rex) {
             (Some(session), None) => {
                 // A blank session stays blank: it means "as `hc` would pick", decided at every use.
@@ -210,7 +211,7 @@ impl SavedConnection {
                 (SavedKind::Herdr, address)
             }
             (None, Some(Some(text))) => {
-                source::parse_rex(text)?;
+                is_ssh_rex = matches!(source::parse_rex(text)?, RexAddress::Ssh(_));
                 (SavedKind::Rex, text.to_owned())
             }
             (None, Some(None)) => (SavedKind::Rex, String::new()),
@@ -220,6 +221,11 @@ impl SavedConnection {
                 ));
             }
         };
+        if (ssh.config.is_some() || ssh.identity.is_some()) && !is_ssh_rex {
+            return Err(invalid(
+                "--ssh-config and --ssh-identity apply only to an ssh:// Rex address",
+            ));
+        }
         Ok(SavedConnection {
             kind,
             address,

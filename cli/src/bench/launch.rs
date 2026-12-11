@@ -74,6 +74,57 @@ pub fn parse_grid(text: &str) -> Result<Size, Error> {
     Ok(Size { cols, rows })
 }
 
+/// Checks target flag combinations that are invalid without looking up a backend socket or starting a scratch
+/// instance: `--transport ssh` with `transport` or a live target, a live target without `--allow-attach`, a live
+/// target combined with `--backend`, or no target at all.
+///
+/// * `has_named` - whether `--herdr` or `--rex` was given.
+/// * `backend` - whether `--backend` was given.
+/// * `allow_attach` - whether `--allow-attach` was given.
+/// * `transport` - the chosen transport.
+/// * `scenario` - the chosen scenario.
+///
+/// Returns an invalid-input error (exit status 2) when the flags contradict each other or miss a required choice.
+// TEST:cli_preflight[bench_run_validates_target_flags_before_discovering_herdr]
+pub fn check_target_flags(
+    has_named: bool,
+    backend: Option<BackendChoice>,
+    allow_attach: bool,
+    transport: TransportChoice,
+    scenario: Scenario,
+) -> Result<(), Error> {
+    if transport == TransportChoice::Ssh {
+        if scenario == Scenario::Transport {
+            return Err(usage(
+                "the transport scenario makes its own forwards and measures the direct connection's terminal; leave out --transport ssh",
+            ));
+        }
+        if has_named {
+            return Err(usage(
+                "--transport ssh needs a scratch instance (--backend): it forwards through a scratch ssh server",
+            ));
+        }
+    }
+    if has_named {
+        if backend.is_some() {
+            return Err(usage(
+                "--backend chooses what to start; leave it out with --herdr or --rex",
+            ));
+        }
+        if !allow_attach {
+            return Err(usage(
+                "this runs on a backend that is already running: it adds a terminal there and removes it \
+                 again; add --allow-attach to agree, or omit --herdr/--rex to use a scratch instance",
+            ));
+        }
+    } else if backend.is_none() {
+        return Err(usage(
+            "choose --backend herdr or rex (a scratch instance is started), or --herdr/--rex with --allow-attach",
+        ));
+    }
+    Ok(())
+}
+
 /// Runs a plan where the target says.
 ///
 /// * `target` - where to run.
@@ -90,31 +141,16 @@ pub fn run_target(
     out: &mut dyn Write,
     notes: &mut dyn Write,
 ) -> Result<(), Error> {
-    if target.transport == TransportChoice::Ssh {
-        if plan.scenario == Scenario::Transport {
-            return Err(usage(
-                "the transport scenario makes its own forwards and measures the direct connection's terminal; leave out --transport ssh",
-            ));
-        }
-        if target.named.is_some() {
-            return Err(usage(
-                "--transport ssh needs a scratch instance (--backend): it forwards through a scratch ssh server",
-            ));
-        }
-    }
+    plan.check()?;
+    check_target_flags(
+        target.named.is_some(),
+        target.backend,
+        target.allow_attach,
+        target.transport,
+        plan.scenario,
+    )?;
     match &target.named {
         Some(source) if source.is_live() => {
-            if !target.allow_attach {
-                return Err(usage(
-                    "this runs on a backend that is already running: it adds a terminal there and removes it \
-                     again; add --allow-attach to agree, or omit --herdr/--rex to use a scratch instance",
-                ));
-            }
-            if target.backend.is_some() {
-                return Err(usage(
-                    "--backend chooses what to start; leave it out with --herdr or --rex",
-                ));
-            }
             let live = live::open(source, &target.ssh)?;
             // `reconnect` puts a relay in front of the backend's socket, so it must know where it is.
             let mut plan = plan.clone();

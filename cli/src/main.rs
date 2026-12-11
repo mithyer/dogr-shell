@@ -140,6 +140,28 @@ impl AddressArgs {
         self.herdr.is_some() || self.rex.is_some()
     }
 
+    /// Whether `--ssh-config` or `--ssh-identity` is given.
+    fn has_ssh(&self) -> bool {
+        self.ssh_config.is_some() || self.ssh_identity.is_some()
+    }
+
+    /// Checks the syntax and mutual exclusion of `--herdr` and `--rex` without probing the disk or spawning `rex`.
+    ///
+    /// Returns an invalid-input error (exit status 2) when both flags are given, a session name is invalid, or an
+    /// explicit Rex address cannot be parsed.
+    // TEST:cli_preflight[herdr_discovery_does_not_hide_invalid_arguments, bare_rex_discovery_does_not_hide_invalid_arguments, bench_run_validates_target_flags_before_discovering_herdr]
+    fn check_syntax(&self) -> Result<(), Error> {
+        match (&self.herdr, &self.rex) {
+            (Some(_), Some(_)) => Err(source_error("choose one address: --herdr or --rex")),
+            (Some(session), None) => {
+                let env = std::env::var("HC_SESSION").ok();
+                source::herdr_session(session.as_deref(), env.as_deref()).map(|_| ())
+            }
+            (None, Some(Some(text))) => source::parse_rex(text).map(|_| ()),
+            (None, Some(None)) | (None, None) => Ok(()),
+        }
+    }
+
     /// The address the flags name, when they name one. The socket of `--herdr` and the server of a bare `--rex` are
     /// looked for now, so a backend that is not running is reported here.
     ///
@@ -188,14 +210,13 @@ struct SourceArgs {
 }
 
 impl SourceArgs {
-    /// The source the flags name, when they name one. `-c NAME` is not one of them: it names a saved connection, which
-    /// [`saved_choice`](Self::saved_choice) reads.
+    /// Checks the syntax and mutual exclusion of source flags without touching disk sockets, spawning `rex` or
+    /// reading `connections.json`.
     ///
-    /// Returns `None` when no flag names a source, and an error when more than one (`-c` included) does, or when `-c`
-    /// is given an empty name.
-    // TEST:cli[two_sources_are_refused]
-    // TEST:cli_preflight[conflicting_sources_are_rejected_before_reading_stdin, an_empty_connection_name_does_not_fall_back_to_current]
-    fn named_source(&self) -> Result<Option<Source>, Error> {
+    /// Returns an invalid-input error (exit status 2) for an empty `-c`, conflicting sources, an invalid `--herdr`
+    /// session name, or an unparseable `--rex=<address>`.
+    // TEST:cli_preflight[conflicting_sources_are_rejected_before_reading_stdin, an_empty_connection_name_does_not_fall_back_to_current, herdr_discovery_does_not_hide_invalid_arguments, bare_rex_discovery_does_not_hide_invalid_arguments]
+    fn check_syntax(&self) -> Result<(), Error> {
         // An empty name is a mistake, not "no name": a script whose variable came out empty must not quietly follow the
         // current connection, which may be another machine. (`DGR_BACKEND=` empty is a different case: an environment
         // that is set and empty is how a shell says "unset", and it is read that way.)
@@ -219,6 +240,54 @@ impl SourceArgs {
                 "choose one source: --stub, --fixture, --herdr, --rex or -c NAME",
             ));
         }
+        self.address.check_syntax()
+    }
+
+    /// Checks that a terminal command has a usable backend choice before any standard input or local file is read,
+    /// without probing live sockets or spawning `rex`.
+    ///
+    /// Refuses sample sources (`--stub`, `--fixture`), a missing backend choice and an unknown saved connection name.
+    /// When `--herdr` or `--rex` was given explicitly, `connections.json` is not read.
+    // TEST:cli_preflight[sample_sources_are_rejected_before_reading_stdin_or_files, missing_backend_is_rejected_before_reading_stdin, unknown_saved_connection_is_rejected_before_reading_stdin]
+    fn check_terminal_source(&self) -> Result<(), Error> {
+        self.check_syntax()?;
+        if self.stub.is_some() || self.fixture.is_some() {
+            return Err(source_error(
+                "a stub or a world file has no terminals; use --herdr or --rex",
+            ));
+        }
+        if self.address.is_named() {
+            return Ok(());
+        }
+        let env_name = std::env::var(saved::BACKEND_VARIABLE).ok();
+        let name = self.conn.clone().or(env_name);
+        let saved = match saved::config_dir() {
+            Ok(dir) => Saved::load(&dir)?,
+            Err(error) if name.as_deref().is_some_and(|name| !name.is_empty()) => {
+                return Err(error);
+            }
+            Err(_) => Saved::default(),
+        };
+        if let Some(name) = name.as_deref().filter(|name| !name.is_empty()) {
+            saved.get(name)?;
+            Ok(())
+        } else if let Some(current) = &saved.current {
+            saved.get(current)?;
+            Ok(())
+        } else {
+            Err(term::no_backend())
+        }
+    }
+
+    /// The source the flags name, when they name one. `-c NAME` is not one of them: it names a saved connection, which
+    /// [`saved_choice`](Self::saved_choice) reads.
+    ///
+    /// Returns `None` when no flag names a source, and an error when more than one (`-c` included) does, or when `-c`
+    /// is given an empty name.
+    // TEST:cli[two_sources_are_refused]
+    // TEST:cli_preflight[conflicting_sources_are_rejected_before_reading_stdin, an_empty_connection_name_does_not_fall_back_to_current]
+    fn named_source(&self) -> Result<Option<Source>, Error> {
+        self.check_syntax()?;
         if let Some(path) = &self.fixture {
             return Ok(Some(Source::Fixture(path.clone())));
         }
@@ -1531,13 +1600,15 @@ fn run(cli: &Cli, out: &mut impl Write, is_terminal: bool) -> Result<u8, Error> 
 // TEST:cli_terminals[a_request_becomes_a_command]
 fn run_shell(ctx: &Ctx, out: &mut impl Write, is_terminal: bool) -> Result<u8, Error> {
     if let Some((mut request, force)) = ctx.command.request() {
-        // What cannot be done is said first: before a pipe or a file is read, and before any backend is looked for.
-        // A person who pipes a large file into a request that is refused anyway should not wait for the pipe.
+        // What cannot be done is said first: before a pipe or a file is read, and before any backend socket is probed
+        // or `rex` is spawned. A person who pipes a large file into a request that is refused anyway should not wait.
         refuse_redaction(ctx, &request)?;
-        // Two sources, or an empty `-c`, are as knowable as an argument: the choice is read now and only its result is
-        // used later, so a contradiction never waits for a producer (D30).
-        ctx.named_source()?;
+        // Conflicting sources, an empty `-c`, or bad address syntax are refused without probing a socket.
+        ctx.source.check_syntax()?;
         request.check_arguments()?;
+        // Sample data (`--stub`, `--fixture`), no backend chosen, or an unknown `-c` name cannot run a terminal
+        // command and must be refused before waiting on standard input or opening a local file.
+        ctx.source.check_terminal_source()?;
         // The input is read before any connection is made, so a slow pipe does not hold a backend open, and a too
         // long one is refused before anything is sent.
         match &mut request {
@@ -1704,8 +1775,11 @@ fn show(ctx: &Ctx, opened: &Opened, out: &mut impl Write, is_terminal: bool) -> 
         }
         ShellCommand::Watch { count } => match opened {
             Opened::Live(live) => watch_live(live.as_ref(), *count, ctx.redact, out),
-            // A world that is data never changes: it is printed once, the same line a watch would print first.
+            // A world that is data never changes: it is printed once, unless `--count 0` asked for none.
             Opened::Data(_) => {
+                if *count == Some(0) {
+                    return Ok(());
+                }
                 let mut world = opened.world()?;
                 if ctx.redact {
                     world = world.redacted();
@@ -1816,16 +1890,12 @@ fn run_terminal(
     is_terminal: bool,
 ) -> Result<u8, Error> {
     // The refusals of `--redact` and the checks of the command line alone have been made by `run_shell`, before any
-    // input was read (see `refuse_redaction` and `term::Request::check_arguments`).
-    // The texts of an edit go in pairs; a line that does not pair them is refused before a backend is looked for.
-    if let term::Request::FileEdit { old, new, .. } = request {
-        term::check_edit_pairs(old, new)?;
-    }
+    // input was read (see `refuse_redaction`, `SourceArgs::check_terminal_source` and `term::Request::check_arguments`).
     let chosen = ctx
         .saved_choice(ctx.named_source()?)?
         .ok_or_else(term::no_backend)?;
-    let terminals = live::open(&chosen.source, &chosen.ssh)?;
     let dir = saved::config_dir()?;
+    let terminals = live::open(&chosen.source, &chosen.ssh)?;
     let mut done = term::run(&chosen, terminals.as_ref(), request, force, &dir);
     terminals.close();
     for warning in &done.warnings {
@@ -1899,18 +1969,25 @@ fn run_use(
     out: &mut impl Write,
     is_terminal: bool,
 ) -> Result<(), Error> {
+    // Validate the requested action, name and address flags before reading `connections.json`, so an invalid command
+    // line exits 2 even when the address book on disk is damaged.
+    enum UseAction<'a> {
+        Show,
+        Forget(&'a str),
+        Save(&'a str, SavedConnection),
+        AllowWrite(&'a str),
+        Select(&'a str),
+    }
+
     // `use` has no --stub or --fixture of its own, so the only addresses it can be given are a herdr-core and a Rex.
     let address = args.address.is_named();
-    let dir = saved::config_dir()?;
-    let mut saved = Saved::load(&dir)?;
+    let has_ssh = args.address.has_ssh();
     let name = args.name.as_deref();
-    let changed = match (name, address, args.list, args.forget) {
-        (_, _, true, false) if name.is_none() && !address && !args.write => false,
-        (Some(name), false, false, true) if !args.write => {
-            saved.forget(name)?;
-            true
-        }
+    let action = match (name, address, args.list, args.forget) {
+        (_, _, true, false) if name.is_none() && !address && !args.write => UseAction::Show,
+        (Some(name), false, false, true) if !args.write => UseAction::Forget(name),
         (Some(name), true, false, false) => {
+            saved::check_name(name)?;
             let connection = SavedConnection::from_flags(
                 args.address
                     .herdr
@@ -1920,26 +1997,46 @@ fn run_use(
                 &args.address.ssh(),
                 args.write,
             )?;
-            saved.save(name, connection)?;
-            true
+            UseAction::Save(name, connection)
         }
         // `--write` alone turns the permission on for a connection that is already saved.
-        (Some(name), false, false, false) if args.write => {
-            let mut connection = saved.get(name)?.clone();
-            connection.write = true;
-            saved.save(name, connection)?;
-            true
-        }
-        (Some(name), false, false, false) => {
-            saved.select(name)?;
-            true
-        }
-        (None, false, false, false) if !args.write => false,
+        (Some(name), false, false, false) if args.write => UseAction::AllowWrite(name),
+        (Some(name), false, false, false) => UseAction::Select(name),
+        (None, false, false, false) if !args.write => UseAction::Show,
         _ => {
             return Err(source_error(
                 "use: `dgr use NAME --herdr[=SESSION]|--rex[=ADDRESS] [--write]` saves, `dgr use NAME` selects, \
                  `dgr use NAME --write` allows changes, `dgr use NAME --forget` forgets, `dgr use --list` lists",
             ));
+        }
+    };
+    if has_ssh && !matches!(action, UseAction::Save(_, _)) {
+        return Err(source_error(
+            "--ssh-config and --ssh-identity apply only when saving an ssh:// Rex address",
+        ));
+    }
+
+    let dir = saved::config_dir()?;
+    let mut saved = Saved::load(&dir)?;
+    let changed = match action {
+        UseAction::Show => false,
+        UseAction::Forget(name) => {
+            saved.forget(name)?;
+            true
+        }
+        UseAction::Save(name, connection) => {
+            saved.save(name, connection)?;
+            true
+        }
+        UseAction::AllowWrite(name) => {
+            let mut connection = saved.get(name)?.clone();
+            connection.write = true;
+            saved.save(name, connection)?;
+            true
+        }
+        UseAction::Select(name) => {
+            saved.select(name)?;
+            true
         }
     };
     if changed {
@@ -1973,6 +2070,15 @@ fn run_scratch(
     let human = is_terminal && !cli.json;
     match command {
         ScratchCommand::Start(args) => {
+            // Check local flags before requiring a config directory or resolving the backend program.
+            scratch::check_program_flags(
+                args.backend,
+                args.hc.as_deref(),
+                args.rex_program.as_deref(),
+            )?;
+            if let Some(name) = args.use_name.as_deref() {
+                saved::check_name(name)?;
+            }
             // The saved file is only needed (and only an error when missing) with `--use`.
             let dir = match &args.use_name {
                 Some(_) => Some(saved::config_dir()?),
@@ -2092,6 +2198,17 @@ fn run_bench(
             if !args.panes.is_empty() {
                 plan.panes = args.panes.clone();
             }
+            // Validate plan options, address syntax and target flag combinations before probing sockets or spawning
+            // a scratch backend.
+            plan.check()?;
+            args.address.check_syntax()?;
+            bench::check_target_flags(
+                args.address.is_named(),
+                args.backend,
+                args.allow_attach,
+                args.transport,
+                args.scenario,
+            )?;
             let target = Target {
                 named: args.address.named()?,
                 ssh: args.address.ssh(),

@@ -1455,10 +1455,10 @@ twelve tests then fail again); no machine or backend state needs restoring.
 
 ### 11.4 Third-round preflight and CLI regressions (2026-12-11)
 
-**Status: unfixed (2026-12-11).** The starting commit is `fa6c1b5`, where all 584 existing tests pass (including all 23
-first- and second-round cases in `cli/tests/cli_preflight.rs`) and 58 live tests are ignored. This round adds 26
-ordinary, failing regression tests (25 black-box cases in `cli/tests/cli_preflight.rs` and 1 unit test in
-`cli/src/term.rs`), with no production changes yet.
+**Status: fixed (2026-12-11).** The starting commit is `fa6c1b5`, where all 584 existing tests pass (including all 23
+first- and second-round cases in `cli/tests/cli_preflight.rs`) and 58 live tests are ignored. The 26 ordinary,
+failing regression tests (25 black-box cases in `cli/tests/cli_preflight.rs` and 1 unit test in `cli/src/term.rs`)
+were committed first as `6bb0bab`, with no production changes, and then fixed without weakening any assertion.
 
 | Requirement | New tests | Verified behavior at `fa6c1b5` |
 |---|---:|---|
@@ -1475,11 +1475,35 @@ ordinary, failing regression tests (25 black-box cases in `cli/tests/cli_preflig
 | `dgr scratch start` must validate `--use` names before requiring a config dir, and reject the other backend's program flag. | 2 | Bad `--use` with unset `HOME`/`XDG_CONFIG_HOME`/`DGR_CONFIG_DIR` exits 1 (`no place for the saved files`); `--rex-program` on `herdr` and `--hc` on `rex` are ignored instead of refused with status 2. |
 | A damaged `made.json` must not break read-only commands (`ls`) or `--force` commands (`kill --force`). | 1 | `term::run` unconditionally calls `Made::load(dir)?`, failing read-only and forced commands with a `Protocol` error. |
 
+**The fix.** All changes stay inside `cli/src` (plus updating the six input-limit tests in `cli/tests/cli_terminals.rs`):
+
+| Cause | Change |
+|---|---|
+| `SourceArgs::named_source` probed `--herdr` sockets and spawned `rex` before `check_arguments`, while sample/missing/unknown sources were only checked after reading stdin or local files. | Split `AddressArgs::check_syntax` and `SourceArgs::check_syntax` / `check_terminal_source` from live discovery. `run_shell` now runs `refuse_redaction`, `check_syntax`, `check_arguments`, and `check_terminal_source` before reading stdin or opening local files, without touching `connections.json` when an explicit backend flag is present. |
+| `Request::check_arguments` and `check_input` did not yet cover `null` documents, file start/path rules, empty `--old`, `put --name` containing `/`, `--on ""`, `machine` fields/selectors or empty/whitespace terminal addresses. | Extended `Request::check_arguments` and `Request::check_input` in `cli/src/term.rs` with shared validators matching the library's own `InvalidInput` rules. |
+| `Opened::Data(_)` ignored `--count 0` in `show` for `ShellCommand::Watch`. | Return early without writing a world when `count == Some(0)`. |
+| `run_use` loaded `connections.json` before validating its flags and never checked stray `--ssh-config`/`--ssh-identity` flags. | Validate the `use` action, connection name, address flags and SSH options (also enforced in `SavedConnection::from_flags`) before loading `connections.json`. |
+| `run_bench` probed `--herdr`/`--rex` and connected before validating plan options and target flag combinations. | Added `Plan::check` and `bench::check_target_flags` (checking `--backend` conflicts ahead of `--allow-attach`) and called both plus `AddressArgs::check_syntax` before `AddressArgs::named`. |
+| `run_scratch` called `saved::config_dir()?` before checking `--use` name validity, and ignored mismatched `--hc`/`--rex-program` flags. | Added `scratch::check_program_flags` and validated both program flags and `--use` name before resolving the config directory. |
+| `term::run` unconditionally loaded `made.json`, and `run_terminal` called `saved::config_dir()?` after opening the connection. | Load `made.json` only when the command actually checks ownership (writable, supported, non-forced mutating command); resolve `saved::config_dir()?` before `live::open`. |
+
+Six older size-boundary tests in `cli/tests/cli_terminals.rs` (`exec_reads_its_input_up_to_the_limit`,
+`doc_set_reads_its_value_up_to_the_limit`, `file_write_reads_a_file_up_to_the_limit`,
+`file_write_reads_stdin_up_to_the_limit`, `put_reads_a_file_up_to_the_limit` and `put_reads_stdin_up_to_the_limit`)
+previously relied on reading stdin/files with no backend chosen; they now pass a private absent `--rex=<missing.sock>`
+so they keep testing the 1 MiB / 8 MiB boundary before connecting (exit 2 over the limit, exit 1 at the absent socket
+at the exact limit).
+
+**Verification.** After the fix, `TMPDIR=/tmp cargo test --locked --workspace --no-fail-fast` passes all **610** tests
+(584 existing + 26 new), with 0 failures and 58 ignored live tests. `cargo fmt --all --check`,
+`cargo clippy --locked --workspace --all-targets -- -D warnings` and `git diff --check` all pass.
+
 **Isolation and cleanup.** Every black-box case isolates `DGR_CONFIG_DIR`, `HOME` and `XDG_*`, removes `DGR_BACKEND`,
 `HC_SOCKET`, `HC_SESSION`, `DOGR_SHELL_HC` and `DOGR_SHELL_REX` (and sets an empty `PATH` for the bare `--rex` case),
 and deletes its folder on drop. Open-pipe tests kill and reap only their own child after three seconds. The unit test
 uses an in-memory `FakeTerminals` and removes its temporary folder before asserting. No backend, SSH connection or
-agent is started, and no ignored live test is enabled.
+agent is started, and no ignored live test is enabled. To roll back the fix, revert its commit (the 26 tests then fail
+again as at `6bb0bab`).
 
 ## 12. Benchmarks
 

@@ -593,11 +593,172 @@ fn key_list(keys: &[String]) -> Result<Vec<Key>, Error> {
 ///
 /// * `name` - the name as typed, or filled from the file's own.
 ///
-/// Returns the name; `Err` (exit status 2) when there is none or it is empty.
+/// Returns the name; `Err` (exit status 2) when there is none, it is empty, or it contains a folder separator.
+// TEST:cli_preflight[empty_put_name_is_rejected_before_reading_stdin, put_name_with_folder_separator_is_rejected_before_reading_stdin, put_name_with_folder_separator_is_rejected_before_opening_file]
 fn put_name(name: Option<&str>) -> Result<String, Error> {
-    name.filter(|name| !name.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| invalid("name the file with --name"))
+    let name = name
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| invalid("name the file with --name"))?;
+    if name.contains('/') {
+        return Err(invalid("the file name must be a name without a folder"));
+    }
+    Ok(name.to_owned())
+}
+
+/// Checks that a terminal address is not empty and carries no whitespace (neither backend accepts either).
+///
+/// * `text` - the terminal address as typed.
+///
+/// Returns an invalid-input error (exit status 2) for an empty or whitespace-containing address.
+// TEST:cli_preflight[empty_terminal_address_is_rejected_before_reading_stdin, empty_or_whitespace_terminal_addresses_are_rejected_before_connecting]
+fn check_terminal_address(text: &str) -> Result<(), Error> {
+    if text.is_empty() || text.contains(char::is_whitespace) {
+        return Err(invalid(format!("not a terminal address: {text:?}")));
+    }
+    Ok(())
+}
+
+/// Checks an optional `--on` machine selector: when present, it cannot be empty.
+///
+/// * `on` - the machine name or id as typed, or `None` for the backend's own host.
+///
+/// Returns an invalid-input error (exit status 2) for an empty selector.
+// TEST:cli_preflight[empty_on_machine_is_rejected_before_reading_stdin]
+fn check_on_machine(on: Option<&str>) -> Result<(), Error> {
+    if on == Some("") {
+        return Err(invalid("the machine's name or id is empty"));
+    }
+    Ok(())
+}
+
+/// Checks that a file mutation path has a sure starting point: non-empty path, non-empty `--cwd` when given, and
+/// `--cwd` whenever the path is not absolute (matching `dogr_shell::commands::file::needs_a_start`).
+///
+/// * `path` - the file path as typed.
+/// * `cwd` - the folder a relative path starts from, if given.
+///
+/// Returns an invalid-input error (exit status 2) when the path cannot be safely resolved.
+// TEST:cli_preflight[invalid_file_write_paths_are_rejected_before_reading_stdin, relative_file_write_is_rejected_before_opening_source_file, invalid_file_edit_paths_and_empty_old_are_rejected_before_connecting]
+fn check_file_start(path: &str, cwd: Option<&str>) -> Result<(), Error> {
+    if path.is_empty() {
+        return Err(invalid("the file needs a path"));
+    }
+    if cwd.is_some_and(str::is_empty) {
+        return Err(invalid("the folder to start from cannot be empty"));
+    }
+    if !path.starts_with('/') && cwd.is_none() {
+        return Err(invalid(format!(
+            "{path} is not an absolute path: give the whole path, or the folder it starts from with --cwd"
+        )));
+    }
+    Ok(())
+}
+
+/// Checks the path and optional `--cwd` of `file read`.
+///
+/// * `path` - the file path as typed.
+/// * `cwd` - the folder a relative path starts from, if given.
+///
+/// Returns an invalid-input error (exit status 2) when the path or `--cwd` is empty.
+// TEST:cli_preflight[empty_file_read_path_is_rejected_before_connecting]
+fn check_file_read_path(path: &str, cwd: Option<&str>) -> Result<(), Error> {
+    if path.is_empty() {
+        return Err(invalid("a file read needs a path"));
+    }
+    if cwd.is_some_and(str::is_empty) {
+        return Err(invalid("the folder to start from cannot be empty"));
+    }
+    Ok(())
+}
+
+/// Checks the `--old` and `--new` lists of `file edit`: equal counts, non-empty list, and no empty `--old` text.
+///
+/// * `old` - the texts to replace.
+/// * `new` - what takes the place of each of them.
+///
+/// Returns an invalid-input error (exit status 2) when the lists do not pair or any `old` text is empty.
+// TEST:cli_preflight[herdr_discovery_does_not_hide_invalid_arguments, invalid_file_edit_paths_and_empty_old_are_rejected_before_connecting]
+fn check_edit_texts(old: &[String], new: &[String]) -> Result<(), Error> {
+    check_edit_pairs(old, new)?;
+    if let Some(at) = old.iter().position(String::is_empty) {
+        return Err(invalid(format!(
+            "replacement {} has an empty old text",
+            at + 1
+        )));
+    }
+    Ok(())
+}
+
+/// Checks a `doc set` value that has already been parsed as JSON: `null` is refused because writing `null` would
+/// delete the document (D39).
+///
+/// * `value` - the parsed JSON document value.
+///
+/// Returns an invalid-input error (exit status 2) when the value is `null`.
+// TEST:cli_preflight[null_document_value_is_rejected_before_connecting, null_piped_document_is_rejected_before_connecting]
+fn check_non_null_document(value: &serde_json::Value) -> Result<(), Error> {
+    if value.is_null() {
+        return Err(invalid(
+            "a null value would delete the document; a document is written with a value that is not null",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks the backend-independent rules of `machine add`: no blank text fields, no mixing of herdr-core fields with
+/// Rex `--endpoint`, and at least one way to reach the machine.
+///
+/// * `add` - the machine-add fields as typed.
+///
+/// Returns an invalid-input error (exit status 2) when the fields are blank, empty or contradictory.
+// TEST:cli_preflight[invalid_machine_add_arguments_are_rejected_before_connecting]
+fn check_machine_add(add: &MachineAdd) -> Result<(), Error> {
+    add.check_texts()?;
+    let has_herdr =
+        add.target.is_some() || add.via.is_some() || add.session.is_some() || add.temporary;
+    let has_rex = !add.endpoints.is_empty();
+    if has_herdr && has_rex {
+        return Err(invalid(
+            "endpoints belong to a Rex host; herdr-core takes --ssh or --via",
+        ));
+    }
+    if add.target.is_some() && add.via.is_some() {
+        return Err(invalid(
+            "give either an ssh destination or a command to reach the machine, not both",
+        ));
+    }
+    if add.target.is_none() && add.via.is_none() && !has_rex {
+        return Err(invalid(
+            "give --ssh or --via (herdr-core), or --endpoint (Rex) to reach the machine",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks that a machine selector (`machine rm`, `machine connect`, `machine rename`) is not empty.
+///
+/// * `machine` - the machine id or name as typed.
+///
+/// Returns an invalid-input error (exit status 2) when empty.
+// TEST:cli_preflight[empty_machine_selectors_and_new_names_are_rejected_before_connecting]
+fn check_machine_selector(machine: &str) -> Result<(), Error> {
+    if machine.is_empty() {
+        return Err(invalid("the machine's name or id is empty"));
+    }
+    Ok(())
+}
+
+/// Checks that the new name of `machine rename` is not empty.
+///
+/// * `name` - the new name as typed.
+///
+/// Returns an invalid-input error (exit status 2) when empty or whitespace-only.
+// TEST:cli_preflight[empty_machine_selectors_and_new_names_are_rejected_before_connecting]
+fn check_machine_new_name(name: &str) -> Result<(), Error> {
+    if name.trim().is_empty() {
+        return Err(invalid("the machine's new name is empty"));
+    }
+    Ok(())
 }
 
 /// Builds the job of `exec` from its flags, without its input, and checks the parts a flag can get wrong.
@@ -677,29 +838,43 @@ impl Request {
     // TEST:term[the_arguments_are_checked_before_any_input_is_read]
     pub fn check_arguments(&self) -> Result<(), Error> {
         match self {
+            Request::Ls | Request::MachineLs => {}
+            Request::Get { terminal }
+            | Request::Kill { terminal }
+            | Request::Rm { terminal }
+            | Request::Keep { terminal, .. }
+            | Request::Send { terminal, .. }
+            | Request::Interrupt { terminal }
+            | Request::Read { terminal, .. } => {
+                check_terminal_address(terminal)?;
+            }
             Request::Run { labels, size, .. } => {
                 label_pairs(labels)?;
                 if let Some(size) = size {
                     crate::bench::parse_grid(size)?;
                 }
             }
-            Request::Label { labels, .. } => {
+            Request::Label { terminal, labels } => {
+                check_terminal_address(terminal)?;
                 label_pairs_needed(labels)?;
             }
-            Request::Keys { keys, .. } => {
+            Request::Keys { terminal, keys } => {
+                check_terminal_address(terminal)?;
                 key_list(keys)?;
             }
             Request::Wait {
+                terminal,
                 idle,
                 done,
                 blocked,
                 output,
                 timeout_secs,
-                ..
             } => {
+                check_terminal_address(terminal)?;
                 wait_spec(*idle, *done, *blocked, output.as_deref(), *timeout_secs)?;
             }
             Request::Exec {
+                on,
                 cwd,
                 env,
                 timeout_secs,
@@ -707,52 +882,134 @@ impl Request {
                 argv,
                 ..
             } => {
+                check_on_machine(on.as_deref())?;
                 // The input is not here yet (it comes through the standard input), and has no part in the checks.
                 exec_job(cwd, env, *timeout_secs, line, argv)?.to_request()?;
             }
-            // A name that was typed and is empty can never name a file. A name that was not typed is filled from the
-            // file (`--file`) or required by the command line (`--stdin`), and `to_command` sees the result.
-            Request::Put {
-                name: Some(name), ..
-            } => {
-                put_name(Some(name.as_str()))?;
+            // A name that was typed is checked at once (empty or carrying `/`). A name that was not typed is filled
+            // from the file (`--file`) or required by the command line (`--stdin`), and `to_command` sees the result.
+            Request::Put { terminal, name, .. } => {
+                check_terminal_address(terminal)?;
+                if let Some(name) = name {
+                    put_name(Some(name.as_str()))?;
+                }
             }
-            // A value from the standard input is read later and checked by `to_command`.
+            Request::FileRead { on, path, cwd, .. } => {
+                check_on_machine(on.as_deref())?;
+                check_file_read_path(path, cwd.as_deref())?;
+            }
+            Request::FileEdit {
+                on,
+                path,
+                cwd,
+                old,
+                new,
+            } => {
+                check_on_machine(on.as_deref())?;
+                check_file_start(path, cwd.as_deref())?;
+                check_edit_texts(old, new)?;
+            }
+            Request::FileWrite { on, path, cwd, .. } => {
+                check_on_machine(on.as_deref())?;
+                check_file_start(path, cwd.as_deref())?;
+            }
+            Request::DocGet { on, .. } => {
+                check_on_machine(on.as_deref())?;
+            }
+            // A value from the standard input is read later and checked by `check_input` and `to_command`.
             Request::DocSet {
+                on,
                 value,
                 stdin: false,
                 ..
             } => {
-                document_value(value.as_deref().unwrap_or_default())?;
+                check_on_machine(on.as_deref())?;
+                let parsed = document_value(value.as_deref().unwrap_or_default())?;
+                check_non_null_document(&parsed)?;
             }
-            Request::Layout(LayoutRequest::Split { ratio, .. })
-            | Request::Layout(LayoutRequest::Move { ratio, .. }) => {
+            Request::DocSet {
+                on, stdin: true, ..
+            } => {
+                check_on_machine(on.as_deref())?;
+            }
+            Request::MachineAdd {
+                name,
+                ssh,
+                via,
+                session,
+                temporary,
+                endpoints,
+            } => {
+                check_machine_add(&MachineAdd {
+                    name: name.clone(),
+                    target: ssh.clone(),
+                    via: via.clone(),
+                    session: session.clone(),
+                    temporary: *temporary,
+                    endpoints: endpoints.clone(),
+                })?;
+            }
+            Request::MachineRm { machine } | Request::MachineConnect { machine } => {
+                check_machine_selector(machine)?;
+            }
+            Request::MachineRename { machine, name } => {
+                check_machine_selector(machine)?;
+                check_machine_new_name(name)?;
+            }
+            Request::Layout(LayoutRequest::Split { anchor, ratio, .. }) => {
+                check_terminal_address(anchor)?;
                 if let Some(ratio) = ratio {
                     checked_ratio(*ratio)?;
                 }
             }
-            Request::Layout(LayoutRequest::Resize { ratio, .. }) => {
+            Request::Layout(LayoutRequest::Move {
+                terminal,
+                anchor,
+                ratio,
+                ..
+            }) => {
+                check_terminal_address(terminal)?;
+                check_terminal_address(anchor)?;
+                if let Some(ratio) = ratio {
+                    checked_ratio(*ratio)?;
+                }
+            }
+            Request::Layout(LayoutRequest::Swap { first, second }) => {
+                check_terminal_address(first)?;
+                check_terminal_address(second)?;
+            }
+            Request::Layout(LayoutRequest::Resize {
+                before,
+                after,
+                ratio,
+                ..
+            }) => {
+                check_terminal_address(before)?;
+                check_terminal_address(after)?;
                 checked_ratio(*ratio)?;
             }
-            _ => {}
+            Request::Layout(LayoutRequest::NewWindow { terminal }) => {
+                check_terminal_address(terminal)?;
+            }
         }
         Ok(())
     }
 
     /// Checks what only a finished read of the standard input can show, before a backend is looked for.
     ///
-    /// Today that is the document of `doc set --stdin`: it must be UTF-8 and JSON, as a `--value` must (the same
-    /// function and messages as [`Request::to_command`]). Every other request has nothing to say here.
+    /// Today that is the document of `doc set --stdin`: it must be UTF-8, JSON and not `null`, as a `--value` must.
+    /// Every other request has nothing to say here.
     ///
     /// Returns `Ok` when nothing is wrong, or the error (exit status 2).
-    // TEST:cli_preflight[invalid_piped_document_json_is_rejected_before_connecting, non_utf8_piped_documents_are_rejected_before_connecting]
+    // TEST:cli_preflight[invalid_piped_document_json_is_rejected_before_connecting, non_utf8_piped_documents_are_rejected_before_connecting, null_piped_document_is_rejected_before_connecting]
     // TEST:term[the_arguments_are_checked_before_any_input_is_read]
     pub fn check_input(&self) -> Result<(), Error> {
         if let Request::DocSet {
             stdin: true, input, ..
         } = self
         {
-            piped_document(input)?;
+            let parsed = piped_document(input)?;
+            check_non_null_document(&parsed)?;
         }
         Ok(())
     }
@@ -1213,7 +1470,26 @@ pub fn run(
         let parse = |text: &str| terminals.terminal(text);
         let mut command = request.to_command(&parse)?;
         name = command.name();
-        let made = Made::load(dir)?;
+        // Only load `made.json` when the ownership check will actually read it: a damaged record must not block
+        // read-only commands, `--force` commands, or changes that do not check ownership.
+        let needs_made = terminals.supports(name)
+            && name.changes()
+            && chosen.writable
+            && !force
+            && !matches!(
+                name,
+                CommandName::Run
+                    | CommandName::MachineAdd
+                    | CommandName::Exec
+                    | CommandName::DocSet
+                    | CommandName::FileEdit
+                    | CommandName::FileWrite
+            );
+        let made = if needs_made {
+            Made::load(dir)?
+        } else {
+            Made::default()
+        };
         let read_mark = |terminal: &Terminal| {
             terminals
                 .get(terminal, call())
