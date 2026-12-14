@@ -5,6 +5,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use dogr_shell::rex::local::{find_program, local_socket, start_server};
@@ -13,13 +14,25 @@ use dogr_shell::{ActionRequired, CancelToken, ErrorKind};
 /// A hand-written answer of `rex server status --json`, cut down to the fields the library reads.
 const STATUS: &str = r#"{"endpoint": "unix:///tmp/dst-fake/rex/server.sock", "listeners": [{"transport": "unix", "addresses": ["/tmp/dst-fake/rex/server.sock"], "primary": true}]}"#;
 
-/// A scratch folder under `/tmp`, removed when dropped.
-struct Scratch(PathBuf);
+/// A scratch folder under `/tmp`, removed when dropped. It also holds the lock that lets only one test of this file
+/// run at a time (the second field).
+///
+/// Why one at a time: a test writes a script and runs it at once, while another test of the same process may start
+/// a program in a second thread. A program that is being started has a copy of every open file of the process until
+/// it calls `exec`; if that copy holds the script's write handle at the moment this test runs the script, Linux
+/// refuses with "Text file busy" and the test fails for no reason of its own (seen on CI as a start that ended in
+/// `Transport` instead of `Timeout` or `Cancelled`). The tests are short, so running them in turn costs about a second.
+struct Scratch(PathBuf, MutexGuard<'static, ()>);
 
 impl Scratch {
-    /// Makes a new folder.
+    /// Makes a new folder, after the previous test of this file has finished.
     fn new() -> Scratch {
         static NEXT: AtomicU32 = AtomicU32::new(0);
+        static SERIAL: Mutex<()> = Mutex::new(());
+        // A test that failed leaves the lock poisoned; the next test must still run.
+        let guard = SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let path = PathBuf::from(format!(
             "/tmp/dst-local-{}-{}",
             std::process::id(),
@@ -27,7 +40,7 @@ impl Scratch {
         ));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
-        Scratch(path)
+        Scratch(path, guard)
     }
 
     /// Writes an executable script (or, with `mode`, a file of that mode) named `name` and returns its path.
@@ -217,7 +230,7 @@ fn a_slow_start_times_out() {
     let rex = scratch.script("rex", "exec sleep 30", 0o755);
     let started = Instant::now();
     let error = start_server(&rex, Duration::from_millis(300), None).unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Timeout);
+    assert_eq!(error.kind, ErrorKind::Timeout, "{}", error.message);
     assert!(
         error.message.contains("rex server start"),
         "{}",
@@ -234,7 +247,7 @@ fn a_cancelled_start_ends_at_once() {
     token.cancel();
     let started = Instant::now();
     let error = start_server(&rex, TIME, Some(&token)).unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Cancelled);
+    assert_eq!(error.kind, ErrorKind::Cancelled, "{}", error.message);
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
