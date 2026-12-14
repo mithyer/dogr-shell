@@ -49,7 +49,7 @@ is open (Apache-2.0): [mithyer/dogr-desktop](https://github.com/mithyer/dogr-des
 | Use | How | State |
 |---|---|---|
 | Inside Dogr Desktop | A path dependency on the `dogr-shell/` submodule. | Built; Dogr Desktop runs on the library's types and offers herdr-core or Rex when a machine is added. |
-| As a library in your own program | A git dependency with a release tag, `dogr-shell = { git = "https://github.com/mithyer/dogr-shell", tag = "vX.Y.Z" }`. Not on crates.io yet (`publish = false`; see the design, D20). | No tag exists yet. |
+| As a library in your own program | A git dependency with a release tag, `dogr-shell = { git = "https://github.com/mithyer/dogr-shell", tag = "v0.1.0" }`. Not on crates.io yet (`publish = false`; see the design, D20). | The first tag is `v0.1.0` (2026-12-14). |
 | As a command-line tool | One program, `dgr`. What talks to a backend stands behind `shell`: look at its world (`dgr shell info`, `world`, `watch`) and work on its terminals (`dgr shell ls`, `run`, `send`, `keys` and so on). Beside it: `bench` measures backends against each other, `use` and `scratch` manage connections and scratch backends, and `version` says what this release was tested with. | Built (`cargo run -p dogr-shell-cli -- ...`). Sources: built-in synthetic worlds (only when asked for with `--stub`), a saved world file, a running herdr-core or a running Rex (also over SSH), or a connection saved with `dgr use`. |
 
 Cargo features: `herdr` (the herdr-core adapter) and `rex` (the Rex adapter; it brings in `tungstenite` for the WebSocket framing), both on by default.
@@ -58,7 +58,7 @@ Cargo features: `herdr` (the herdr-core adapter) and `rex` (the Rex adapter; it 
 
 ## Status
 
-Early stage. There is no tag and no stable API: until the first tag the API may change at any time.
+Early stage. The first tag is `v0.1.0` (2026-12-14). Before 1.0 there is no stable API: a minor version (`0.2.0`) may break it and a patch version (`0.1.1`) does not (design D20).
 
 | Part | State |
 |---|---|
@@ -70,7 +70,7 @@ Early stage. There is no tag and no stable API: until the first tag the API may 
 | `dgr use` and `dgr scratch` | Done: saved connections, and scratch backends to try commands on. |
 | Benchmark | Done: `dgr bench run` (eleven scenarios, both backends) and `dgr bench compare`. |
 | Shared conformance test for a new backend | Not built. A backend today passes the tests the two existing ones have. |
-| Release | None. There is no tag and no install step: build with `cargo build --release -p dogr-shell-cli`. The workflow is green on macOS and Linux (design D49). |
+| Release | Tag `v0.1.0`, by git address only: `cargo install --git https://github.com/mithyer/dogr-shell --tag v0.1.0 dogr-shell-cli --locked` installs `dgr` (it needs Rust 1.100.1 or newer, see "Rust version" above; an older compiler stops with a clear message). No prebuilt binaries and no crates.io (D20). The workflow is green on macOS and Linux (design D49). |
 
 ## The `dgr` tool: commands and the backend calls behind them
 
@@ -228,7 +228,7 @@ loss. The first numbers are in `docs/design.md`, section 12.4.
 | `layout` works only inside one Rex session, and every `dgr shell run` on Rex makes a session of its own | Two terminals made by two `run` commands cannot be swapped or moved next to each other; `layout split` puts a new terminal beside the first, and then they can. herdr-core has no `layout` at all (D33). |
 | On Rex: `run` starts only the machine's shell, and `label`, `keep` and `interrupt` do nothing | Rex has no labels, no keep-alive setting and no stop-key call, and its terminal creator has one flavor with no verified command option. A program, `--cwd`, `--label` and `--keep` on `run`, and the three commands, end with exit status 3 and say why (`keys <address> ctrl+c` does what `interrupt` does). `--size` is not sent: a Rex terminal takes the size of the first window that attaches. |
 | herdr-core is reached only by an absolute socket path, and only on this computer | Finding the socket from a session name needs the endpoint rules of the design (Q4). Rex has `ssh://`; for herdr-core the core reaches its other machines itself. |
-| No release | There is no tag and no install step: build it with `cargo build --release -p dogr-shell-cli` (D20). |
+| No prebuilt binaries, and not on crates.io | The tag `v0.1.0` is installed from its git address (`cargo install --git https://github.com/mithyer/dogr-shell --tag v0.1.0 dogr-shell-cli --locked`), or build from a clone with `cargo build --release -p dogr-shell-cli` (D20). |
 
 ## Design
 
