@@ -22,7 +22,11 @@ const STATUS: &str = r#"{"endpoint": "unix:///tmp/dst-fake/rex/server.sock", "li
 /// it calls `exec`; if that copy holds the script's write handle at the moment this test runs the script, Linux
 /// refuses with "Text file busy" and the test fails for no reason of its own (seen on CI as a start that ended in
 /// `Transport` instead of `Timeout` or `Cancelled`). The tests are short, so running them in turn costs about a second.
-struct Scratch(PathBuf, MutexGuard<'static, ()>);
+struct Scratch(
+    PathBuf,
+    // Never read: the guard is kept so that the lock is released only when the test ends.
+    #[allow(dead_code)] MutexGuard<'static, ()>,
+);
 
 impl Scratch {
     /// Makes a new folder, after the previous test of this file has finished.
