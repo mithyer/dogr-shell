@@ -1,4 +1,4 @@
-//! Runs the terminal commands of the real `dgr` binary against scratch backends it did not start itself (design D30
+//! Runs the terminal commands of the real `dgrs` binary against scratch backends it did not start itself (design D30
 //! and section 13).
 //!
 //! The tests are ignored by default because they need the programs of real backends. Run them with:
@@ -100,11 +100,11 @@ impl Rig {
     /// Runs the tool with arguments and the instance named by flag.
     ///
     /// * `config` - the configuration folder.
-    /// * `backend` - the environment variable DGR_BACKEND, if any.
+    /// * `backend` - the environment variable DGRS_BACKEND, if any.
     /// * `args` - the arguments.
     /// * `flagged` - whether to add the flag that names the instance.
     fn go(&self, config: &Path, backend: Option<&str>, args: &[&str], flagged: bool) -> Answer {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_dgr"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dgrs"));
         // The flag goes first: after `--` everything is the program that `run` starts. The whole line goes behind
         // `shell`, except a command of the tool's own such as `use`.
         let mut line: Vec<&str> = Vec::new();
@@ -115,17 +115,17 @@ impl Rig {
         line.extend(args);
         command
             .args(common::behind_shell(&line))
-            .env("DGR_CONFIG_DIR", config)
+            .env("DGRS_CONFIG_DIR", config)
             // The tool must not depend on the caller's environment.
             .env_remove("HC_SESSION")
             .env_remove("HC_SOCKET")
-            .env_remove("DGR_BACKEND");
+            .env_remove("DGRS_BACKEND");
         // A saved herdr-core connection finds the scratch core through the same variable, so it is set on every run.
         if let Some(socket) = self.hc_socket() {
             command.env("HC_SOCKET", socket);
         }
         if let Some(name) = backend {
-            command.env("DGR_BACKEND", name);
+            command.env("DGRS_BACKEND", name);
         }
         answer(command.output().expect("the tool starts"))
     }
@@ -145,13 +145,13 @@ impl Rig {
         let flag = self.flag();
         let mut line = vec![flag.as_str()];
         line.extend(args);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_dgr"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dgrs"));
         command
             .args(common::behind_shell(&line))
-            .env("DGR_CONFIG_DIR", &self.config)
+            .env("DGRS_CONFIG_DIR", &self.config)
             .env_remove("HC_SESSION")
             .env_remove("HC_SOCKET")
-            .env_remove("DGR_BACKEND")
+            .env_remove("DGRS_BACKEND")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -932,7 +932,7 @@ fn saved(kind: &str, name: &str) {
     let error = refused.failed(2, "unsupported");
     assert_eq!(error["error"]["action"], "invalid_input", "{error}");
     assert!(
-        refused.stderr.contains("dgr use lab --write"),
+        refused.stderr.contains("dgrs use lab --write"),
         "{}",
         refused.stderr
     );
@@ -960,7 +960,7 @@ fn saved(kind: &str, name: &str) {
             let refused = rig.go(&config, None, args, false);
             refused.failed(2, "unsupported");
             assert!(
-                refused.stderr.contains("dgr use lab --write"),
+                refused.stderr.contains("dgrs use lab --write"),
                 "{args:?}: {}",
                 refused.stderr
             );

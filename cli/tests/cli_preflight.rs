@@ -35,15 +35,15 @@ impl Case {
     /// Returns the unstarted process; no shell or user's terminal is involved, and discovery variables cannot reach an
     /// owner's running herdr-core or Rex instance.
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_dgr"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dgrs"));
         command
             .args(args)
-            .env("DGR_CONFIG_DIR", &self.dir)
+            .env("DGRS_CONFIG_DIR", &self.dir)
             .env("HOME", self.dir.join("home"))
             .env("XDG_CONFIG_HOME", self.dir.join("xdg-config"))
             .env("XDG_STATE_HOME", self.dir.join("xdg-state"))
             .env("XDG_RUNTIME_DIR", self.dir.join("xdg-runtime"))
-            .env_remove("DGR_BACKEND")
+            .env_remove("DGRS_BACKEND")
             .env_remove("HC_SOCKET")
             .env_remove("HC_SESSION")
             .env_remove("DOGR_SHELL_HC")
@@ -53,7 +53,7 @@ impl Case {
 
     /// Runs a backend command against a socket that cannot exist outside this case's folder.
     ///
-    /// * `args` - the words after `dgr shell --rex=...`.
+    /// * `args` - the words after `dgrs shell --rex=...`.
     ///
     /// Returns the exit status and captured streams, without starting any backend.
     fn offline(&self, args: &[&str]) -> Output {
@@ -66,7 +66,7 @@ impl Case {
 
     /// Runs an offline backend command with a small input that reaches EOF before the child is awaited.
     ///
-    /// * `args` - the words after `dgr shell --rex=...`.
+    /// * `args` - the words after `dgrs shell --rex=...`.
     /// * `bytes` - at most 1 KiB of input, small enough not to fill the pipe before its reader runs.
     ///
     /// Returns the captured result; nothing is sent to a backend because the selected socket does not exist.
@@ -136,9 +136,9 @@ impl Case {
         output
     }
 
-    /// Runs an offline `dgr shell --rex=<missing>` command while its input pipe stays open and empty.
+    /// Runs an offline `dgrs shell --rex=<missing>` command while its input pipe stays open and empty.
     ///
-    /// * `args` - the words after `dgr shell --rex=...`.
+    /// * `args` - the words after `dgrs shell --rex=...`.
     ///
     /// Returns the captured refusal, failing if the command waits for stdin.
     fn offline_with_open_stdin(&self, args: &[&str]) -> Output {
@@ -875,7 +875,7 @@ fn watch_with_zero_count_prints_no_world_on_sample_data() {
     );
 }
 
-/// `dgr use` must validate its own arguments before reporting a broken `connections.json`, and leave the broken file
+/// `dgrs use` must validate its own arguments before reporting a broken `connections.json`, and leave the broken file
 /// untouched.
 // TEST:cli_preflight[use_validates_arguments_before_reading_broken_connections]
 #[test]
@@ -920,7 +920,7 @@ fn use_rejects_ssh_options_without_an_ssh_rex_address() {
     assert!(!case.dir.join("connections.json").exists());
 }
 
-/// `dgr bench run` must validate sample counts, scale pane lists and probe paths before connecting to a backend.
+/// `dgrs bench run` must validate sample counts, scale pane lists and probe paths before connecting to a backend.
 // TEST:cli_preflight[bench_run_validates_plan_arguments_before_connecting]
 #[test]
 fn bench_run_validates_plan_arguments_before_connecting() {
@@ -981,7 +981,7 @@ fn bench_run_validates_plan_arguments_before_connecting() {
     }
 }
 
-/// `dgr bench run` must check `--allow-attach`, `--backend` conflicts and `--transport ssh` before probing a `--herdr`
+/// `dgrs bench run` must check `--allow-attach`, `--backend` conflicts and `--transport ssh` before probing a `--herdr`
 /// socket on disk.
 // TEST:cli_preflight[bench_run_validates_target_flags_before_discovering_herdr]
 #[test]
@@ -1020,7 +1020,7 @@ fn bench_run_validates_target_flags_before_discovering_herdr() {
     }
 }
 
-/// An invalid `--use` connection name on `dgr scratch start` is a usage error even when no config directory is set in
+/// An invalid `--use` connection name on `dgrs scratch start` is a usage error even when no config directory is set in
 /// the environment.
 // TEST:cli_preflight[scratch_start_validates_use_name_before_requiring_config_dir]
 #[test]
@@ -1030,7 +1030,7 @@ fn scratch_start_validates_use_name_before_requiring_config_dir() {
         .command(&[
             "scratch", "start", "herdr", "--hc", "/bin/sh", "--use", "Bad Name",
         ])
-        .env_remove("DGR_CONFIG_DIR")
+        .env_remove("DGRS_CONFIG_DIR")
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("HOME")
         .output()

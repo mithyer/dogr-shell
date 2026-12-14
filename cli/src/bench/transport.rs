@@ -496,7 +496,7 @@ mod tests {
                 cols: 100,
                 rows: 30,
             },
-            PathBuf::from("/bin/dgr"),
+            PathBuf::from("/bin/dgrs"),
         )
     }
 

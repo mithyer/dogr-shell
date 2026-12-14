@@ -1,6 +1,6 @@
 //! The requests, answers and envelope of the terminal commands (design D30).
 //!
-//! These types are the single description of a command: the `dgr` tool parses its arguments into a [`Command`],
+//! These types are the single description of a command: the `dgrs` tool parses its arguments into a [`Command`],
 //! runs it through [`super::Terminals::execute`] and prints the [`Envelope`] it gets back with `serde_json`, so the
 //! JSON a script reads is exactly the Rust value a program would see. Nothing here is specific to one backend.
 

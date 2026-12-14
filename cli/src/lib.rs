@@ -1,4 +1,4 @@
-//! The parts of the `dgr` tool that tests and other programs may use (design sections 11 to 13).
+//! The parts of the `dgrs` tool that tests and other programs may use (design sections 11 to 13).
 //!
 //! The binary in `main.rs` only starts [`command`], the command line itself (a library function, so another program can
 //! carry it, design D55). Everything it does lives here: the command line ([`command`]), where a world comes from

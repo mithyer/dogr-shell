@@ -1,4 +1,4 @@
-//! `dgr`: shows what a terminal backend reports, and measures it.
+//! `dgrs`: shows what a terminal backend reports, and measures it.
 //!
 //! The command line itself is [`dogr_shell_cli::command`]; this binary only starts it, so that the same code can also be
 //! carried by another program (design D55).

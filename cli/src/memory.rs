@@ -219,7 +219,7 @@ mod tests {
     use super::*;
 
     /// A table of three processes: a client with a helper, and a server of its own.
-    const TABLE: &str = "  100     1   2000 /usr/bin/dgr bench run\n\
+    const TABLE: &str = "  100     1   2000 /usr/bin/dgrs bench run\n\
                            101   100   1000 /Users/a/.local/bin/herdr-core connect\n\
                            200     1   8000 /x/herdr-core hold --socket /tmp/s.sock\n\
                            not a row\n\
@@ -257,7 +257,7 @@ mod tests {
             "ssh -L /tmp/a/l.sock:/tmp/b/Rex Server.rex/s.sock host"
         ));
         assert!(is_core_command("/opt/herdr-core/bin/hc server"));
-        assert!(!is_rex_command("/usr/bin/dgr probe echo"));
+        assert!(!is_rex_command("/usr/bin/dgrs probe echo"));
     }
 
     /// A reading has a client side that is the process and its helper, and a backend side that is only the backend's
@@ -279,7 +279,7 @@ mod tests {
         // Rex: the server started by this process (pid 300 below 100) is the backend's, with a shell below it that
         // is nobody's.
         let rows = parse_table(
-            "  100     1   2000 /usr/bin/dgr bench run\n\
+            "  100     1   2000 /usr/bin/dgrs bench run\n\
                300   100   4000 Rex Server.rex/Contents/MacOS/rex server run\n\
                301   300    900 -zsh\n",
         );

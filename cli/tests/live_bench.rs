@@ -1,4 +1,4 @@
-//! Runs `dgr bench run` on scratch backends that the tool starts and removes itself (design sections 12 and 13).
+//! Runs `dgrs bench run` on scratch backends that the tool starts and removes itself (design sections 12 and 13).
 //!
 //! The tests are ignored by default because they need the programs of real backends. Run them with:
 //!
@@ -31,7 +31,7 @@ fn scratch_folders() -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
-/// What one `dgr bench run` wrote.
+/// What one `dgrs bench run` wrote.
 struct Run {
     /// The records, one per line of standard output.
     records: Vec<Value>,
@@ -73,7 +73,7 @@ impl Run {
 /// Panics with the tool's own message when it fails, and when a scratch folder was left behind.
 fn bench(backend: &str, scenario: &str, extra: &[&str]) -> Run {
     let before = scratch_folders();
-    let output: Output = Command::new(env!("CARGO_BIN_EXE_dgr"))
+    let output: Output = Command::new(env!("CARGO_BIN_EXE_dgrs"))
         .args(["bench", "run", scenario, "--backend", backend])
         .args(["--samples", "3", "--warmup", "1"])
         .args(extra)
@@ -575,14 +575,14 @@ fn a_run_over_an_ssh_forward_says_so_and_compares_across_transports() {
             path
         };
         let (a, b) = (write("direct", &direct), write("forwarded", &forwarded));
-        let refused = Command::new(env!("CARGO_BIN_EXE_dgr"))
+        let refused = Command::new(env!("CARGO_BIN_EXE_dgrs"))
             .args(["bench", "compare"])
             .args([&a, &b])
             .output()
             .unwrap();
         assert_eq!(refused.status.code(), Some(2), "{backend}");
         assert!(String::from_utf8_lossy(&refused.stderr).contains("transport differs"));
-        let across = Command::new(env!("CARGO_BIN_EXE_dgr"))
+        let across = Command::new(env!("CARGO_BIN_EXE_dgrs"))
             .args(["bench", "compare", "--across-transport"])
             .args([&a, &b])
             .output()
@@ -610,7 +610,7 @@ fn a_run_over_an_ssh_forward_says_so_and_compares_across_transports() {
     }
 
     // `transport` makes its own forwards, so the option is the person's mistake.
-    let refused = Command::new(env!("CARGO_BIN_EXE_dgr"))
+    let refused = Command::new(env!("CARGO_BIN_EXE_dgrs"))
         .args(["bench", "run", "transport", "--backend", "herdr"])
         .args(["--transport", "ssh"])
         .output()
@@ -635,7 +635,7 @@ fn transport_on_a_running_backend_is_skipped_with_the_reason() {
     };
     let path = path.to_string_lossy().into_owned();
     // The scratch core is at an exact path, so it is named the way `hc` is: with `HC_SOCKET`.
-    let output = Command::new(env!("CARGO_BIN_EXE_dgr"))
+    let output = Command::new(env!("CARGO_BIN_EXE_dgrs"))
         .args(["bench", "run", "transport", "--herdr"])
         .args(["--allow-attach", "--samples", "1", "--warmup", "0"])
         .env("HC_SOCKET", &path)
@@ -679,7 +679,7 @@ fn a_running_backend_needs_allow_attach() {
         panic!("a herdr scratch has a socket");
     };
     let path = path.to_string_lossy().into_owned();
-    let refused = Command::new(env!("CARGO_BIN_EXE_dgr"))
+    let refused = Command::new(env!("CARGO_BIN_EXE_dgrs"))
         .args(["bench", "run", "echo-latency", "--herdr"])
         .env("HC_SOCKET", &path)
         .env_remove("HC_SESSION")
@@ -687,7 +687,7 @@ fn a_running_backend_needs_allow_attach() {
         .unwrap();
     assert_eq!(refused.status.code(), Some(2));
     // With the agreement it runs, on the instance that is not the owner's.
-    let agreed = Command::new(env!("CARGO_BIN_EXE_dgr"))
+    let agreed = Command::new(env!("CARGO_BIN_EXE_dgrs"))
         .args(["bench", "run", "echo-latency", "--herdr"])
         .args(["--allow-attach", "--samples", "3", "--warmup", "1"])
         .env("HC_SOCKET", &path)

@@ -1,4 +1,4 @@
-//! `dgr bench compare`: puts the summaries of two runs side by side, and refuses when the two were not measured the
+//! `dgrs bench compare`: puts the summaries of two runs side by side, and refuses when the two were not measured the
 //! same way (design section 11). A ratio between two numbers is only worth something when the grid, the credit
 //! policy, the probe and the route were the same, so those must match unless the person forces it.
 
@@ -68,7 +68,7 @@ pub struct Row {
 
 /// Reads the summaries of one run's output.
 ///
-/// * `text` - JSON Lines as `dgr bench run` writes them; other record types are skipped.
+/// * `text` - JSON Lines as `dgrs bench run` writes them; other record types are skipped.
 ///
 /// Returns the summaries by key (the last one wins when a file holds two runs), and the keys that appeared twice.
 /// An error names the line when a line is not JSON or carries another schema.

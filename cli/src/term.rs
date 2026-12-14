@@ -5,7 +5,7 @@
 //! *whether* it may go, and turns what the person typed into a [`Command`]:
 //!
 //! * A command takes its backend from, in this order, a `--herdr` or `--rex` flag, `-c NAME`, the environment
-//!   variable `DGR_BACKEND` (the name of a saved connection), and the connection `dgr use` made current ([`choose`]).
+//!   variable `DGRS_BACKEND` (the name of a saved connection), and the connection `dgrs use` made current ([`choose`]).
 //! * A saved connection is read-only until it was saved with `--write`. A command that changes a terminal acts only on a
 //!   terminal this tool made, unless `--force` is given ([`allow`]); on herdr-core that is also checked on the terminal's
 //!   own label, because its short ids can be used again after a restart. A change of the arrangement (`layout`) names
@@ -88,7 +88,7 @@ impl Chosen {
 ///
 /// * `named` - the source the command line named (`--herdr`, `--rex`, `--stub` or `--fixture`), if any.
 /// * `ssh` - the `--ssh-config` and `--ssh-identity` of the command line.
-/// * `env_name` - the name of the saved connection to use: `-c NAME`, else the value of `DGR_BACKEND`, if set.
+/// * `env_name` - the name of the saved connection to use: `-c NAME`, else the value of `DGRS_BACKEND`, if set.
 /// * `saved` - the saved connections.
 ///
 /// Returns the backend, or `None` when nothing names one. An error when the command line names a stub or a world file
@@ -137,7 +137,7 @@ pub fn check_edit_pairs(old: &[String], new: &[String]) -> Result<(), Error> {
 // TEST:term[a_terminal_command_with_no_backend_is_refused]
 pub fn no_backend() -> Error {
     invalid(format!(
-        "no backend chosen: use --herdr or --rex, or -c <name> (sample data is --stub or --fixture), set {}, or save one with `dgr use <name> --herdr[=session]|--rex[=address]`",
+        "no backend chosen: use --herdr or --rex, or -c <name> (sample data is --stub or --fixture), set {}, or save one with `dgrs use <name> --herdr[=session]|--rex[=address]`",
         saved::BACKEND_VARIABLE
     ))
 }
@@ -1296,7 +1296,7 @@ pub fn allow(
     if !chosen.writable {
         let name = chosen.connection.as_deref().unwrap_or("name");
         return Err(invalid(format!(
-            "the saved connection `{name}` is read-only; save it again with `dgr use {name} --write`"
+            "the saved connection `{name}` is read-only; save it again with `dgrs use {name} --write`"
         )));
     }
     if ownership_exempt(command.name()) {
@@ -1700,7 +1700,7 @@ mod tests {
     fn a_terminal_command_with_no_backend_is_refused() {
         let error = no_backend();
         assert_eq!(exit_code(&error), 2);
-        for word in ["--herdr", "--rex", "-c", "DGR_BACKEND", "dgr use"] {
+        for word in ["--herdr", "--rex", "-c", "DGRS_BACKEND", "dgrs use"] {
             assert!(error.message.contains(word), "{word}: {error}");
         }
     }
@@ -2576,7 +2576,7 @@ mod tests {
         assert!(allow(&chosen(false), None, &Command::Ls, false, &made).is_ok());
         let error = allow(&chosen(false), None, &kill, true, &made).unwrap_err();
         assert_eq!(exit_code(&error), 2);
-        assert!(error.message.contains("dgr use lab --write"), "{error}");
+        assert!(error.message.contains("dgrs use lab --write"), "{error}");
         // Even a start is a change: a read-only connection does not start terminals either.
         let run = Command::Run {
             options: dogr_shell::live::StartOptions::new(),

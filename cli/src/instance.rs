@@ -14,8 +14,8 @@
 //!   (except what provably belongs to the scratch folder, because its command line names it).
 //! * Dropping an instance stops it and removes the folder, also when the run failed. Only a folder under `/tmp/dgr-`
 //!   is ever removed.
-//! * An instance can also be *kept* (`dgr scratch start`): it outlives the command that started it, its facts are in
-//!   `scratch.json` inside its folder, and only `dgr scratch stop` ends it. The rules above hold for it too.
+//! * An instance can also be *kept* (`dgrs scratch start`): it outlives the command that started it, its facts are in
+//!   `scratch.json` inside its folder, and only `dgrs scratch stop` ends it. The rules above hold for it too.
 //!
 //! Unix only.
 #![cfg(unix)]
@@ -180,7 +180,7 @@ pub struct Scratch {
 pub enum Life {
     /// Until the value is dropped (a benchmark run, a test).
     Run,
-    /// Until `dgr scratch stop`: the folder is named `dgr-s<pid>-<kind>` and never replaces an existing one, and a Rex
+    /// Until `dgrs scratch stop`: the folder is named `dgr-s<pid>-<kind>` and never replaces an existing one, and a Rex
     /// server gets a process group of its own so that closing the terminal does not end it.
     Kept,
 }
@@ -214,7 +214,7 @@ impl Scratch {
                 return Err(Error::new(
                     ErrorKind::Conflict,
                     format!(
-                        "{} exists: it may be a scratch instance that still runs; see `dgr scratch list`",
+                        "{} exists: it may be a scratch instance that still runs; see `dgrs scratch list`",
                         root.display()
                     ),
                 ));
@@ -654,7 +654,7 @@ const KEPT_FILE: &str = "scratch.json";
 
 /// What is known of a kept scratch instance: the content of its `scratch.json`.
 ///
-/// The file is written by [`Scratch::keep`] and read by every later `dgr scratch` command. It holds paths and process
+/// The file is written by [`Scratch::keep`] and read by every later `dgrs scratch` command. It holds paths and process
 /// ids, never a secret.
 // TEST:live_scratch[a_kept_core_outlives_its_starter_and_is_stopped_by_name, a_kept_rex_outlives_its_starter_and_is_stopped_by_name]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -760,7 +760,7 @@ impl Kept {
                 [only] => Ok(only.clone()),
                 [] => Err(Error::new(
                     ErrorKind::NotFound,
-                    "no kept scratch instance: start one with `dgr scratch start`",
+                    "no kept scratch instance: start one with `dgrs scratch start`",
                 )),
                 _ => Err(invalid(format!(
                     "more than one kept scratch instance, name one of: {}",

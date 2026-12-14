@@ -1,4 +1,4 @@
-//! Starts a kept scratch backend with the real `dgr` binary, uses it from separate commands, and stops it by name
+//! Starts a kept scratch backend with the real `dgrs` binary, uses it from separate commands, and stops it by name
 //! (design D30, safety).
 //!
 //! The tests are ignored by default because they need the programs of real backends. Run them with:
@@ -32,10 +32,10 @@ fn config(name: &str) -> PathBuf {
 /// Runs the tool with a configuration folder. The program variables of the caller stay, so a start finds the programs
 /// that the person who runs the test named.
 fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_dgr"))
+    Command::new(env!("CARGO_BIN_EXE_dgrs"))
         .args(common::behind_shell(args))
-        .env("DGR_CONFIG_DIR", dir)
-        .env_remove("DGR_BACKEND")
+        .env("DGRS_CONFIG_DIR", dir)
+        .env_remove("DGRS_BACKEND")
         .output()
         .expect("the tool starts")
 }

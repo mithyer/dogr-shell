@@ -1,4 +1,4 @@
-//! The rules of a request that need no backend (`dogr_shell::commands::check`). The adapters and the `dgr` tool apply
+//! The rules of a request that need no backend (`dogr_shell::commands::check`). The adapters and the `dgrs` tool apply
 //! these very functions, so what they say here is what both say: the refusal, the kind of error and the words.
 #![cfg(any(feature = "herdr", feature = "rex"))]
 use dogr_shell::commands::{

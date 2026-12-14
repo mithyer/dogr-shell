@@ -1,7 +1,7 @@
 //! The terminal commands, the same for herdr-core and Rex (design D30, section 11.1).
 //!
 //! One typed method per command lives on the [`Terminals`] trait; a [`Command`] value is only the same request
-//! written as data, so the `dgr` tool can parse a command line into one and print the [`Envelope`] that comes back.
+//! written as data, so the `dgrs` tool can parse a command line into one and print the [`Envelope`] that comes back.
 //! [`Terminals::execute`] is the one place that turns a request into a method call, and its `match` has no wildcard:
 //! a new command is a compile error until every step of it is handled.
 //!
@@ -31,7 +31,7 @@ pub use command::{
 };
 pub use exec::{ExecJob, ExecOutcome};
 pub use file::FileSaved;
-// The rules that need no backend: the adapters and the `dgr` tool apply these same functions (see the module).
+// The rules that need no backend: the adapters and the `dgrs` tool apply these same functions (see the module).
 pub use check::{
     address_text_is_usable, check_document_value, check_old_texts, check_put_name, check_read_path,
     needs_a_start,

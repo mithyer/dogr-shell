@@ -1,15 +1,15 @@
-//! `dgr`: shows what a terminal backend reports, and measures it.
+//! `dgrs`: shows what a terminal backend reports, and measures it.
 //!
-//! Everything that talks to a backend is behind the word `shell` (design D50): `dgr shell info`, `dgr shell ls`,
-//! `dgr shell run`, and so on. `info`, `world` and `watch` also take sample data (`--stub`, `--fixture`); the terminal
+//! Everything that talks to a backend is behind the word `shell` (design D50): `dgrs shell info`, `dgrs shell ls`,
+//! `dgrs shell run`, and so on. `info`, `world` and `watch` also take sample data (`--stub`, `--fixture`); the terminal
 //! commands need a running backend. The tool's own commands stand beside it: `use` saves a connection under a name,
 //! `scratch` starts a backend of its own, `bench` measures one, and `version` says what the tool was tested with. Output
 //! on a terminal is a table; `--json` switches to JSON, and so does a pipe, so scripts always get JSON (design section
 //! 11). The hidden command `probe` is the program the benchmark runs inside the terminal under test (see [`probe`]).
 //!
-//! The whole command line is a function of the library ([`run`]), not only of the `dgr` binary, so that another program can
+//! The whole command line is a function of the library ([`run`]), not only of the `dgrs` binary, so that another program can
 //! carry it (design D55): the program checks [`is_program_name`] on its own name first and calls [`run`] when it was
-//! started as `dgr`.
+//! started as `dgrs`.
 
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
@@ -34,11 +34,11 @@ use crate::{probe, render};
 /// (`use`, `scratch`, `bench`, `version`).
 #[derive(Parser, Debug)]
 #[command(
-    name = "dgr",
+    name = "dgrs",
     version,
     about = "Shows and measures terminal backends through dogr-shell",
     long_about = "Shows and measures terminal backends through dogr-shell.\n\n\
-        What talks to a backend is behind `shell` (dgr shell ls, dgr shell run, ...); `use`, `scratch`, `bench` and \
+        What talks to a backend is behind `shell` (dgrs shell ls, dgrs shell run, ...); `use`, `scratch`, `bench` and \
         `version` are the tool's own."
 )]
 struct Cli {
@@ -60,7 +60,7 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Talk to a backend: show it, start and end terminals, send input, read output, run programs on its machines.
-    /// Name the backend with a source option, `DGR_BACKEND` or the connection `dgr use` made current.
+    /// Name the backend with a source option, `DGRS_BACKEND` or the connection `dgrs use` made current.
     Shell(ShellArgs),
     /// Save a connection under a name, choose the current one, list or forget them.
     Use(UseArgs),
@@ -97,8 +97,8 @@ struct ShellArgs {
 
 /// The address of a running backend, as `--herdr` or `--rex` and the `ssh` settings that go with a Rex address.
 ///
-/// The options are global, so they may stand before or after the command (`dgr shell --herdr ls` and
-/// `dgr shell ls --herdr`). They are flattened into `shell`, `use` and `bench run`: the places where an address means
+/// The options are global, so they may stand before or after the command (`dgrs shell --herdr ls` and
+/// `dgrs shell ls --herdr`). They are flattened into `shell`, `use` and `bench run`: the places where an address means
 /// something. A value needs an equals sign (`--herdr=work`), so `--herdr ls` is the default session and the command
 /// `ls`.
 #[derive(clap::Args, Debug, Default)]
@@ -201,7 +201,7 @@ struct SourceArgs {
     #[arg(long, global = true, value_enum)]
     stub: Option<Stub>,
 
-    /// Source: a connection saved with `dgr use`, by its name (it beats `DGR_BACKEND` and the current connection).
+    /// Source: a connection saved with `dgrs use`, by its name (it beats `DGRS_BACKEND` and the current connection).
     #[arg(short = 'c', long = "conn", global = true, value_name = "NAME")]
     conn: Option<String>,
 
@@ -219,7 +219,7 @@ impl SourceArgs {
     // TEST:cli_preflight[conflicting_sources_are_rejected_before_reading_stdin, an_empty_connection_name_does_not_fall_back_to_current, herdr_discovery_does_not_hide_invalid_arguments, bare_rex_discovery_does_not_hide_invalid_arguments]
     fn check_syntax(&self) -> Result<(), Error> {
         // An empty name is a mistake, not "no name": a script whose variable came out empty must not quietly follow the
-        // current connection, which may be another machine. (`DGR_BACKEND=` empty is a different case: an environment
+        // current connection, which may be another machine. (`DGRS_BACKEND=` empty is a different case: an environment
         // that is set and empty is how a shell says "unset", and it is read that way.)
         if self.conn.as_deref() == Some("") {
             return Err(source_error(
@@ -260,7 +260,7 @@ impl SourceArgs {
         if self.address.is_named() {
             return Ok(());
         }
-        // The choice is made by the very function that makes it for the command itself (`-c`, `DGR_BACKEND`, the
+        // The choice is made by the very function that makes it for the command itself (`-c`, `DGRS_BACKEND`, the
         // current connection), so what is refused here and what is refused later cannot differ. It only reads
         // `connections.json` and builds the source; nothing is probed or started.
         match self.saved_choice(None)? {
@@ -289,7 +289,7 @@ impl SourceArgs {
 
     /// The source and the `ssh` settings a showing command (`info`, `world`, `watch`) uses.
     ///
-    /// The order is: a source flag, `-c NAME`, the connection named by `DGR_BACKEND`, and the connection `dgr use` made
+    /// The order is: a source flag, `-c NAME`, the connection named by `DGRS_BACKEND`, and the connection `dgrs use` made
     /// current.
     /// There is no fallback: sample data has to be asked for with `--stub`, so it is never mistaken for a backend.
     ///
@@ -312,7 +312,7 @@ impl SourceArgs {
     /// * `named` - the source the flags named, if any (a stub or a world file is refused by [`term::choose`]).
     ///
     /// Returns `None` when nothing is chosen. A configuration folder that cannot be found is an error only when
-    /// `DGR_BACKEND` names a connection: a stub needs no folder.
+    /// `DGRS_BACKEND` names a connection: a stub needs no folder.
     fn saved_choice(&self, named: Option<Source>) -> Result<Option<Chosen>, Error> {
         // An address on the command line wins over everything saved (D30), so the saved connections are not even read:
         // a damaged address book must not stop a command that does not use it, as `info` already shows.
@@ -320,7 +320,7 @@ impl SourceArgs {
         if named.is_some() {
             return term::choose(named, self.ssh(), None, &Saved::default());
         }
-        // `-c NAME` is the same choice as `DGR_BACKEND=NAME`, and the one made on this very command line wins.
+        // `-c NAME` is the same choice as `DGRS_BACKEND=NAME`, and the one made on this very command line wins.
         let env_name = std::env::var(saved::BACKEND_VARIABLE).ok();
         let name = self.conn.clone().or(env_name);
         let saved = match saved::config_dir() {
@@ -1331,7 +1331,7 @@ struct BenchRun {
     #[arg(long, value_name = "PATH")]
     rex_program: Option<PathBuf>,
 
-    /// The path of `dgr` on the backend's own computer, when it is not this one (the probe runs inside the terminal).
+    /// The path of `dgrs` on the backend's own computer, when it is not this one (the probe runs inside the terminal).
     #[arg(long, value_name = "PATH")]
     probe_path: Option<PathBuf>,
 
@@ -1927,7 +1927,7 @@ fn run_terminal(
             if json {
                 write_json(out, &done.envelope, is_terminal).map_err(write_error)?;
             } else if let Reply::Exec(outcome) = reply {
-                // The streams go where a shell would send them, so `dgr shell exec ... | next` and `2>file` work.
+                // The streams go where a shell would send them, so `dgrs shell exec ... | next` and `2>file` work.
                 render::write_exec(outcome, out, &mut io::stderr()).map_err(write_error)?;
             } else {
                 write!(out, "{}", render::reply_table(reply)).map_err(write_error)?;
@@ -1995,8 +1995,8 @@ fn run_use(
         (None, false, false, false) if !args.write => UseAction::Show,
         _ => {
             return Err(source_error(
-                "use: `dgr use NAME --herdr[=SESSION]|--rex[=ADDRESS] [--write]` saves, `dgr use NAME` selects, \
-                 `dgr use NAME --write` allows changes, `dgr use NAME --forget` forgets, `dgr use --list` lists",
+                "use: `dgrs use NAME --herdr[=SESSION]|--rex[=ADDRESS] [--write]` saves, `dgrs use NAME` selects, \
+                 `dgrs use NAME --write` allows changes, `dgrs use NAME --forget` forgets, `dgrs use --list` lists",
             ));
         }
     };
@@ -2257,7 +2257,7 @@ fn run_bench(
     }
 }
 
-/// The command word a person typed outside `shell` that `shell` has, such as `ls` in `dgr ls`.
+/// The command word a person typed outside `shell` that `shell` has, such as `ls` in `dgrs ls`.
 ///
 /// * `error` - what the parser said about a command line it could not follow.
 ///
@@ -2280,25 +2280,25 @@ fn backend_word(error: &clap::Error) -> Option<String> {
 }
 
 /// The name this tool answers to when a program carries it (design D55).
-pub const PROGRAM_NAME: &str = "dgr";
+pub const PROGRAM_NAME: &str = "dgrs";
 
 /// Tells whether a program was started under the tool's name; a host program that carries the command line asks this
 /// of its own `argv[0]` before it does anything else.
 ///
-/// Only the file name counts, so `dgr`, `/usr/local/bin/dgr` and a symbolic link named `dgr` all match, and `dgr-old` or
+/// Only the file name counts, so `dgrs`, `/usr/local/bin/dgrs` and a symbolic link named `dgrs` all match, and `dgr-old` or
 /// `dogr-app` do not. A `.exe` ending is ignored so the rule is the same on every system.
 ///
 /// # Parameters
 /// - `argv0`: the first word of the command line as the system gave it (`std::env::args_os().next()`).
 ///
 /// # Returns
-/// `true` when the program was started as `dgr`.
-// TEST:cli[a_program_started_as_dgr_is_recognised]
+/// `true` when the program was started as `dgrs`.
+// TEST:cli[a_program_started_as_dgrs_is_recognised]
 pub fn is_program_name(argv0: &std::ffi::OsStr) -> bool {
     let name = std::path::Path::new(argv0)
         .file_name()
         .and_then(std::ffi::OsStr::to_str);
-    matches!(name, Some(PROGRAM_NAME) | Some("dgr.exe"))
+    matches!(name, Some(PROGRAM_NAME) | Some("dgrs.exe"))
 }
 
 /// Runs the command line of this process: parses it, runs the command and turns an error into an exit status: 2 when the
@@ -2315,7 +2315,7 @@ pub fn run() -> u8 {
             let _ = error.print();
             if let Some(word) = backend_word(&error) {
                 eprintln!(
-                    "tip: commands that talk to a backend go behind `shell`: dgr shell {word} ..."
+                    "tip: commands that talk to a backend go behind `shell`: dgrs shell {word} ..."
                 );
             }
             return u8::try_from(error.exit_code()).unwrap_or(2);

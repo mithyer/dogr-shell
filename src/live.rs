@@ -1,5 +1,5 @@
 //! The calls a client needs from a running backend, the same for herdr-core and Rex: show the world, start a
-//! terminal, attach to it, end it and close the connection. A program that only does these (the `dgr` tool and its
+//! terminal, attach to it, end it and close the connection. A program that only does these (the `dgrs` tool and its
 //! benchmark) goes through the one [`Live`] trait, so it never has to know which backend it talks to.
 //!
 //! What only one backend has (herdr-core's machines, documents and file puts, Rex's layout) stays on the

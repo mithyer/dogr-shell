@@ -5,7 +5,7 @@ name = "dogr-shell-cli"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"
-description = "Command-line tool (dgr) that shows, drives and measures terminal backends through dogr-shell."
+description = "Command-line tool (dgrs) that shows, drives and measures terminal backends through dogr-shell."
 repository = "https://github.com/mithyer/dogr-shell"
 license = "Apache-2.0"
 publish = false
@@ -16,7 +16,7 @@ name = "dogr_shell_cli"
 path = "src/lib.rs"
 
 [[bin]]
-name = "dgr"
+name = "dgrs"
 path = "src/main.rs"
 
 [dependencies]

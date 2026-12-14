@@ -8,7 +8,7 @@
 //! | `--fixture FILE` | a world written by `world --json` |
 //! | `--herdr[=SESSION]` | the running herdr-core of this computer, through its own socket (no `hc` process in between); the socket is found by herdr-core's own rules, never asked of the core |
 //! | `--rex[=ADDRESS]` | a running Rex server: the one of this computer (asked of the `rex` program), or `unix:///path`, an absolute path, or `ssh://[user@]host[:port]` |
-//! | `-c NAME` | a connection saved with `dgr use` |
+//! | `-c NAME` | a connection saved with `dgrs use` |
 //!
 //! There is no flag for a socket path: a herdr-core on an unusual path is reached the way `hc` reaches it, with
 //! `HC_SOCKET` (or the `socket` key of its configuration file), and a Rex server on an unusual path with

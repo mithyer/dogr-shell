@@ -1,4 +1,4 @@
-//! What the test files that run the real `dgr` binary share.
+//! What the test files that run the real `dgrs` binary share.
 //!
 //! Not a test file of its own: Cargo does not build `tests/common/mod.rs` as a test, a file uses it with `mod common;`.
 

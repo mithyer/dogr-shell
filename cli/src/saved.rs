@@ -1,8 +1,8 @@
-//! What the tool remembers between runs (design D30 (1) and (6)): the connections `dgr use` saves, and the terminals
+//! What the tool remembers between runs (design D30 (1) and (6)): the connections `dgrs use` saves, and the terminals
 //! this tool made.
 //!
-//! Both live in one folder, found in this order: the environment variable `DGR_CONFIG_DIR`, then
-//! `$XDG_CONFIG_HOME/dgr`, then `$HOME/.config/dgr`.
+//! Both live in one folder, found in this order: the environment variable `DGRS_CONFIG_DIR`, then
+//! `$XDG_CONFIG_HOME/dgrs`, then `$HOME/.config/dgrs`.
 //!
 //! * `connections.json` holds the named connections and which one is current. A connection is a backend kind and an
 //!   address (a socket path, or a Rex address with the paths of its `ssh` files) and a flag that allows changes. It never
@@ -24,10 +24,10 @@ use crate::live::SshFlags;
 use crate::source::{self, RexAddress, Source};
 
 /// The environment variable that names the folder of the saved files.
-pub const CONFIG_VARIABLE: &str = "DGR_CONFIG_DIR";
+pub const CONFIG_VARIABLE: &str = "DGRS_CONFIG_DIR";
 
 /// The environment variable that names the saved connection to use when the command line names no source.
-pub const BACKEND_VARIABLE: &str = "DGR_BACKEND";
+pub const BACKEND_VARIABLE: &str = "DGRS_BACKEND";
 
 /// How long a made terminal is remembered, in seconds (30 days).
 const MADE_KEEP: u64 = 30 * 24 * 60 * 60;
@@ -71,10 +71,10 @@ pub fn config_dir_from(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Resu
         return Ok(PathBuf::from(dir));
     }
     if let Some(dir) = from("XDG_CONFIG_HOME") {
-        return Ok(PathBuf::from(dir).join("dgr"));
+        return Ok(PathBuf::from(dir).join("dgrs"));
     }
     if let Some(home) = from("HOME") {
-        return Ok(PathBuf::from(home).join(".config/dgr"));
+        return Ok(PathBuf::from(home).join(".config/dgrs"));
     }
     Err(Error::new(
         ErrorKind::NotFound,
@@ -151,7 +151,7 @@ fn read_or_default<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> Resul
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SavedKind {
-    /// An exact herdr-core socket path. Only a scratch instance saves one (`dgr scratch start --save`); the address is
+    /// An exact herdr-core socket path. Only a scratch instance saves one (`dgrs scratch start --save`); the address is
     /// the path.
     Socket,
     /// The running herdr-core of this computer. The address is the session name, or empty for "whatever `hc` would
@@ -176,7 +176,7 @@ pub struct SavedConnection {
     /// `ssh -i <file>` for an `ssh://` address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_identity: Option<PathBuf>,
-    /// Whether commands that change things are allowed on this connection (set with `dgr use --write`).
+    /// Whether commands that change things are allowed on this connection (set with `dgrs use --write`).
     #[serde(default)]
     pub write: bool,
 }
@@ -721,10 +721,10 @@ mod tests {
         let home = &[("HOME", "/h")];
         assert_eq!(
             config_dir_from(env(home)).unwrap(),
-            PathBuf::from("/h/.config/dgr")
+            PathBuf::from("/h/.config/dgrs")
         );
         let xdg = &[("HOME", "/h"), ("XDG_CONFIG_HOME", "/x")];
-        assert_eq!(config_dir_from(env(xdg)).unwrap(), PathBuf::from("/x/dgr"));
+        assert_eq!(config_dir_from(env(xdg)).unwrap(), PathBuf::from("/x/dgrs"));
         let own = &[
             ("HOME", "/h"),
             ("XDG_CONFIG_HOME", "/x"),
@@ -734,7 +734,7 @@ mod tests {
         let empty = &[("HOME", "/h"), (CONFIG_VARIABLE, "")];
         assert_eq!(
             config_dir_from(env(empty)).unwrap(),
-            PathBuf::from("/h/.config/dgr")
+            PathBuf::from("/h/.config/dgrs")
         );
         assert!(config_dir_from(env(&[])).is_err());
     }

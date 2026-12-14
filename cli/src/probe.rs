@@ -1,4 +1,4 @@
-//! The probe program (`dgr probe`, design section 12.1): a tiny deterministic program that runs inside the terminal
+//! The probe program (`dgrs probe`, design section 12.1): a tiny deterministic program that runs inside the terminal
 //! under test, and the protocol the benchmark speaks to it.
 //!
 //! The probe puts its terminal in raw mode with echo off, so that the tty's own echo is never mistaken for a program
@@ -896,7 +896,7 @@ mod tests {
             b"ab12 x",
             b"ab12 7 8",
             b"a-b 1",
-            b"exec '/x/dgr' probe echo",
+            b"exec '/x/dgrs' probe echo",
             &[0xff, 0xfe],
             b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 1",
         ] {

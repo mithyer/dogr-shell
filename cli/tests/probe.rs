@@ -1,6 +1,6 @@
 //! Runs the real probe program in a pseudo-terminal, the way a terminal backend runs it (design section 12.1).
 //!
-//! The test plays the terminal: it opens a pty pair, starts `dgr probe` on the slave side as a session leader with
+//! The test plays the terminal: it opens a pty pair, starts `dgrs probe` on the slave side as a session leader with
 //! that terminal as its controlling one (so a window size change reaches it as `SIGWINCH`), and talks to it through
 //! the master side with the protocol the benchmark uses.
 #![cfg(unix)]
@@ -41,7 +41,7 @@ fn set_size(fd: RawFd, cols: u16, rows: u16) {
 }
 
 impl Probe {
-    /// Starts `dgr probe <args>` in a new pty of 100 by 30.
+    /// Starts `dgrs probe <args>` in a new pty of 100 by 30.
     ///
     /// * `args` - the arguments after `probe`.
     fn start(args: &[&str]) -> Probe {
@@ -65,7 +65,7 @@ impl Probe {
             )
         };
         set_size(master.as_raw_fd(), 100, 30);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_dgr"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dgrs"));
         command
             .arg("probe")
             .args(args)

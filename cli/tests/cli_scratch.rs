@@ -1,4 +1,4 @@
-//! Runs the real `dgr` binary for `scratch` without starting a backend: what asks for a program, a name or a source is
+//! Runs the real `dgrs` binary for `scratch` without starting a backend: what asks for a program, a name or a source is
 //! refused first, and nothing is started. The real start and stop are in `live_scratch.rs`.
 #![cfg(unix)]
 
@@ -16,10 +16,10 @@ fn config(name: &str) -> PathBuf {
 /// Runs the tool with a configuration folder, and with no program and no backend named by the environment: a start
 /// can never find a real one.
 fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_dgr"))
+    Command::new(env!("CARGO_BIN_EXE_dgrs"))
         .args(args)
-        .env("DGR_CONFIG_DIR", dir)
-        .env_remove("DGR_BACKEND")
+        .env("DGRS_CONFIG_DIR", dir)
+        .env_remove("DGRS_BACKEND")
         .env_remove("DOGR_SHELL_HC")
         .env_remove("DOGR_SHELL_REX")
         .output()

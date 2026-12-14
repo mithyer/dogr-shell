@@ -1,5 +1,5 @@
-//! The benchmark (design sections 11 and 12): `dgr bench run` measures one scenario on one backend and writes JSON
-//! Lines; `dgr bench compare` puts the summaries of two runs side by side.
+//! The benchmark (design sections 11 and 12): `dgrs bench run` measures one scenario on one backend and writes JSON
+//! Lines; `dgrs bench compare` puts the summaries of two runs side by side.
 //!
 //! Every number comes from the same library calls a desktop client makes, through the one [`Live`](crate::live::Live)
 //! trait, so a difference between two runs is a difference between backends and not between two ways of calling them.

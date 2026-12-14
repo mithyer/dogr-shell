@@ -1,4 +1,4 @@
-//! Runs the real `dgr` binary. Its output is piped here, so it is JSON (design section 11).
+//! Runs the real `dgrs` binary. Its output is piped here, so it is JSON (design section 11).
 
 use std::process::{Command, Output};
 
@@ -6,14 +6,14 @@ mod common;
 
 /// Runs the tool with arguments and returns what it did.
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_dgr"))
+    Command::new(env!("CARGO_BIN_EXE_dgrs"))
         .args(common::behind_shell(args))
         // An empty configuration folder: the saved connections of whoever runs the tests must not change the result.
         .env(
-            "DGR_CONFIG_DIR",
+            "DGRS_CONFIG_DIR",
             concat!(env!("CARGO_TARGET_TMPDIR"), "/cli-empty-config"),
         )
-        .env_remove("DGR_BACKEND")
+        .env_remove("DGRS_BACKEND")
         .output()
         .expect("the tool starts")
 }
@@ -60,7 +60,7 @@ fn world_prints_world_and_redacts() {
     assert!(!text.contains("studio") && !text.contains("example.invalid"));
 }
 
-/// With no source named, the saved connection or `DGR_BACKEND` the command is an error: sample data has to be asked for,
+/// With no source named, the saved connection or `DGRS_BACKEND` the command is an error: sample data has to be asked for,
 /// so a person never reads made-up terminals as their own. The message says how to name a backend and where the sample
 /// data is.
 // TEST:cli[a_command_with_no_source_is_refused]
@@ -73,7 +73,7 @@ fn a_command_with_no_source_is_refused() {
         let text = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(text.contains("no backend chosen"), "{text}");
         assert!(text.contains("--stub"), "{text}");
-        assert!(text.contains("DGR_BACKEND"), "{text}");
+        assert!(text.contains("DGRS_BACKEND"), "{text}");
     }
 }
 
@@ -83,7 +83,7 @@ fn a_command_with_no_source_is_refused() {
 #[test]
 fn version_prints_the_tool_the_library_and_the_tested_backends() {
     let value = json(&run(&["version"]));
-    assert_eq!(value["tool"]["name"], "dgr");
+    assert_eq!(value["tool"]["name"], "dgrs");
     assert_eq!(value["tool"]["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(value["library"]["name"], "dogr-shell");
     let tested = value["tested"].as_array().unwrap();
@@ -93,11 +93,11 @@ fn version_prints_the_tool_the_library_and_the_tested_backends() {
     assert_eq!(tested[1]["revision"], 31);
     assert!(tested.iter().all(|entry| entry["version"].is_string()));
     // `--version` is the short form of the tool's own number.
-    let short = Command::new(env!("CARGO_BIN_EXE_dgr"))
+    let short = Command::new(env!("CARGO_BIN_EXE_dgrs"))
         .arg("--version")
         .output()
         .unwrap();
-    assert!(String::from_utf8_lossy(&short.stdout).starts_with("dgr "));
+    assert!(String::from_utf8_lossy(&short.stdout).starts_with("dgrs "));
 }
 
 /// A backend command typed without `shell` is refused by the parser (status 2), and the error says where it went: the
@@ -106,7 +106,7 @@ fn version_prints_the_tool_the_library_and_the_tested_backends() {
 #[test]
 fn a_backend_command_outside_shell_gets_a_tip() {
     let typed = |word: &str| {
-        let output = Command::new(env!("CARGO_BIN_EXE_dgr"))
+        let output = Command::new(env!("CARGO_BIN_EXE_dgrs"))
             .arg(word)
             .output()
             .unwrap();
@@ -116,7 +116,7 @@ fn a_backend_command_outside_shell_gets_a_tip() {
     };
     for word in ["ls", "run", "info", "machine"] {
         let text = typed(word);
-        assert!(text.contains(&format!("dgr shell {word}")), "{text}");
+        assert!(text.contains(&format!("dgrs shell {word}")), "{text}");
     }
     let text = typed("nonsense");
     assert!(text.contains("unrecognized subcommand"), "{text}");
@@ -129,10 +129,10 @@ fn a_backend_command_outside_shell_gets_a_tip() {
 #[test]
 fn source_options_belong_to_shell() {
     let at_top = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_dgr"))
+        Command::new(env!("CARGO_BIN_EXE_dgrs"))
             .args(args)
             .env(
-                "DGR_CONFIG_DIR",
+                "DGRS_CONFIG_DIR",
                 concat!(env!("CARGO_TARGET_TMPDIR"), "/cli-empty-config"),
             )
             .output()
@@ -170,7 +170,7 @@ fn bad_fixture_fails_cleanly() {
     let broken = run(&["world", "--fixture", source]);
     assert!(!broken.status.success());
     let stderr = String::from_utf8_lossy(&broken.stderr);
-    assert!(stderr.starts_with("error: ") && !stderr.contains("dgr"));
+    assert!(stderr.starts_with("error: ") && !stderr.contains("dgrs"));
 }
 
 /// Two sources at once are refused before anything is opened.
@@ -236,7 +236,7 @@ fn bench_asks_for_a_backend() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("COLUMNSxROWS"));
 }
 
-/// One summary line, as `dgr bench run` writes it.
+/// One summary line, as `dgrs bench run` writes it.
 ///
 /// * `kind` - `herdr` or `rex`.
 /// * `grid` - the grid text.
@@ -282,20 +282,20 @@ fn bench_compare_reads_two_files() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A host program that carries the command line (design D55) decides by its own name: only the file name `dgr` counts, in
+/// A host program that carries the command line (design D55) decides by its own name: only the file name `dgrs` counts, in
 /// any folder and through a link, and nothing that merely looks like it.
 #[test]
-fn a_program_started_as_dgr_is_recognised() {
+fn a_program_started_as_dgrs_is_recognised() {
     use dogr_shell_cli::command::is_program_name;
     use std::ffi::OsStr;
     for yes in [
-        "dgr",
-        "./dgr",
-        "/usr/local/bin/dgr",
-        "dgr.exe",
-        "C:/x/dgr.exe",
+        "dgrs",
+        "./dgrs",
+        "/usr/local/bin/dgrs",
+        "dgrs.exe",
+        "C:/x/dgrs.exe",
     ] {
-        assert!(is_program_name(OsStr::new(yes)), "{yes} is dgr");
+        assert!(is_program_name(OsStr::new(yes)), "{yes} is dgrs");
     }
     for no in [
         "",
@@ -303,8 +303,8 @@ fn a_program_started_as_dgr_is_recognised() {
         "dgr-old",
         "mydgr",
         "/Applications/Dogr.app/Contents/MacOS/dogr-app",
-        "/dgr/x",
+        "/dgrs/x",
     ] {
-        assert!(!is_program_name(OsStr::new(no)), "{no} is not dgr");
+        assert!(!is_program_name(OsStr::new(no)), "{no} is not dgrs");
     }
 }

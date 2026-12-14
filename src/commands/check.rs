@@ -1,7 +1,7 @@
 //! The rules of a request that need no backend to be judged.
 //!
 //! Each rule here is the one place that decides it: the adapters apply it before they send anything, and a caller that
-//! has the request in hand before any backend exists (the `dgr` tool, which checks the command line before it reads
+//! has the request in hand before any backend exists (the `dgrs` tool, which checks the command line before it reads
 //! standard input or opens a connection) applies the very same function, so an early refusal and a late one cannot
 //! drift apart. Every failure is `Protocol` with `ActionRequired::InvalidInput`.
 //!

@@ -57,30 +57,30 @@ pub fn info_table(info: &BackendInfo) -> String {
     out
 }
 
-/// What `dgr version` says as JSON: this tool, the library, and the backend versions the library was tested with.
+/// What `dgrs version` says as JSON: this tool, the library, and the backend versions the library was tested with.
 ///
-/// * `tool_version` - the version of the `dgr` program (its own `Cargo.toml`).
+/// * `tool_version` - the version of the `dgrs` program (its own `Cargo.toml`).
 ///
 /// Returns an object with `tool`, `library` and `tested` (one entry per backend kind, as [`dogr_shell::tested::TESTED`]
 /// lists them).
 // TEST:render[version_lists_the_tool_the_library_and_the_tested_backends]
 pub fn version_value(tool_version: &str) -> serde_json::Value {
     serde_json::json!({
-        "tool": {"name": "dgr", "version": tool_version},
+        "tool": {"name": "dgrs", "version": tool_version},
         "library": {"name": "dogr-shell", "version": tested::LIBRARY_VERSION},
         "tested": tested::TESTED,
     })
 }
 
-/// What `dgr version` says to a person.
+/// What `dgrs version` says to a person.
 ///
-/// * `tool_version` - the version of the `dgr` program.
+/// * `tool_version` - the version of the `dgrs` program.
 ///
 /// Returns text that ends with a newline.
 // TEST:render[version_lists_the_tool_the_library_and_the_tested_backends]
 pub fn version_table(tool_version: &str) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "dgr          {tool_version}");
+    let _ = writeln!(out, "dgrs         {tool_version}");
     let _ = writeln!(out, "dogr-shell   {} (library)", tested::LIBRARY_VERSION);
     let _ = writeln!(out, "tested with");
     for entry in &tested::TESTED {
@@ -851,7 +851,7 @@ mod tests {
     #[test]
     fn version_lists_the_tool_the_library_and_the_tested_backends() {
         let text = version_table("9.9.9");
-        assert!(text.contains("dgr          9.9.9"), "{text}");
+        assert!(text.contains("dgrs         9.9.9"), "{text}");
         assert!(text.contains("dogr-shell   "), "{text}");
         assert!(text.contains("herdr   0.1.23    generation 1"), "{text}");
         assert!(text.contains("rex     1.0.1     API revision 31"), "{text}");

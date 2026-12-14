@@ -1,4 +1,4 @@
-//! Runs the real `dgr` binary for the terminal commands and `use`, with a scratch configuration folder each. No
+//! Runs the real `dgrs` binary for the terminal commands and `use`, with a scratch configuration folder each. No
 //! backend is started here: what needs one is in `live_terminals.rs`.
 
 use std::path::{Path, PathBuf};
@@ -16,10 +16,10 @@ fn config(name: &str) -> PathBuf {
 
 /// Runs the tool with a configuration folder, and without a backend chosen by the environment.
 fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_dgr"))
+    Command::new(env!("CARGO_BIN_EXE_dgrs"))
         .args(common::behind_shell(args))
-        .env("DGR_CONFIG_DIR", dir)
-        .env_remove("DGR_BACKEND")
+        .env("DGRS_CONFIG_DIR", dir)
+        .env_remove("DGRS_BACKEND")
         .output()
         .expect("the tool starts")
 }
@@ -71,7 +71,7 @@ fn a_terminal_command_with_no_backend_is_refused() {
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         let text = stderr(&output);
         assert!(
-            text.contains("--herdr") && text.contains("DGR_BACKEND"),
+            text.contains("--herdr") && text.contains("DGRS_BACKEND"),
             "{text}"
         );
         assert!(output.stdout.is_empty(), "no envelope before a connection");
@@ -220,12 +220,12 @@ fn exec_reads_its_input_up_to_the_limit() {
     let dir = config("exec-input");
     let address = format!("--rex={}", dir.join("missing.sock").display());
     let with_input = |size: usize| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_dgr"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_dgrs"))
             .args(common::behind_shell(&[
                 &address, "exec", "--stdin", "--", "true",
             ]))
-            .env("DGR_CONFIG_DIR", &dir)
-            .env_remove("DGR_BACKEND")
+            .env("DGRS_CONFIG_DIR", &dir)
+            .env_remove("DGRS_BACKEND")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -323,7 +323,7 @@ fn doc_set_reads_its_value_up_to_the_limit() {
     let dir = config("doc-set-input");
     let address = format!("--rex={}", dir.join("missing.sock").display());
     let with_input = |size: usize| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_dgr"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_dgrs"))
             .args(common::behind_shell(&[
                 &address,
                 "doc",
@@ -333,8 +333,8 @@ fn doc_set_reads_its_value_up_to_the_limit() {
                 "0",
                 "--stdin",
             ]))
-            .env("DGR_CONFIG_DIR", &dir)
-            .env_remove("DGR_BACKEND")
+            .env("DGRS_CONFIG_DIR", &dir)
+            .env_remove("DGRS_BACKEND")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -574,12 +574,12 @@ fn file_write_reads_stdin_up_to_the_limit() {
     let address = format!("--rex={}", dir.join("missing.sock").display());
     let limit = 8 << 20;
     let with_input = |size: usize| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_dgr"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_dgrs"))
             .args(common::behind_shell(&[
                 &address, "file", "write", "/tmp/x", "--stdin",
             ]))
-            .env("DGR_CONFIG_DIR", &dir)
-            .env_remove("DGR_BACKEND")
+            .env("DGRS_CONFIG_DIR", &dir)
+            .env_remove("DGRS_BACKEND")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -697,12 +697,12 @@ fn put_reads_stdin_up_to_the_limit() {
     let address = format!("--rex={}", dir.join("missing.sock").display());
     let limit = 8 << 20;
     let with_input = |size: usize| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_dgr"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_dgrs"))
             .args(common::behind_shell(&[
                 &address, "put", "herdr:t1", "--stdin", "--name", "a.bin",
             ]))
-            .env("DGR_CONFIG_DIR", &dir)
-            .env_remove("DGR_BACKEND")
+            .env("DGRS_CONFIG_DIR", &dir)
+            .env_remove("DGRS_BACKEND")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -853,10 +853,10 @@ fn a_showing_command_follows_the_saved_connection() {
     let output = run(&dir, &["info"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     // The environment variable beats the saved current connection and a name that does not exist is refused.
-    let named = Command::new(env!("CARGO_BIN_EXE_dgr"))
+    let named = Command::new(env!("CARGO_BIN_EXE_dgrs"))
         .args(common::behind_shell(&["info"]))
-        .env("DGR_CONFIG_DIR", &dir)
-        .env("DGR_BACKEND", "ghost")
+        .env("DGRS_CONFIG_DIR", &dir)
+        .env("DGRS_BACKEND", "ghost")
         .output()
         .unwrap();
     assert_eq!(named.status.code(), Some(2));
@@ -893,17 +893,17 @@ impl Tree {
     /// * `envs` - what the test sets on top (a `None` value removes the variable).
     /// * `args` - the command line, as the tests write it everywhere (`shell` is put in front when needed).
     fn run(&self, envs: &[(&str, Option<&str>)], args: &[&str]) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_dgr"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dgrs"));
         command
             .args(common::behind_shell(args))
             .env("HOME", self.path("home"))
             .env("XDG_STATE_HOME", self.path("state"))
             .env("XDG_CONFIG_HOME", self.path("xdg-config"))
-            .env("DGR_CONFIG_DIR", self.path("dgr-config"))
+            .env("DGRS_CONFIG_DIR", self.path("dgr-config"))
             .env_remove("XDG_RUNTIME_DIR")
             .env_remove("HC_SOCKET")
             .env_remove("HC_SESSION")
-            .env_remove("DGR_BACKEND")
+            .env_remove("DGRS_BACKEND")
             .env_remove("DOGR_SHELL_REX");
         for (name, value) in envs {
             match value {
@@ -1065,7 +1065,7 @@ fn a_herdr_flag_finds_the_state_folder_socket_on_a_mac() {
 }
 
 /// A saved herdr-core connection keeps the session, not the socket: `-c NAME` and the current choice both ask `hc`'s
-/// rules again at every use, `-c` beats `DGR_BACKEND`, an unknown name is a mistake (status 2), and `-c` counts as a
+/// rules again at every use, `-c` beats `DGRS_BACKEND`, an unknown name is a mistake (status 2), and `-c` counts as a
 /// source so it cannot be mixed with another.
 // TEST:cli_terminals[a_saved_herdr_connection_follows_its_session]
 #[cfg(unix)]
@@ -1100,13 +1100,13 @@ fn a_saved_herdr_connection_follows_its_session() {
     let beats = tree.run(
         &[
             ("XDG_RUNTIME_DIR", Some(run_dir.to_str().unwrap())),
-            ("DGR_BACKEND", Some("ghost")),
+            ("DGRS_BACKEND", Some("ghost")),
         ],
         &["-c", "hc", "ls"],
     );
     assert!(
         !stderr(&beats).contains("ghost"),
-        "-c is stronger than DGR_BACKEND: {}",
+        "-c is stronger than DGRS_BACKEND: {}",
         stderr(&beats)
     );
     let unknown = tree.run(&env, &["-c", "ghost", "ls"]);

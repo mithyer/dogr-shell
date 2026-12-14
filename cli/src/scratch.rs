@@ -1,4 +1,4 @@
-//! `dgr scratch`: scratch backends that outlive the command that started them (design D30, safety).
+//! `dgrs scratch`: scratch backends that outlive the command that started them (design D30, safety).
 //!
 //! The terminal commands change things, so a person who wants to try them needs a backend that is not their own.
 //! `scratch start` makes one the way the benchmark does (see [`crate::instance`]), but keeps it running until
@@ -133,7 +133,7 @@ fn save_connection(kept: &Kept, name: &str, config_dir: Option<&Path>) -> Result
     let dir = config_dir.ok_or_else(|| {
         Error::new(
             dogr_shell::ErrorKind::Unsupported,
-            "no place for saved connections: set DGR_CONFIG_DIR or HOME",
+            "no place for saved connections: set DGRS_CONFIG_DIR or HOME",
         )
         .with_action(dogr_shell::ActionRequired::InvalidInput)
     })?;
@@ -234,9 +234,9 @@ pub fn started_table(started: &Started) -> String {
     // herdr-core finds its socket by its own rules, so a scratch core at an exact path is named the way `hc` is: with
     // `HC_SOCKET`. A Rex server takes its path in the flag.
     let how = if kept.kind == "herdr" {
-        format!("HC_SOCKET={} dgr shell --herdr", kept.socket.display())
+        format!("HC_SOCKET={} dgrs shell --herdr", kept.socket.display())
     } else {
-        format!("dgr shell --rex={}", kept.socket.display())
+        format!("dgrs shell --rex={}", kept.socket.display())
     };
     let name = if kept.kind == "herdr" {
         "herdr-core"
@@ -250,11 +250,11 @@ pub fn started_table(started: &Started) -> String {
     );
     match &started.connection {
         Some(connection) => text.push_str(&format!(
-            "  saved as `{connection}` (current, changes allowed): `dgr shell ls`, `dgr shell run`, ...\n"
+            "  saved as `{connection}` (current, changes allowed): `dgrs shell ls`, `dgrs shell run`, ...\n"
         )),
         None => text.push_str(&format!("  use it    {how} ls\n")),
     }
-    text.push_str(&format!("  stop it   dgr scratch stop {}\n", kept.id));
+    text.push_str(&format!("  stop it   dgrs scratch stop {}\n", kept.id));
     text
 }
 
@@ -358,8 +358,8 @@ mod tests {
             connection: None,
         };
         let text = started_table(&started);
-        assert!(text.contains("HC_SOCKET=/tmp/dgr-s7-hc/state/x.sock dgr shell --herdr ls"));
-        assert!(text.contains("dgr scratch stop s7-hc"));
+        assert!(text.contains("HC_SOCKET=/tmp/dgr-s7-hc/state/x.sock dgrs shell --herdr ls"));
+        assert!(text.contains("dgrs scratch stop s7-hc"));
         assert_eq!(started_value(&started)["connection"], Value::Null);
 
         let started = Started {

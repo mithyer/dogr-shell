@@ -192,7 +192,7 @@ mod unix {
 
     /// The id the connection's worlds carry.
     fn connection_id() -> ConnectionId {
-        ConnectionId::new("dgr")
+        ConnectionId::new("dgrs")
     }
 
     /// Connects to a core's socket.
@@ -250,7 +250,7 @@ mod unix {
     /// How this tool names itself to a Rex server (the server lists it among its clients).
     fn rex_options() -> rex::OpenOptions {
         rex::OpenOptions {
-            client_name: "dgr".to_owned(),
+            client_name: "dgrs".to_owned(),
             ..rex::OpenOptions::default()
         }
     }

@@ -1,4 +1,4 @@
-//! Runs the real `dgr` binary against scratch backends it did not start itself (design section 13).
+//! Runs the real `dgrs` binary against scratch backends it did not start itself (design section 13).
 //!
 //! The tests are ignored by default because they need the programs of real backends. Run them with:
 //!
@@ -31,7 +31,7 @@ struct Call {
 
 /// Runs the tool with arguments and returns what it did.
 fn run(call: &Call) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_dgr"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dgrs"));
     command
         .args(common::behind_shell(&call.args))
         // The tool must not depend on the caller's environment.

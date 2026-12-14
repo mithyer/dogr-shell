@@ -863,7 +863,7 @@ fn the_endpoint_rules_find_the_scratch_core() {
 /// and the ones not named stay what the core has, so a start can put a folder first in `PATH` without losing the rest.
 ///
 /// What the desktop relies on: it passes `TERM` and, for a terminal on this computer, a `PATH` with the folder of its
-/// `dgr` link in front, and a program must still see the core's `XDG_*` folders and `HOME`.
+/// `dgrs` link in front, and a program must still see the core's `XDG_*` folders and `HOME`.
 // TEST:herdr_live[an_environment_given_at_start_is_added_to_the_cores_own]
 #[test]
 #[ignore = "starts an isolated herdr-core session; set DOGR_SHELL_HC"]
