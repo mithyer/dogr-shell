@@ -292,6 +292,9 @@ fn core_errors_map_to_typed_errors() {
             ErrorKind::Transport,
             Some(ActionRequired::Unreachable),
         ),
+        // dogr-backend: a thing that cannot be had now or here, and a call the backend ended.
+        ("unavailable", ErrorKind::Unsupported, None),
+        ("cancelled", ErrorKind::Cancelled, None),
         ("something_new", ErrorKind::Protocol, None),
     ];
     for (text, kind, action) in cases {

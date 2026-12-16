@@ -12,6 +12,7 @@ pub mod endpoint;
 pub mod errors;
 pub(crate) mod events;
 pub mod frame;
+mod history;
 mod live;
 pub(crate) mod mapping;
 mod services;

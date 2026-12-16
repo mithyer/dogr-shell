@@ -65,6 +65,13 @@ fn classify(code: Option<i64>, kind: Option<&str>) -> (ErrorKind, Option<ActionR
         Some("invalid_params" | "not_text") => (ErrorKind::Protocol, Some(A::InvalidInput)),
         // `needs_update`: the other machine's core is too old for the call.
         Some("needs_update") => (ErrorKind::Unsupported, Some(A::Incompatible)),
+        // `unavailable` (dogr-backend): the thing asked for cannot be had now or here, for example the stored history of
+        // a backend that runs with it off, or a row counted for a width that is still being counted. The backend can
+        // do the call in general, but not this time; a caller reads it like a missing capability and asks again later
+        // or does without.
+        Some("unavailable") => (ErrorKind::Unsupported, None),
+        // `cancelled` (dogr-backend): the backend ended the call on request.
+        Some("cancelled") => (ErrorKind::Cancelled, None),
         Some("login_needed") => (ErrorKind::Transport, Some(A::LoginNeeded)),
         Some("auth_failed") => (ErrorKind::Transport, Some(A::AuthFailed)),
         Some("host_key") => (ErrorKind::Transport, Some(A::HostKey)),
