@@ -85,7 +85,7 @@ fn a_stub_has_no_terminals() {
     let dir = config("stub");
     let output = run(&dir, &["--stub", "rex", "ls"]);
     assert_eq!(output.status.code(), Some(2));
-    assert!(stderr(&output).contains("--herdr or --rex"));
+    assert!(stderr(&output).contains("--dogr-backend"));
 }
 
 /// Bad arguments are refused before anything connects: status 2.

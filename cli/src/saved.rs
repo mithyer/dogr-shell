@@ -161,6 +161,9 @@ pub enum SavedKind {
     /// A Rex server. The address is empty for the server of this computer (asked of the `rex` program at every use),
     /// or `unix:///path`, a path, or `ssh://[user@]host[:port]`.
     Rex,
+    /// The running dogr-backend of this computer. The address is the session name, or empty for "whatever `dgrn` would
+    /// use here" (`DGRN_SESSION`, else `default`). Found again at every use, like [`SavedKind::Herdr`].
+    DogrBackend,
 }
 
 /// One saved connection.
@@ -235,6 +238,38 @@ impl SavedConnection {
         })
     }
 
+    /// Makes a connection to the dogr-backend of this computer from `--dogr-backend`.
+    ///
+    /// * `session` - `None` for a bare flag (the session is decided at every use), or the session name.
+    /// * `ssh` - the `--ssh-config` and `--ssh-identity` values; a dogr-backend on this computer has no use for them.
+    /// * `write` - whether changes are allowed.
+    ///
+    /// Returns the connection, or an error when the session name is not usable or an `ssh` setting is given.
+    // TEST:saved[a_dogr_backend_connection_is_made_from_its_flag]
+    pub fn from_dogr_flag(
+        session: Option<&str>,
+        ssh: &SshFlags,
+        write: bool,
+    ) -> Result<SavedConnection, Error> {
+        if ssh.config.is_some() || ssh.identity.is_some() {
+            return Err(invalid(
+                "--ssh-config and --ssh-identity apply only to an ssh:// Rex address",
+            ));
+        }
+        // A blank session stays blank, as for `--herdr`: it means "as `dgrn` would pick", decided at every use.
+        let address = match session.filter(|name| !name.trim().is_empty()) {
+            Some(name) => source::dogr_session(Some(name), None)?,
+            None => String::new(),
+        };
+        Ok(SavedConnection {
+            kind: SavedKind::DogrBackend,
+            address,
+            ssh_config: None,
+            ssh_identity: None,
+            write,
+        })
+    }
+
     /// Makes a connection to an exact herdr-core socket, as a scratch instance has one.
     ///
     /// * `path` - the socket path (absolute).
@@ -264,6 +299,9 @@ impl SavedConnection {
                 &self.address,
             ))?)),
             SavedKind::Herdr => Ok(Source::Socket(source::herdr_socket(
+                Some(self.address.as_str()).filter(|name| !name.is_empty()),
+            )?)),
+            SavedKind::DogrBackend => Ok(Source::Dogr(source::dogr_socket(
                 Some(self.address.as_str()).filter(|name| !name.is_empty()),
             )?)),
             SavedKind::Rex if self.address.is_empty() => Ok(Source::Rex(source::rex_local()?)),
@@ -382,6 +420,7 @@ impl Saved {
 pub fn backend_key(source: &Source) -> Option<String> {
     match source {
         Source::Socket(path) => Some(format!("socket:{}", path.display())),
+        Source::Dogr(path) => Some(format!("dogr:{}", path.display())),
         Source::Rex(RexAddress::Unix(path)) => Some(format!("rex:unix:{}", path.display())),
         Source::Rex(RexAddress::Ssh(target)) => Some(format!(
             "rex:ssh:{}:{}",
@@ -688,6 +727,42 @@ mod tests {
         // An older file, which has no `machines`, still reads.
         std::fs::write(dir.0.join("made.json"), r#"{"terminals": {}}"#).unwrap();
         assert!(Made::load(&dir.0).is_ok());
+    }
+
+    /// A dogr-backend connection keeps its session like a herdr-core one, takes no `ssh` setting, and has a key of its
+    /// own, so a herdr-core socket and a dogr-backend socket never share terminals made by this tool.
+    // TEST:saved[a_dogr_backend_connection_is_made_from_its_flag]
+    #[test]
+    fn a_dogr_backend_connection_is_made_from_its_flag() {
+        let ssh = SshFlags::default();
+        let named = SavedConnection::from_dogr_flag(Some("work"), &ssh, true).unwrap();
+        assert_eq!(named.kind, SavedKind::DogrBackend);
+        assert_eq!(named.address, "work");
+        assert!(named.write);
+        let bare = SavedConnection::from_dogr_flag(None, &ssh, false).unwrap();
+        assert_eq!(
+            (bare.kind, bare.address.as_str()),
+            (SavedKind::DogrBackend, "")
+        );
+        let blank = SavedConnection::from_dogr_flag(Some(" "), &ssh, false).unwrap();
+        assert_eq!(blank.address, "");
+        assert!(SavedConnection::from_dogr_flag(Some("a/b"), &ssh, false).is_err());
+        let with_ssh = SshFlags {
+            config: Some("/c".into()),
+            identity: None,
+        };
+        assert!(SavedConnection::from_dogr_flag(None, &with_ssh, false).is_err());
+        // The file keeps the kind under a readable name.
+        let json = serde_json::to_string(&named).unwrap();
+        assert!(json.contains("\"dogr_backend\""), "{json}");
+        assert_eq!(
+            backend_key(&Source::Dogr("/run/d.sock".into())).as_deref(),
+            Some("dogr:/run/d.sock")
+        );
+        assert_ne!(
+            backend_key(&Source::Dogr("/run/s.sock".into())),
+            backend_key(&Source::Socket("/run/s.sock".into()))
+        );
     }
 
     /// The same backend has the same key whatever form its address was typed in.

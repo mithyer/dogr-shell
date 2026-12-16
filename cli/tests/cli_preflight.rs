@@ -544,6 +544,168 @@ fn herdr_discovery_does_not_hide_invalid_arguments() {
     }
 }
 
+/// The same refusals hold for dogr-backend: its session is named by the flag, and a bad argument is a bad argument
+/// whether or not a core of that session exists.
+// TEST:cli_preflight[dogr_backend_discovery_does_not_hide_invalid_arguments]
+#[test]
+fn dogr_backend_discovery_does_not_hide_invalid_arguments() {
+    let case = Case::new("dogr-invalid-args");
+    for (args, reason) in [
+        (
+            &[
+                "shell",
+                "--dogr-backend=absent",
+                "wait",
+                "t1",
+                "--timeout=0",
+            ][..],
+            "--timeout",
+        ),
+        (
+            &[
+                "shell",
+                "--dogr-backend=absent",
+                "history",
+                "t1",
+                "--limit",
+                "0",
+            ][..],
+            "--limit",
+        ),
+        (
+            &["shell", "--dogr-backend=absent", "history-search", "t1", ""][..],
+            "the text to search for",
+        ),
+    ] {
+        let output = case.command(args).output().unwrap();
+        assert_refused(&output, reason);
+    }
+    // Two addresses are one too many, and the message names all three families.
+    let address = format!("--rex={}", case.dir.join("missing.sock").display());
+    let output = case
+        .command(&["shell", "--dogr-backend=absent", &address, "ls"])
+        .output()
+        .unwrap();
+    assert_refused(&output, "--dogr-backend");
+}
+
+/// The history commands read places in the form the pages print and refuse a bad one before any connection, whatever
+/// backend is chosen: the answer is the same offline.
+// TEST:cli_preflight[invalid_history_arguments_are_rejected_before_connecting]
+#[test]
+fn invalid_history_arguments_are_rejected_before_connecting() {
+    let case = Case::new("history-args");
+    for (args, reason) in [
+        (
+            &["history", "session/block", "--grid", "wide"][..],
+            "COLUMNSxROWS",
+        ),
+        (
+            &["history", "session/block", "--limit", "513"][..],
+            "--limit",
+        ),
+        (
+            &["history", "session/block", "--before", "x"][..],
+            "SEQ.SUB",
+        ),
+        (
+            &["history-info", "session/block", "--grid", "0x24"][..],
+            "COLUMNSxROWS",
+        ),
+        (
+            &[
+                "history-copy",
+                "session/block",
+                "--from",
+                "1",
+                "--to",
+                "1:2",
+            ][..],
+            "SEQ[.SUB]:COL",
+        ),
+        (
+            &[
+                "history-copy",
+                "session/block",
+                "--from",
+                "1:0",
+                "--to",
+                "1:2",
+                "--cols",
+                "0",
+            ][..],
+            "--cols",
+        ),
+        (
+            &["history-search", "session/block", "x", "--before", "12"][..],
+            "SEQ:BYTE",
+        ),
+        (
+            &["history-search", "session/block", "x", "--limit", "1001"][..],
+            "--limit",
+        ),
+        (
+            &["history-search", "session/block", "x", "--scan-lines", "0"][..],
+            "--scan-lines",
+        ),
+    ] {
+        let output = case.offline(args);
+        assert_refused(&output, reason);
+    }
+    // Two places at once are clap's own refusal, and a missing cell too: both end with status 2 before a connection.
+    for args in [
+        &["history", "session/block", "--up", "3", "--before", "5"][..],
+        &["history-copy", "session/block", "--from", "1:0"][..],
+    ] {
+        let output = case.offline(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "no envelope before a connection");
+    }
+}
+
+/// A history read carries the terminal's text, which cannot be redacted: it is refused before any connection, while
+/// the counts of `history-info` hold no text and reach the (here missing) backend.
+// TEST:cli_preflight[a_history_read_cannot_be_redacted]
+#[test]
+fn a_history_read_cannot_be_redacted() {
+    let case = Case::new("history-redact");
+    let address = format!("--rex={}", case.dir.join("missing.sock").display());
+    for args in [
+        &["history", "session/block"][..],
+        &[
+            "history-copy",
+            "session/block",
+            "--from",
+            "1:0",
+            "--to",
+            "1:2",
+        ][..],
+        &["history-search", "session/block", "x"][..],
+    ] {
+        let mut full = vec!["shell", "--redact", address.as_str()];
+        full.extend_from_slice(args);
+        let output = case.command(&full).output().unwrap();
+        assert_refused(&output, "cannot be redacted");
+    }
+    let output = case
+        .command(&[
+            "shell",
+            "--redact",
+            &address,
+            "history-info",
+            "session/block",
+        ])
+        .output()
+        .unwrap();
+    // The socket is absent: the command went as far as the connection, so the status is 1 and not 2.
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// A bare `--rex` flag must not look up or spawn `rex` before local argument checks run (D30, D51).
 // TEST:cli_preflight[bare_rex_discovery_does_not_hide_invalid_arguments]
 #[test]

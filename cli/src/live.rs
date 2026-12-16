@@ -87,7 +87,7 @@ pub fn open(source: &Source, ssh: &SshFlags) -> Result<Box<dyn Terminals>, Error
     if !source.is_live() {
         return Err(Error::new(
             ErrorKind::Unsupported,
-            "a stub or a world file has no terminals; use --herdr or --rex",
+            "a stub or a world file has no terminals; use --herdr, --dogr-backend or --rex",
         )
         .with_action(dogr_shell::ActionRequired::InvalidInput));
     }
@@ -103,7 +103,7 @@ pub fn open(source: &Source, ssh: &SshFlags) -> Result<Box<dyn Terminals>, Error
 pub(crate) fn backend_socket(source: &Source) -> Result<&std::path::Path, Error> {
     use crate::source::RexAddress;
     match source {
-        Source::Socket(path) | Source::Rex(RexAddress::Unix(path)) => Ok(path),
+        Source::Socket(path) | Source::Dogr(path) | Source::Rex(RexAddress::Unix(path)) => Ok(path),
         _ => Err(Error::new(
             ErrorKind::Unsupported,
             "only a backend on a socket of this computer can be forwarded",
@@ -142,12 +142,14 @@ pub fn open_on_tunnel(
     source: &Source,
     tunnel: std::sync::Arc<dogr_shell::rex::SshTunnel>,
 ) -> Result<Box<dyn Terminals>, Error> {
+    use dogr_shell::BackendKind;
     match source {
-        Source::Socket(_) => unix::herdr_over(tunnel),
+        Source::Socket(_) => unix::herdr_over(tunnel, BackendKind::Herdr),
+        Source::Dogr(_) => unix::herdr_over(tunnel, BackendKind::DogrBackend),
         Source::Rex(_) => unix::rex_over(tunnel),
         Source::Stub(_) | Source::Fixture(_) => Err(Error::new(
             ErrorKind::Unsupported,
-            "a stub or a world file has no terminals; use --herdr or --rex",
+            "a stub or a world file has no terminals; use --herdr, --dogr-backend or --rex",
         )
         .with_action(dogr_shell::ActionRequired::InvalidInput)),
     }
@@ -156,9 +158,12 @@ pub fn open_on_tunnel(
 /// Opens a running backend (Unix).
 #[cfg(unix)]
 fn open_backend(source: &Source, ssh: &SshFlags) -> Result<Box<dyn Terminals>, Error> {
+    use dogr_shell::BackendKind;
+
     use crate::source::RexAddress;
     match source {
-        Source::Socket(path) => unix::herdr(path),
+        Source::Socket(path) => unix::herdr(path, BackendKind::Herdr),
+        Source::Dogr(path) => unix::herdr(path, BackendKind::DogrBackend),
         Source::Rex(RexAddress::Unix(path)) => unix::rex_unix(path),
         Source::Rex(RexAddress::Ssh(target)) => unix::rex_ssh(target, ssh),
         Source::Stub(_) | Source::Fixture(_) => unreachable!("checked by `open`"),
@@ -186,7 +191,7 @@ mod unix {
     };
     use dogr_shell::ssh::{SshOptions, SshTarget};
     use dogr_shell::transport::UnixTransport;
-    use dogr_shell::{ConnectionId, Error, ErrorKind, Limits};
+    use dogr_shell::{BackendKind, ConnectionId, Error, ErrorKind, Limits};
 
     use super::{Route, STEP, SshFlags, Terminals};
 
@@ -195,16 +200,19 @@ mod unix {
         ConnectionId::new("dgrs")
     }
 
-    /// Connects to a core's socket.
+    /// Connects to the socket of a core that speaks the herdr protocol.
     ///
     /// * `path` - the absolute path of the core's socket.
-    pub(super) fn herdr(path: &Path) -> Result<Box<dyn Terminals>, Error> {
-        let connection = herdr::Connection::open(
+    /// * `kind` - which core it is (herdr-core or dogr-backend): the connection reports it, and a dogr-backend also
+    ///   answers the history commands.
+    pub(super) fn herdr(path: &Path, kind: BackendKind) -> Result<Box<dyn Terminals>, Error> {
+        let connection = herdr::Connection::open_as(
             Box::new(UnixTransport::connect(path)),
             herdr::OpenOptions {
                 limits: Limits::default(),
                 cancel: None,
             },
+            kind,
         )?;
         Ok(Box::new(HerdrLive::new(
             connection,
@@ -217,17 +225,22 @@ mod unix {
     /// Connects to a core through an open `ssh` forward of its socket.
     ///
     /// * `tunnel` - the forward; the connection holds it and ends it when it is closed.
-    pub(super) fn herdr_over(tunnel: Arc<SshTunnel>) -> Result<Box<dyn Terminals>, Error> {
+    /// * `kind` - which core the forward reaches (herdr-core or dogr-backend).
+    pub(super) fn herdr_over(
+        tunnel: Arc<SshTunnel>,
+        kind: BackendKind,
+    ) -> Result<Box<dyn Terminals>, Error> {
         // The tool opens its forwards with the default local end, which is a socket on every system it runs on.
         let socket = tunnel
             .local_socket()
             .ok_or_else(|| Error::new(ErrorKind::Transport, "the forward has no local socket"))?;
-        let connection = herdr::Connection::open(
+        let connection = herdr::Connection::open_as(
             Box::new(UnixTransport::connect(socket)),
             herdr::OpenOptions {
                 limits: Limits::default(),
                 cancel: None,
             },
+            kind,
         )?;
         let ends = tunnel.clone();
         Ok(Box::new(

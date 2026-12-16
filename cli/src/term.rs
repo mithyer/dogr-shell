@@ -24,7 +24,9 @@ use dogr_shell::commands::{
 };
 use dogr_shell::live::Terminal;
 use dogr_shell::{
-    ActionRequired, ActivityState, Axis, EditFile, Error, ErrorKind, ReadFile, TextEdit, WriteFile,
+    ActionRequired, ActivityState, Axis, EditFile, Error, ErrorKind, HISTORY_PAGE_MAX_ROWS,
+    HistoryAnchor, HistoryAround, HistoryCursor, HistoryFetch, HistoryRange, HistorySearch,
+    HistoryTarget, ReadFile, Size, TextEdit, WriteFile,
 };
 
 use crate::live::{SshFlags, call};
@@ -102,7 +104,7 @@ pub fn choose(
 ) -> Result<Option<Chosen>, Error> {
     if let Some(source) = named {
         return Chosen::named(source, ssh).map(Some).ok_or_else(|| {
-            invalid("a stub or a world file has no terminals; use --herdr or --rex")
+            invalid("a stub or a world file has no terminals; use --herdr, --dogr-backend or --rex")
         });
     }
     if let Some(name) = env_name.filter(|name| !name.is_empty()) {
@@ -137,10 +139,39 @@ pub fn check_edit_pairs(old: &[String], new: &[String]) -> Result<(), Error> {
 // TEST:term[a_terminal_command_with_no_backend_is_refused]
 pub fn no_backend() -> Error {
     invalid(format!(
-        "no backend chosen: use --herdr or --rex, or -c <name> (sample data is --stub or --fixture), set {}, or save one with `dgrs use <name> --herdr[=session]|--rex[=address]`",
+        "no backend chosen: use --herdr, --dogr-backend or --rex, or -c <name> (sample data is --stub or --fixture), set {}, or save one with `dgrs use <name> --herdr[=session]|--dogr-backend[=session]|--rex[=address]`",
         saved::BACKEND_VARIABLE
     ))
 }
+
+/// Which rows of a terminal's stored history `history` asks for, as typed.
+///
+/// An anchor is written `SEQ` or `SEQ.SUB` (`SUB` is the wrapped row of the line, from 0), the way the pages print it.
+// TEST:term[a_history_request_becomes_a_command]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryPlace {
+    /// The newest rows.
+    Newest,
+    /// The page that ends this many rows above the newest.
+    Up(u64),
+    /// The rows right above this anchor.
+    Before(String),
+    /// The rows right below this anchor.
+    After(String),
+    /// The rows around this anchor.
+    Around(String),
+    /// The rows around a row counted from 0 at the oldest (the width must be counted already).
+    Row(u64),
+}
+
+/// The width and height the history is counted at when `--grid` is not given.
+const DEFAULT_HISTORY_GRID: Size = Size { cols: 80, rows: 24 };
+
+/// The most matches the backend returns for one search.
+const HISTORY_SEARCH_MAX_ITEMS: u32 = 1_000;
+
+/// The longest text a search may look for, in bytes (the backend's own limit).
+const HISTORY_QUERY_MAX_BYTES: usize = 1_024;
 
 /// The command the person typed, before the backend has read the terminal's address. Texts only, so the command line
 /// parser needs nothing from the library.
@@ -232,6 +263,50 @@ pub enum Request {
         lines: Option<u32>,
         /// The whole scrollback (Rex).
         all: bool,
+    },
+    /// Count a terminal's stored history at a width (dogr-backend).
+    HistoryInfo {
+        /// The terminal, as typed.
+        terminal: String,
+        /// The grid as `COLSxROWS`; 80x24 when not given.
+        grid: Option<String>,
+    },
+    /// Read a page of a terminal's stored history at a width (dogr-backend).
+    History {
+        /// The terminal, as typed.
+        terminal: String,
+        /// The grid as `COLSxROWS`; 80x24 when not given.
+        grid: Option<String>,
+        /// The most rows, at most 512; the grid's height when not given.
+        limit: Option<u32>,
+        /// Which rows.
+        place: HistoryPlace,
+    },
+    /// Copy the text between two places of a terminal's stored history (dogr-backend).
+    HistoryCopy {
+        /// The terminal, as typed.
+        terminal: String,
+        /// The width the places were counted at; 80 when not given.
+        cols: Option<u16>,
+        /// The start, as `SEQ[.SUB]:COL`.
+        from: String,
+        /// The end, as `SEQ[.SUB]:COL`.
+        to: String,
+    },
+    /// Search a terminal's stored history, newest match first (dogr-backend).
+    HistorySearch {
+        /// The terminal, as typed.
+        terminal: String,
+        /// The text to find.
+        query: String,
+        /// Go on from this place, as `SEQ:BYTE` (the `next` of the call before).
+        before: Option<String>,
+        /// The width to tell each match's wrapped row at.
+        cols: Option<u16>,
+        /// The most matches, at most 1000.
+        limit: Option<u32>,
+        /// The most lines to look through in this call.
+        scan_lines: Option<u64>,
     },
     /// Wait for a terminal.
     Wait {
@@ -620,6 +695,175 @@ fn check_terminal_address(text: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Reads the grid a history call counts at.
+///
+/// * `text` - the `--grid` value as `COLSxROWS`, or `None` for 80x24.
+///
+/// Returns the size, or an invalid-input error when the text is not two positive numbers.
+// TEST:term[a_history_request_becomes_a_command]
+fn history_grid(text: Option<&str>) -> Result<Size, Error> {
+    match text {
+        Some(text) => crate::bench::parse_grid(text),
+        None => Ok(DEFAULT_HISTORY_GRID),
+    }
+}
+
+/// Reads a row's place in a line: `SEQ` (the line's first row) or `SEQ.SUB` (its wrapped row `SUB`, from 0).
+///
+/// * `text` - the anchor as typed.
+///
+/// Returns the anchor, or an invalid-input error that shows both forms.
+// TEST:term[history_places_are_read_as_the_pages_print_them]
+fn parse_anchor(text: &str) -> Result<HistoryAnchor, Error> {
+    let bad = || {
+        invalid(format!(
+            "not a place in the history: {text:?}; write SEQ or SEQ.SUB, for example 1200 or 1200.2"
+        ))
+    };
+    let (seq, sub) = match text.split_once('.') {
+        Some((seq, sub)) => (seq, Some(sub)),
+        None => (text, None),
+    };
+    let seq: u64 = seq.parse().map_err(|_| bad())?;
+    let sub_wrap: u32 = match sub {
+        Some(sub) => sub.parse().map_err(|_| bad())?,
+        None => 0,
+    };
+    Ok(HistoryAnchor { seq, sub_wrap })
+}
+
+/// Reads a cell of the history: `SEQ[.SUB]:COL`, the column counted from 0 in that row.
+///
+/// * `text` - the place as typed.
+///
+/// Returns the anchor and the column, or an invalid-input error that shows the form.
+// TEST:term[history_places_are_read_as_the_pages_print_them]
+fn parse_cell(text: &str) -> Result<(HistoryAnchor, u16), Error> {
+    let bad = || {
+        invalid(format!(
+            "not a cell of the history: {text:?}; write SEQ[.SUB]:COL, for example 1200.1:0"
+        ))
+    };
+    let (anchor, col) = text.rsplit_once(':').ok_or_else(bad)?;
+    let col: u16 = col.parse().map_err(|_| bad())?;
+    // A bad row part reads as a bad cell: the person typed a cell, so the cell's form is the one to show.
+    Ok((parse_anchor(anchor).map_err(|_| bad())?, col))
+}
+
+/// Reads the place a search goes on from: `SEQ:BYTE`, the `next` a search printed.
+///
+/// * `text` - the cursor as typed.
+///
+/// Returns the cursor, or an invalid-input error that shows the form.
+// TEST:term[history_places_are_read_as_the_pages_print_them]
+fn parse_cursor(text: &str) -> Result<HistoryCursor, Error> {
+    let bad = || {
+        invalid(format!(
+            "not a search place: {text:?}; write SEQ:BYTE as the last search printed it"
+        ))
+    };
+    let (seq, byte) = text.split_once(':').ok_or_else(bad)?;
+    Ok(HistoryCursor {
+        seq: seq.parse().map_err(|_| bad())?,
+        byte_offset: byte.parse().map_err(|_| bad())?,
+    })
+}
+
+/// Makes the request for one page of the history.
+///
+/// * `limit` - the most rows; `None` leaves it to the backend (the grid's height).
+/// * `place` - which rows.
+///
+/// Returns the request, or an invalid-input error for a limit outside 1 to 512 or a place that cannot be read.
+// TEST:term[a_history_request_becomes_a_command]
+fn history_fetch(limit: Option<u32>, place: &HistoryPlace) -> Result<HistoryFetch, Error> {
+    if let Some(limit) = limit
+        && !(1..=HISTORY_PAGE_MAX_ROWS).contains(&limit)
+    {
+        return Err(invalid(format!(
+            "--limit is a number from 1 to {HISTORY_PAGE_MAX_ROWS}"
+        )));
+    }
+    let target = match place {
+        HistoryPlace::Newest => HistoryTarget::newest(),
+        HistoryPlace::Up(rows) => HistoryTarget::Tail {
+            scroll_up: Some(*rows),
+            scroll_cols: None,
+        },
+        HistoryPlace::Before(text) => HistoryTarget::Before(parse_anchor(text)?),
+        HistoryPlace::After(text) => HistoryTarget::After(parse_anchor(text)?),
+        HistoryPlace::Around(text) => {
+            HistoryTarget::Around(HistoryAround::Anchor(parse_anchor(text)?))
+        }
+        HistoryPlace::Row(row) => HistoryTarget::Around(HistoryAround::VisualRow(*row)),
+    };
+    Ok(HistoryFetch { target, limit })
+}
+
+/// Makes the range of a history copy.
+///
+/// * `cols` - the width the places were counted at; it must be at least 1 when given.
+/// * `from` - the start as `SEQ[.SUB]:COL`.
+/// * `to` - the end as `SEQ[.SUB]:COL`.
+///
+/// Returns the range, or an invalid-input error for a width of 0 or a place that cannot be read.
+// TEST:term[a_history_request_becomes_a_command]
+fn history_range(cols: Option<u16>, from: &str, to: &str) -> Result<HistoryRange, Error> {
+    if cols == Some(0) {
+        return Err(invalid("--cols must be at least 1"));
+    }
+    let (start, start_col) = parse_cell(from)?;
+    let (end, end_col) = parse_cell(to)?;
+    Ok(HistoryRange {
+        start,
+        start_col,
+        end,
+        end_col,
+    })
+}
+
+/// Makes one search of the history.
+///
+/// * `query` - the text to find: 1 to 1,024 bytes.
+/// * `before` - where the call before stopped, as `SEQ:BYTE`.
+/// * `cols` - the width to tell each match's wrapped row at; at least 1 when given.
+/// * `limit` - the most matches; 0 only counts, at most 1,000.
+/// * `scan_lines` - the most lines to look through; at least 1 when given.
+///
+/// Returns the search, or an invalid-input error for an empty or too long query or a number out of range.
+// TEST:term[a_history_request_becomes_a_command]
+fn history_search(
+    query: &str,
+    before: Option<&str>,
+    cols: Option<u16>,
+    limit: Option<u32>,
+    scan_lines: Option<u64>,
+) -> Result<HistorySearch, Error> {
+    if query.is_empty() || query.len() > HISTORY_QUERY_MAX_BYTES {
+        return Err(invalid(format!(
+            "the text to search for is 1 to {HISTORY_QUERY_MAX_BYTES} bytes"
+        )));
+    }
+    if cols == Some(0) {
+        return Err(invalid("--cols must be at least 1"));
+    }
+    if limit.is_some_and(|limit| limit > HISTORY_SEARCH_MAX_ITEMS) {
+        return Err(invalid(format!(
+            "--limit is a number from 0 to {HISTORY_SEARCH_MAX_ITEMS}"
+        )));
+    }
+    if scan_lines == Some(0) {
+        return Err(invalid("--scan-lines must be at least 1"));
+    }
+    Ok(HistorySearch {
+        query: query.to_owned(),
+        before: before.map(parse_cursor).transpose()?,
+        cols,
+        limit,
+        scan_lines,
+    })
+}
+
 /// Checks an optional `--on` machine selector: when present, it cannot be empty.
 ///
 /// * `on` - the machine name or id as typed, or `None` for the backend's own host.
@@ -788,6 +1032,40 @@ impl Request {
             | Request::Interrupt { terminal }
             | Request::Read { terminal, .. } => {
                 check_terminal_address(terminal)?;
+            }
+            Request::HistoryInfo { terminal, grid } => {
+                check_terminal_address(terminal)?;
+                history_grid(grid.as_deref())?;
+            }
+            Request::History {
+                terminal,
+                grid,
+                limit,
+                place,
+            } => {
+                check_terminal_address(terminal)?;
+                history_grid(grid.as_deref())?;
+                history_fetch(*limit, place)?;
+            }
+            Request::HistoryCopy {
+                terminal,
+                cols,
+                from,
+                to,
+            } => {
+                check_terminal_address(terminal)?;
+                history_range(*cols, from, to)?;
+            }
+            Request::HistorySearch {
+                terminal,
+                query,
+                before,
+                cols,
+                limit,
+                scan_lines,
+            } => {
+                check_terminal_address(terminal)?;
+                history_search(query, before.as_deref(), *cols, *limit, *scan_lines)?;
             }
             Request::Run { labels, size, .. } => {
                 label_pairs(labels)?;
@@ -1037,6 +1315,44 @@ impl Request {
                     (None, false) => ReadScope::Default,
                 },
             },
+            Request::HistoryInfo { terminal, grid } => Command::HistoryInfo {
+                terminal: one(terminal)?,
+                size: history_grid(grid.as_deref())?,
+            },
+            Request::History {
+                terminal,
+                grid,
+                limit,
+                place,
+            } => Command::History {
+                terminal: one(terminal)?,
+                size: history_grid(grid.as_deref())?,
+                fetch: history_fetch(*limit, place)?,
+            },
+            Request::HistoryCopy {
+                terminal,
+                cols,
+                from,
+                to,
+            } => {
+                let range = history_range(*cols, from, to)?;
+                Command::HistoryCopy {
+                    terminal: one(terminal)?,
+                    cols: cols.unwrap_or(DEFAULT_HISTORY_GRID.cols),
+                    range,
+                }
+            }
+            Request::HistorySearch {
+                terminal,
+                query,
+                before,
+                cols,
+                limit,
+                scan_lines,
+            } => Command::HistorySearch {
+                terminal: one(terminal)?,
+                search: history_search(query, before.as_deref(), *cols, *limit, *scan_lines)?,
+            },
             Request::Wait {
                 terminal,
                 idle,
@@ -1244,6 +1560,10 @@ fn targets(command: &Command) -> Vec<&Terminal> {
         | Command::Interrupt { terminal }
         | Command::Put { terminal, .. }
         | Command::Read { terminal, .. }
+        | Command::HistoryInfo { terminal, .. }
+        | Command::History { terminal, .. }
+        | Command::HistoryCopy { terminal, .. }
+        | Command::HistorySearch { terminal, .. }
         | Command::Wait { terminal, .. } => vec![terminal],
         _ => Vec::new(),
     }
@@ -1406,6 +1726,10 @@ pub fn run(
         Request::Keys { .. } => CommandName::Keys,
         Request::Interrupt { .. } => CommandName::Interrupt,
         Request::Read { .. } => CommandName::Read,
+        Request::HistoryInfo { .. } => CommandName::HistoryInfo,
+        Request::History { .. } => CommandName::History,
+        Request::HistoryCopy { .. } => CommandName::HistoryCopy,
+        Request::HistorySearch { .. } => CommandName::HistorySearch,
         Request::Wait { .. } => CommandName::Wait,
         Request::Layout(_) => CommandName::Layout,
         Request::MachineLs => CommandName::MachineLs,
@@ -1691,7 +2015,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(exit_code(&error), 2);
-        assert!(error.message.contains("--herdr or --rex"), "{error}");
+        assert!(error.message.contains("--dogr-backend"), "{error}");
     }
 
     /// Without any backend the error names the three ways to choose one, and the exit status is 2.
@@ -1739,6 +2063,224 @@ mod tests {
             panic!("a keys request is a keys command");
         };
         assert_eq!(keys.len(), 2);
+    }
+
+    /// The four history requests become the commands the library runs, with the grid, the page and the places read as
+    /// the pages print them, and each refuses what the backend would refuse before any call is made.
+    // TEST:term[a_history_request_becomes_a_command]
+    #[test]
+    fn a_history_request_becomes_a_command() {
+        // Without a grid the counts are made at 80x24.
+        let Command::HistoryInfo { size, .. } = (Request::HistoryInfo {
+            terminal: "s/b".into(),
+            grid: None,
+        })
+        .to_command(&parse)
+        .unwrap() else {
+            panic!("a history-info request is a history_info command");
+        };
+        assert_eq!((size.cols, size.rows), (80, 24));
+        // A page: the newest rows by default, a place when one is named, the limit passed on.
+        let page = |place: HistoryPlace, limit: Option<u32>| {
+            let command = Request::History {
+                terminal: "s/b".into(),
+                grid: Some("100x30".into()),
+                limit,
+                place,
+            }
+            .to_command(&parse)
+            .unwrap();
+            let Command::History { size, fetch, .. } = command else {
+                panic!("a history request is a history command");
+            };
+            assert_eq!((size.cols, size.rows), (100, 30));
+            fetch
+        };
+        let newest = page(HistoryPlace::Newest, None);
+        assert_eq!(newest.target, HistoryTarget::newest());
+        assert_eq!(newest.limit, None);
+        assert_eq!(
+            page(HistoryPlace::Up(40), Some(512)).target,
+            HistoryTarget::Tail {
+                scroll_up: Some(40),
+                scroll_cols: None
+            }
+        );
+        assert_eq!(
+            page(HistoryPlace::Before("1200.2".into()), Some(1)).target,
+            HistoryTarget::Before(HistoryAnchor {
+                seq: 1200,
+                sub_wrap: 2
+            })
+        );
+        assert_eq!(
+            page(HistoryPlace::After("7".into()), None).target,
+            HistoryTarget::After(HistoryAnchor {
+                seq: 7,
+                sub_wrap: 0
+            })
+        );
+        assert_eq!(
+            page(HistoryPlace::Around("9.1".into()), None).target,
+            HistoryTarget::Around(HistoryAround::Anchor(HistoryAnchor {
+                seq: 9,
+                sub_wrap: 1
+            }))
+        );
+        assert_eq!(
+            page(HistoryPlace::Row(33), None).target,
+            HistoryTarget::Around(HistoryAround::VisualRow(33))
+        );
+        // A copy counts at 80 columns unless told, and keeps both cells.
+        let Command::HistoryCopy { cols, range, .. } = (Request::HistoryCopy {
+            terminal: "s/b".into(),
+            cols: None,
+            from: "5.1:3".into(),
+            to: "6:0".into(),
+        })
+        .to_command(&parse)
+        .unwrap() else {
+            panic!("a history-copy request is a history_copy command");
+        };
+        assert_eq!(cols, 80);
+        assert_eq!(
+            range,
+            HistoryRange {
+                start: HistoryAnchor {
+                    seq: 5,
+                    sub_wrap: 1
+                },
+                start_col: 3,
+                end: HistoryAnchor {
+                    seq: 6,
+                    sub_wrap: 0
+                },
+                end_col: 0,
+            }
+        );
+        // A search keeps its text and moves `SEQ:BYTE` into the library's cursor.
+        let Command::HistorySearch { search, .. } = (Request::HistorySearch {
+            terminal: "s/b".into(),
+            query: "error".into(),
+            before: Some("120:44".into()),
+            cols: Some(100),
+            limit: Some(0),
+            scan_lines: Some(5000),
+        })
+        .to_command(&parse)
+        .unwrap() else {
+            panic!("a history-search request is a history_search command");
+        };
+        assert_eq!(search.query, "error");
+        assert_eq!(
+            search.before,
+            Some(HistoryCursor {
+                seq: 120,
+                byte_offset: 44
+            })
+        );
+        assert_eq!(
+            (search.cols, search.limit, search.scan_lines),
+            (Some(100), Some(0), Some(5000))
+        );
+        // What the backend would refuse is refused here, with exit status 2.
+        let bad = |request: Request| {
+            let error = request.to_command(&parse).unwrap_err();
+            assert_eq!(exit_code(&error), 2, "{error}");
+        };
+        let history =
+            |grid: Option<&str>, limit: Option<u32>, place: HistoryPlace| Request::History {
+                terminal: "s/b".into(),
+                grid: grid.map(str::to_owned),
+                limit,
+                place,
+            };
+        bad(history(Some("wide"), None, HistoryPlace::Newest));
+        bad(history(None, Some(0), HistoryPlace::Newest));
+        bad(history(None, Some(513), HistoryPlace::Newest));
+        bad(history(None, None, HistoryPlace::Before("x".into())));
+        bad(Request::HistoryInfo {
+            terminal: "nowhere".into(),
+            grid: None,
+        });
+        let copy = |cols: Option<u16>, from: &str, to: &str| Request::HistoryCopy {
+            terminal: "s/b".into(),
+            cols,
+            from: from.into(),
+            to: to.into(),
+        };
+        bad(copy(Some(0), "1:0", "1:1"));
+        bad(copy(None, "1", "1:1"));
+        bad(copy(None, "1:0", "1:x"));
+        let search = |query: &str, before: Option<&str>, cols: Option<u16>, limit, scan| {
+            Request::HistorySearch {
+                terminal: "s/b".into(),
+                query: query.into(),
+                before: before.map(str::to_owned),
+                cols,
+                limit,
+                scan_lines: scan,
+            }
+        };
+        bad(search("", None, None, None, None));
+        bad(search(&"x".repeat(1025), None, None, None, None));
+        bad(search("a", Some("12"), None, None, None));
+        bad(search("a", None, Some(0), None, None));
+        bad(search("a", None, None, Some(1001), None));
+        bad(search("a", None, None, None, Some(0)));
+    }
+
+    /// A place is written as the pages print it: `SEQ` or `SEQ.SUB`, a cell as `SEQ[.SUB]:COL`, a search place as
+    /// `SEQ:BYTE`; anything else says what to write.
+    // TEST:term[history_places_are_read_as_the_pages_print_them]
+    #[test]
+    fn history_places_are_read_as_the_pages_print_them() {
+        assert_eq!(
+            parse_anchor("1200").unwrap(),
+            HistoryAnchor {
+                seq: 1200,
+                sub_wrap: 0
+            }
+        );
+        assert_eq!(
+            parse_anchor("1200.3").unwrap(),
+            HistoryAnchor {
+                seq: 1200,
+                sub_wrap: 3
+            }
+        );
+        for text in ["", ".1", "1.", "1.2.3", "-1", "a.b", "1:2"] {
+            let error = parse_anchor(text).unwrap_err();
+            assert_eq!(exit_code(&error), 2, "{text}");
+            assert!(error.message.contains("SEQ.SUB"), "{text}: {error}");
+        }
+        assert_eq!(
+            parse_cell("4.2:17").unwrap(),
+            (
+                HistoryAnchor {
+                    seq: 4,
+                    sub_wrap: 2
+                },
+                17
+            )
+        );
+        for text in ["4.2", "4.2:", ":3", "4:99999", "4:-1"] {
+            let error = parse_cell(text).unwrap_err();
+            assert_eq!(exit_code(&error), 2, "{text}");
+            assert!(error.message.contains("SEQ[.SUB]:COL"), "{text}: {error}");
+        }
+        assert_eq!(
+            parse_cursor("12:34").unwrap(),
+            HistoryCursor {
+                seq: 12,
+                byte_offset: 34
+            }
+        );
+        for text in ["12", "12:", ":3", "12:3:4", "a:b"] {
+            let error = parse_cursor(text).unwrap_err();
+            assert_eq!(exit_code(&error), 2, "{text}");
+            assert!(error.message.contains("SEQ:BYTE"), "{text}: {error}");
+        }
     }
 
     /// The four machine requests keep what was typed, and each is a change that no terminal is named in.

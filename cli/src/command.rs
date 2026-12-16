@@ -95,7 +95,8 @@ struct ShellArgs {
     command: ShellCommand,
 }
 
-/// The address of a running backend, as `--herdr` or `--rex` and the `ssh` settings that go with a Rex address.
+/// The address of a running backend, as `--herdr`, `--dogr-backend` or `--rex` and the `ssh` settings that go with a
+/// Rex address.
 ///
 /// The options are global, so they may stand before or after the command (`dgrs shell --herdr ls` and
 /// `dgrs shell ls --herdr`). They are flattened into `shell`, `use` and `bench run`: the places where an address means
@@ -114,6 +115,19 @@ struct AddressArgs {
         require_equals = true
     )]
     herdr: Option<Option<String>>,
+
+    /// The running dogr-backend of this computer: herdr-core's relative, which also keeps every terminal's history on
+    /// disk (the `history`, `history-copy` and `history-search` commands read it). The socket is found by its own rules
+    /// (`DGRN_SOCKET`, its configuration file, the runtime and state folders); `=SESSION` names another session
+    /// (default: `DGRN_SESSION`, else `default`).
+    #[arg(
+        long = "dogr-backend",
+        global = true,
+        value_name = "SESSION",
+        num_args = 0..=1,
+        require_equals = true
+    )]
+    dogr_backend: Option<Option<String>>,
 
     /// A running Rex server. Without a value, the one of this computer (asked of the `rex` program); or
     /// `=unix:///path`, `=/path`, or `=ssh://[user@]host[:port]`.
@@ -136,9 +150,9 @@ struct AddressArgs {
 }
 
 impl AddressArgs {
-    /// Whether `--herdr` or `--rex` is given.
+    /// Whether `--herdr`, `--dogr-backend` or `--rex` is given.
     fn is_named(&self) -> bool {
-        self.herdr.is_some() || self.rex.is_some()
+        self.herdr.is_some() || self.dogr_backend.is_some() || self.rex.is_some()
     }
 
     /// Whether `--ssh-config` or `--ssh-identity` is given.
@@ -146,38 +160,54 @@ impl AddressArgs {
         self.ssh_config.is_some() || self.ssh_identity.is_some()
     }
 
-    /// Checks the syntax and mutual exclusion of `--herdr` and `--rex` without probing the disk or spawning `rex`.
+    /// Checks the syntax and mutual exclusion of `--herdr`, `--dogr-backend` and `--rex` without probing the disk or
+    /// spawning `rex`.
     ///
-    /// Returns an invalid-input error (exit status 2) when both flags are given, a session name is invalid, or an
-    /// explicit Rex address cannot be parsed.
+    /// Returns an invalid-input error (exit status 2) when more than one flag is given, a session name is invalid, or
+    /// an explicit Rex address cannot be parsed.
     // TEST:cli_preflight[herdr_discovery_does_not_hide_invalid_arguments, bare_rex_discovery_does_not_hide_invalid_arguments, bench_run_validates_target_flags_before_discovering_herdr]
     fn check_syntax(&self) -> Result<(), Error> {
-        match (&self.herdr, &self.rex) {
-            (Some(_), Some(_)) => Err(source_error("choose one address: --herdr or --rex")),
-            (Some(session), None) => {
+        match (&self.herdr, &self.dogr_backend, &self.rex) {
+            (Some(_), None, None) => {
                 let env = std::env::var("HC_SESSION").ok();
-                source::herdr_session(session.as_deref(), env.as_deref()).map(|_| ())
+                source::herdr_session(
+                    self.herdr.as_ref().and_then(|s| s.as_deref()),
+                    env.as_deref(),
+                )
+                .map(|_| ())
             }
-            (None, Some(Some(text))) => source::parse_rex(text).map(|_| ()),
-            (None, Some(None)) | (None, None) => Ok(()),
+            (None, Some(session), None) => {
+                let env = std::env::var("DGRN_SESSION").ok();
+                source::dogr_session(session.as_deref(), env.as_deref()).map(|_| ())
+            }
+            (None, None, Some(Some(text))) => source::parse_rex(text).map(|_| ()),
+            (None, None, Some(None)) | (None, None, None) => Ok(()),
+            _ => Err(source_error(
+                "choose one address: --herdr, --dogr-backend or --rex",
+            )),
         }
     }
 
     /// The address the flags name, when they name one. The socket of `--herdr` and the server of a bare `--rex` are
     /// looked for now, so a backend that is not running is reported here.
     ///
-    /// Returns `None` when neither `--herdr` nor `--rex` is given, and an error when both are, when the address is not
-    /// usable, or when nothing is running there.
+    /// Returns `None` when none of `--herdr`, `--dogr-backend` and `--rex` is given, and an error when more than one
+    /// is, when the address is not usable, or when nothing is running there.
     // TEST:cli[two_sources_are_refused]
     fn named(&self) -> Result<Option<Source>, Error> {
-        match (&self.herdr, &self.rex) {
-            (Some(_), Some(_)) => Err(source_error("choose one address: --herdr or --rex")),
-            (Some(session), None) => Ok(Some(Source::Socket(source::herdr_socket(
+        match (&self.herdr, &self.dogr_backend, &self.rex) {
+            (Some(session), None, None) => Ok(Some(Source::Socket(source::herdr_socket(
                 session.as_deref(),
             )?))),
-            (None, Some(None)) => Ok(Some(Source::Rex(source::rex_local()?))),
-            (None, Some(Some(text))) => Ok(Some(Source::Rex(source::parse_rex(text)?))),
-            (None, None) => Ok(None),
+            (None, Some(session), None) => {
+                Ok(Some(Source::Dogr(source::dogr_socket(session.as_deref())?)))
+            }
+            (None, None, Some(None)) => Ok(Some(Source::Rex(source::rex_local()?))),
+            (None, None, Some(Some(text))) => Ok(Some(Source::Rex(source::parse_rex(text)?))),
+            (None, None, None) => Ok(None),
+            _ => Err(source_error(
+                "choose one address: --herdr, --dogr-backend or --rex",
+            )),
         }
     }
 
@@ -214,8 +244,8 @@ impl SourceArgs {
     /// Checks the syntax and mutual exclusion of source flags without touching disk sockets, spawning `rex` or
     /// reading `connections.json`.
     ///
-    /// Returns an invalid-input error (exit status 2) for an empty `-c`, conflicting sources, an invalid `--herdr`
-    /// session name, or an unparseable `--rex=<address>`.
+    /// Returns an invalid-input error (exit status 2) for an empty `-c`, conflicting sources, an invalid `--herdr` or
+    /// `--dogr-backend` session name, or an unparseable `--rex=<address>`.
     // TEST:cli_preflight[conflicting_sources_are_rejected_before_reading_stdin, an_empty_connection_name_does_not_fall_back_to_current, herdr_discovery_does_not_hide_invalid_arguments, bare_rex_discovery_does_not_hide_invalid_arguments]
     fn check_syntax(&self) -> Result<(), Error> {
         // An empty name is a mistake, not "no name": a script whose variable came out empty must not quietly follow the
@@ -230,6 +260,7 @@ impl SourceArgs {
             self.fixture.is_some(),
             self.stub.is_some(),
             self.address.herdr.is_some(),
+            self.address.dogr_backend.is_some(),
             self.address.rex.is_some(),
             self.conn.is_some(),
         ]
@@ -238,7 +269,7 @@ impl SourceArgs {
         .count();
         if named > 1 {
             return Err(source_error(
-                "choose one source: --stub, --fixture, --herdr, --rex or -c NAME",
+                "choose one source: --stub, --fixture, --herdr, --dogr-backend, --rex or -c NAME",
             ));
         }
         self.address.check_syntax()
@@ -248,13 +279,13 @@ impl SourceArgs {
     /// without probing live sockets or spawning `rex`.
     ///
     /// Refuses sample sources (`--stub`, `--fixture`), a missing backend choice and an unknown saved connection name.
-    /// When `--herdr` or `--rex` was given explicitly, `connections.json` is not read.
+    /// When `--herdr`, `--dogr-backend` or `--rex` was given explicitly, `connections.json` is not read.
     // TEST:cli_preflight[sample_sources_are_rejected_before_reading_stdin_or_files, missing_backend_is_rejected_before_reading_stdin, unknown_saved_connection_is_rejected_before_reading_stdin]
     fn check_terminal_source(&self) -> Result<(), Error> {
         self.check_syntax()?;
         if self.stub.is_some() || self.fixture.is_some() {
             return Err(source_error(
-                "a stub or a world file has no terminals; use --herdr or --rex",
+                "a stub or a world file has no terminals; use --herdr, --dogr-backend or --rex",
             ));
         }
         if self.address.is_named() {
@@ -483,6 +514,78 @@ enum ShellCommand {
         #[arg(long)]
         all: bool,
     },
+    /// Count what a terminal's stored history holds at a width: how many rows it takes and whether they can be read
+    /// yet. Only dogr-backend keeps the history; other backends end with exit status 3.
+    HistoryInfo {
+        /// The terminal: an address from `ls`.
+        terminal: String,
+        /// The grid the rows are counted at, as COLSxROWS (default 80x24).
+        #[arg(long, value_name = "COLSxROWS")]
+        grid: Option<String>,
+    },
+    /// Print a page of rows of a terminal's stored history, cut at a width. Without a place it is the newest rows. Only
+    /// dogr-backend keeps the history; other backends end with exit status 3.
+    #[command(group(clap::ArgGroup::new("place").args(["up", "before", "after", "around", "row"])))]
+    History {
+        /// The terminal: an address from `ls`.
+        terminal: String,
+        /// The grid the rows are cut at, as COLSxROWS (default 80x24); its height is the default page length.
+        #[arg(long, value_name = "COLSxROWS")]
+        grid: Option<String>,
+        /// The most rows, 1 to 512 (default: the grid's height).
+        #[arg(long, value_name = "N")]
+        limit: Option<u32>,
+        /// End the page this many rows above the newest.
+        #[arg(long, value_name = "ROWS")]
+        up: Option<u64>,
+        /// The rows right above a place, written SEQ or SEQ.SUB as the pages print it.
+        #[arg(long, value_name = "PLACE")]
+        before: Option<String>,
+        /// The rows right below a place, written SEQ or SEQ.SUB.
+        #[arg(long, value_name = "PLACE")]
+        after: Option<String>,
+        /// The rows around a place, written SEQ or SEQ.SUB.
+        #[arg(long, value_name = "PLACE")]
+        around: Option<String>,
+        /// The rows around a row counted from 0 at the oldest (the width must be counted: see `history-info`).
+        #[arg(long, value_name = "ROW")]
+        row: Option<u64>,
+    },
+    /// Print the text between two cells of a terminal's stored history: the rows of a line are joined and a line ends
+    /// with a newline. Only dogr-backend keeps the history; other backends end with exit status 3.
+    HistoryCopy {
+        /// The terminal: an address from `ls`.
+        terminal: String,
+        /// The start, written SEQ[.SUB]:COL (the column counts from 0).
+        #[arg(long, value_name = "CELL")]
+        from: String,
+        /// The end, written SEQ[.SUB]:COL.
+        #[arg(long, value_name = "CELL")]
+        to: String,
+        /// The width the cells were counted at (default 80).
+        #[arg(long, value_name = "COLS")]
+        cols: Option<u16>,
+    },
+    /// Search a terminal's stored history for a text, newest match first, in a window of lines. Only dogr-backend keeps
+    /// the history; other backends end with exit status 3. A letter matches in either case.
+    HistorySearch {
+        /// The terminal: an address from `ls`.
+        terminal: String,
+        /// The text to find, 1 to 1024 bytes, as it is (not a pattern).
+        query: String,
+        /// Go on from here, written SEQ:BYTE as the last search printed it after `next`.
+        #[arg(long, value_name = "PLACE")]
+        before: Option<String>,
+        /// The width to tell each match's wrapped row at.
+        #[arg(long, value_name = "COLS")]
+        cols: Option<u16>,
+        /// The most matches, 0 to 1000 (default 200); 0 only counts.
+        #[arg(long, value_name = "N")]
+        limit: Option<u32>,
+        /// The most lines to look through in this call (default: the backend's own limit).
+        #[arg(long, value_name = "LINES")]
+        scan_lines: Option<u64>,
+    },
     /// Hold until a terminal's program ends, reaches an activity, prints a text, or the time runs out. The program's
     /// ending always counts. A time limit is an answer, not a failure: it ends with exit status 4.
     Wait {
@@ -654,6 +757,72 @@ impl ShellCommand {
                     terminal: one(terminal),
                     lines: *lines,
                     all: *all,
+                },
+                false,
+            ),
+            // The four history commands only read, like `read`.
+            ShellCommand::HistoryInfo { terminal, grid } => (
+                R::HistoryInfo {
+                    terminal: one(terminal),
+                    grid: grid.clone(),
+                },
+                false,
+            ),
+            ShellCommand::History {
+                terminal,
+                grid,
+                limit,
+                up,
+                before,
+                after,
+                around,
+                row,
+            } => (
+                R::History {
+                    terminal: one(terminal),
+                    grid: grid.clone(),
+                    limit: *limit,
+                    // The clap group lets at most one of the five through.
+                    place: match (up, before, after, around, row) {
+                        (Some(rows), ..) => term::HistoryPlace::Up(*rows),
+                        (_, Some(text), ..) => term::HistoryPlace::Before(text.clone()),
+                        (_, _, Some(text), ..) => term::HistoryPlace::After(text.clone()),
+                        (_, _, _, Some(text), _) => term::HistoryPlace::Around(text.clone()),
+                        (_, _, _, _, Some(row)) => term::HistoryPlace::Row(*row),
+                        _ => term::HistoryPlace::Newest,
+                    },
+                },
+                false,
+            ),
+            ShellCommand::HistoryCopy {
+                terminal,
+                from,
+                to,
+                cols,
+            } => (
+                R::HistoryCopy {
+                    terminal: one(terminal),
+                    cols: *cols,
+                    from: from.clone(),
+                    to: to.clone(),
+                },
+                false,
+            ),
+            ShellCommand::HistorySearch {
+                terminal,
+                query,
+                before,
+                cols,
+                limit,
+                scan_lines,
+            } => (
+                R::HistorySearch {
+                    terminal: one(terminal),
+                    query: query.clone(),
+                    before: before.clone(),
+                    cols: *cols,
+                    limit: *limit,
+                    scan_lines: *scan_lines,
                 },
                 false,
             ),
@@ -1669,7 +1838,13 @@ fn refuse_redaction(ctx: &Ctx, request: &term::Request) -> Result<(), Error> {
         return Ok(());
     }
     // What a terminal shows cannot be made safe to share by replacing names.
-    if matches!(request, term::Request::Read { .. }) {
+    if matches!(
+        request,
+        term::Request::Read { .. }
+            | term::Request::History { .. }
+            | term::Request::HistoryCopy { .. }
+            | term::Request::HistorySearch { .. }
+    ) {
         return Err(source_error(
             "the text of a terminal cannot be redacted; leave --redact out",
         ));
@@ -1969,7 +2144,8 @@ fn run_use(
         Select(&'a str),
     }
 
-    // `use` has no --stub or --fixture of its own, so the only addresses it can be given are a herdr-core and a Rex.
+    // `use` has no --stub or --fixture of its own, so the only addresses it can be given are a herdr-core, a
+    // dogr-backend and a Rex.
     let address = args.address.is_named();
     let has_ssh = args.address.has_ssh();
     let name = args.name.as_deref();
@@ -1978,15 +2154,24 @@ fn run_use(
         (Some(name), false, false, true) if !args.write => UseAction::Forget(name),
         (Some(name), true, false, false) => {
             saved::check_name(name)?;
-            let connection = SavedConnection::from_flags(
-                args.address
-                    .herdr
-                    .as_ref()
-                    .map(|session| session.as_deref()),
-                args.address.rex.as_ref().map(|address| address.as_deref()),
-                &args.address.ssh(),
-                args.write,
-            )?;
+            // The three address flags exclude each other; the check names the flags the person typed.
+            args.address.check_syntax()?;
+            let connection = match args.address.dogr_backend.as_ref() {
+                Some(session) => SavedConnection::from_dogr_flag(
+                    session.as_deref(),
+                    &args.address.ssh(),
+                    args.write,
+                )?,
+                None => SavedConnection::from_flags(
+                    args.address
+                        .herdr
+                        .as_ref()
+                        .map(|session| session.as_deref()),
+                    args.address.rex.as_ref().map(|address| address.as_deref()),
+                    &args.address.ssh(),
+                    args.write,
+                )?,
+            };
             UseAction::Save(name, connection)
         }
         // `--write` alone turns the permission on for a connection that is already saved.
@@ -1995,7 +2180,7 @@ fn run_use(
         (None, false, false, false) if !args.write => UseAction::Show,
         _ => {
             return Err(source_error(
-                "use: `dgrs use NAME --herdr[=SESSION]|--rex[=ADDRESS] [--write]` saves, `dgrs use NAME` selects, \
+                "use: `dgrs use NAME --herdr[=SESSION]|--dogr-backend[=SESSION]|--rex[=ADDRESS] [--write]` saves, `dgrs use NAME` selects, \
                  `dgrs use NAME --write` allows changes, `dgrs use NAME --forget` forgets, `dgrs use --list` lists",
             ));
         }

@@ -304,7 +304,7 @@ pub(super) fn take(item: &StreamItem, scan: &mut RecordScan, counter: &mut Flood
 /// Returns the socket, or the reason the scenario cannot run there.
 fn socket_of(source: &Source) -> Result<&Path, String> {
     match source {
-        Source::Socket(path) | Source::Rex(RexAddress::Unix(path)) => Ok(path),
+        Source::Socket(path) | Source::Dogr(path) | Source::Rex(RexAddress::Unix(path)) => Ok(path),
         Source::Rex(RexAddress::Ssh(_)) => Err(
             "the relay stands in front of a Unix socket; a Rex server reached over ssh is measured by `transport`"
                 .into(),
@@ -320,6 +320,7 @@ fn socket_of(source: &Source) -> Result<&Path, String> {
 fn through(source: &Source, relay: &Path) -> Source {
     match source {
         Source::Rex(_) => Source::Rex(RexAddress::Unix(relay.to_path_buf())),
+        Source::Dogr(_) => Source::Dogr(relay.to_path_buf()),
         _ => Source::Socket(relay.to_path_buf()),
     }
 }

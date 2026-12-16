@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use dogr_shell::commands::{
     CommandName, LayoutResult, MachineEntry, Reply, TerminalEntry, WaitOutcome, WaitReason,
 };
+use dogr_shell::{HistoryMetrics, HistoryPage, HistorySearchPage, HistoryState};
 
 use crate::saved::{Saved, SavedKind};
 use dogr_shell::tested;
@@ -464,6 +465,17 @@ pub fn reply_table(reply: &Reply) -> String {
             text
         }
         Reply::Wait(outcome) => wait_line(outcome),
+        Reply::HistoryInfo(metrics) => history_info_table(metrics),
+        Reply::History(page) => history_page_text(page),
+        // The selected text as it is, with the one newline a terminal expects at the end (like `read`).
+        Reply::HistoryCopy(copied) => {
+            let mut text = copied.text.clone();
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text
+        }
+        Reply::HistorySearch(page) => history_search_text(page),
         Reply::MachineLs(machines) => machines_table(machines),
         // The machine an add, a connect or a rename gives back is shown as the one line `machine ls` would show for it.
         Reply::MachineAdd(machine)
@@ -489,6 +501,127 @@ pub fn reply_table(reply: &Reply) -> String {
         }
         _ => "done\n".to_owned(),
     }
+}
+
+/// Renders the counts of a terminal's stored history as a short table.
+///
+/// * `metrics` - what the backend counted.
+///
+/// Returns text that ends with a newline: the state, the rows at the asked width when they are counted, the oldest
+/// readable line and where the live screen begins.
+// TEST:render[the_history_replies_are_shown_for_a_person]
+pub fn history_info_table(metrics: &HistoryMetrics) -> String {
+    let mut out = String::new();
+    let state = match metrics.state {
+        HistoryState::Ok => "ok",
+        HistoryState::Gap => "gap (some lines in between were lost)",
+        HistoryState::Disabled => "disabled (the terminal keeps no stored history)",
+        HistoryState::Building => "building (ask again in a moment)",
+        // A state this tool does not know: say so instead of guessing.
+        _ => "unknown",
+    };
+    let _ = writeln!(out, "state        {state}");
+    if let Some(progress) = metrics.progress {
+        let _ = writeln!(out, "progress     {:.0}%", progress * 100.0);
+    }
+    if let Some(rows) = metrics.total_visual_rows {
+        let _ = writeln!(out, "rows         {rows}");
+    }
+    let _ = writeln!(out, "first line   {}", metrics.base_seq);
+    let _ = writeln!(out, "live from    {}", metrics.live_start_seq);
+    if metrics.alt_screen {
+        let _ = writeln!(
+            out,
+            "alt screen   up (a full-screen program: nothing of it is stored)"
+        );
+    }
+    out
+}
+
+/// Renders a page of the stored history: the rows' text one per line, then a trailer that says where the page lies
+/// and how to go on.
+///
+/// * `page` - the page.
+///
+/// Returns text that ends with a newline. The trailer lines start with `# `, so a person or a script can tell them
+/// from rows; they carry the places to pass to `--before` and `--after`.
+// TEST:render[the_history_replies_are_shown_for_a_person]
+pub fn history_page_text(page: &HistoryPage) -> String {
+    let mut out = String::new();
+    for row in &page.rows {
+        // Trailing blanks are the cells' padding, not the program's output.
+        let _ = writeln!(out, "{}", row.text().trim_end());
+    }
+    if page.rows.is_empty() {
+        out.push_str("# no rows\n");
+    }
+    if page.clamped {
+        out.push_str("# the place asked for is older than what is kept: this is the oldest part\n");
+    }
+    if let Some(first) = page.first_visual_row {
+        let last = first + page.rows.len().saturating_sub(1) as u64;
+        match page.total_visual_rows {
+            Some(total) => {
+                let _ = writeln!(out, "# rows {first}..{last} of {total}");
+            }
+            None => {
+                let _ = writeln!(out, "# rows {first}..{last}");
+            }
+        }
+    }
+    if page.has_more_before
+        && let Some(head) = page.head_anchor
+    {
+        let _ = writeln!(out, "# older: --before {}.{}", head.seq, head.sub_wrap);
+    }
+    if page.has_more_after
+        && let Some(tail) = page.tail_anchor
+    {
+        let _ = writeln!(out, "# newer: --after {}.{}", tail.seq, tail.sub_wrap);
+    }
+    out
+}
+
+/// Renders the matches of a history search, newest first, then where the search stopped.
+///
+/// * `page` - what the call found.
+///
+/// Returns text that ends with a newline. A match line is `SEQ:BYTE` (the place of the match start, the form
+/// `history-copy` and `--before` take apart), the wrapped row when it is known as `row SEQ.SUB`, and the text around
+/// the match. A line that starts with `# ` is not a match: it says how to go on (`next`) or that the search is done.
+// TEST:render[the_history_replies_are_shown_for_a_person]
+pub fn history_search_text(page: &HistorySearchPage) -> String {
+    let mut out = String::new();
+    for hit in &page.items {
+        let _ = write!(out, "{}:{}", hit.seq, hit.byte_start);
+        if let Some(sub_wrap) = hit.sub_wrap {
+            let _ = write!(out, "  row {}.{}", hit.seq, sub_wrap);
+        }
+        // A preview is one line: it never holds a newline, but a tab or a control character would break the column.
+        let preview: String = hit
+            .preview
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let _ = writeln!(out, "  {preview}");
+    }
+    if let Some(found) = page.found {
+        let _ = writeln!(out, "# {found} matches in the lines looked through");
+    }
+    match (page.done, page.next_before) {
+        (true, _) => out.push_str("# done: the oldest line was reached\n"),
+        (false, Some(next)) => {
+            let _ = writeln!(
+                out,
+                "# scanned {} lines; next: --before {}:{}",
+                page.scanned_lines, next.seq, next.byte_offset
+            );
+        }
+        (false, None) => {
+            let _ = writeln!(out, "# scanned {} lines", page.scanned_lines);
+        }
+    }
+    out
 }
 
 /// Says in words how a program ended when that was not a plain success, for the error stream of `exec`.
@@ -608,6 +741,7 @@ pub fn connections_table(saved: &Saved, redact: bool) -> String {
             SavedKind::Socket => "socket",
             SavedKind::Herdr => "herdr",
             SavedKind::Rex => "rex",
+            SavedKind::DogrBackend => "dogr",
         };
         let write = if connection.write {
             "write"
@@ -976,6 +1110,136 @@ mod tests {
 
     /// Each kind of answer has a plain form: the list, the facts, the new address, or `done`.
     // TEST:render[a_reply_is_shown_for_a_person]
+    /// The history replies read as plain text: the counts as a table, a page as its rows with a trailer of places to
+    /// go on from, a copy as the text, a search as one line per match with where it stopped.
+    // TEST:render[the_history_replies_are_shown_for_a_person]
+    #[test]
+    fn the_history_replies_are_shown_for_a_person() {
+        use dogr_shell::{HistoryAnchor, HistoryCursor, HistoryHit, HistoryRow, HistoryRun};
+        let metrics = |state, rows| HistoryMetrics {
+            alt_screen: false,
+            base_seq: 3,
+            live_start_seq: 90,
+            progress: None,
+            state,
+            total_visual_rows: rows,
+        };
+        let info = history_info_table(&metrics(HistoryState::Ok, Some(412)));
+        assert!(info.contains("state        ok\n"), "{info}");
+        assert!(info.contains("rows         412\n"), "{info}");
+        assert!(info.contains("first line   3\n"), "{info}");
+        assert!(info.contains("live from    90\n"), "{info}");
+        let building = HistoryMetrics {
+            progress: Some(0.25),
+            ..metrics(HistoryState::Building, None)
+        };
+        let info = history_info_table(&building);
+        assert!(info.contains("progress     25%"), "{info}");
+        assert!(!info.contains("rows "), "{info}");
+        let alt = HistoryMetrics {
+            alt_screen: true,
+            ..metrics(HistoryState::Disabled, None)
+        };
+        assert!(history_info_table(&alt).contains("alt screen"));
+        // A page: the padding of a row is not printed, and the trailer says where to go on.
+        let row = |seq, sub_wrap, text: &str| HistoryRow {
+            seq,
+            sub_wrap,
+            wrapped_next: false,
+            cells: text.len() as u32,
+            runs: vec![HistoryRun {
+                text: text.to_owned(),
+                style: 0,
+                link: None,
+            }],
+        };
+        let page = HistoryPage {
+            rows: vec![row(10, 0, "one   "), row(11, 0, "two")],
+            styles: Vec::new(),
+            links: Vec::new(),
+            clamped: false,
+            has_more_before: true,
+            has_more_after: true,
+            head_anchor: Some(HistoryAnchor {
+                seq: 10,
+                sub_wrap: 0,
+            }),
+            tail_anchor: Some(HistoryAnchor {
+                seq: 11,
+                sub_wrap: 0,
+            }),
+            first_visual_row: Some(20),
+            total_visual_rows: Some(100),
+            live_start_seq: 90,
+        };
+        assert_eq!(
+            history_page_text(&page),
+            "one\ntwo\n# rows 20..21 of 100\n# older: --before 10.0\n# newer: --after 11.0\n"
+        );
+        let empty = HistoryPage {
+            rows: Vec::new(),
+            clamped: true,
+            has_more_before: false,
+            has_more_after: false,
+            head_anchor: None,
+            tail_anchor: None,
+            first_visual_row: None,
+            total_visual_rows: None,
+            ..page
+        };
+        let text = history_page_text(&empty);
+        assert!(text.starts_with("# no rows\n"), "{text}");
+        assert!(text.contains("oldest part"), "{text}");
+        // A copy is printed like a read: the text with one newline at the end.
+        let copied = |text: &str| {
+            reply_table(&Reply::HistoryCopy(dogr_shell::commands::HistoryCopied {
+                text: text.to_owned(),
+            }))
+        };
+        assert_eq!(copied("a\nb"), "a\nb\n");
+        assert_eq!(copied("a\n"), "a\n");
+        // A search: one line per match, a control character in the preview does not break the line, and the end of the
+        // window says how to go on or that the oldest line was reached.
+        let hit = |seq, byte_start, sub_wrap, preview: &str| HistoryHit {
+            seq,
+            byte_start,
+            byte_end: byte_start + 5,
+            preview: preview.to_owned(),
+            preview_start: 0,
+            preview_end: 5,
+            sub_wrap,
+            visual_row: None,
+        };
+        let found = HistorySearchPage {
+            items: vec![
+                hit(50, 7, Some(1), "an error\there"),
+                hit(40, 0, None, "error"),
+            ],
+            done: false,
+            next_before: Some(HistoryCursor {
+                seq: 40,
+                byte_offset: 0,
+            }),
+            found: None,
+            scanned_lines: 200,
+        };
+        assert_eq!(
+            history_search_text(&found),
+            "50:7  row 50.1  an error here\n40:0  error\n# scanned 200 lines; next: --before 40:0\n"
+        );
+        let last = HistorySearchPage {
+            items: Vec::new(),
+            done: true,
+            next_before: None,
+            found: Some(3),
+            scanned_lines: 10,
+        };
+        assert_eq!(
+            history_search_text(&last),
+            "# 3 matches in the lines looked through\n# done: the oldest line was reached\n"
+        );
+    }
+
     #[test]
     fn a_reply_is_shown_for_a_person() {
         let terminal = dogr_shell::live::Terminal::Rex {

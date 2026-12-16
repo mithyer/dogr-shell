@@ -108,7 +108,7 @@ pub fn check_target_flags(
     if has_named {
         if backend.is_some() {
             return Err(usage(
-                "--backend chooses what to start; leave it out with --herdr or --rex",
+                "--backend chooses what to start; leave it out with --herdr, --dogr-backend or --rex",
             ));
         }
         if !allow_attach {
@@ -160,7 +160,7 @@ pub fn run_target(
             result
         }
         Some(_) => Err(usage(
-            "a benchmark needs a running backend: use --backend, --herdr or --rex",
+            "a benchmark needs a running backend: use --backend, --herdr, --dogr-backend or --rex",
         )),
         None => run_on_scratch(target, plan, out, notes),
     }
