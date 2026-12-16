@@ -535,3 +535,21 @@ fn redaction_hides_text_and_keeps_shape() {
         |c| matches!(&c.scope, CapabilityScope::Machine(id) if id == &redacted.machines[1].id)
     ));
 }
+
+/// The herdr family is told from Rex by the protocol it speaks, not by a name: herdr-core and dogr-backend share one
+/// adapter, and Rex has its own.
+// TEST:model_fixtures[the_herdr_family_is_told_apart_from_rex]
+#[test]
+fn the_herdr_family_is_told_apart_from_rex() {
+    assert!(BackendKind::Herdr.speaks_herdr());
+    assert!(BackendKind::DogrBackend.speaks_herdr());
+    assert!(!BackendKind::Rex.speaks_herdr());
+    assert_eq!(BackendKind::DogrBackend.as_str(), "dogr_backend");
+    // The text form in a fixture or a record is the same snake case.
+    assert_eq!(
+        serde_json::to_string(&BackendKind::DogrBackend).unwrap(),
+        "\"dogr_backend\""
+    );
+    let back: BackendKind = serde_json::from_str("\"dogr_backend\"").unwrap();
+    assert_eq!(back, BackendKind::DogrBackend);
+}

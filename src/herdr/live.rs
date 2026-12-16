@@ -120,7 +120,8 @@ impl HerdrLive {
 
 impl Live for HerdrLive {
     fn kind(&self) -> BackendKind {
-        BackendKind::Herdr
+        // The label the connection was opened as: herdr-core, or dogr-backend over the same adapter (D58).
+        self.connection.kind()
     }
 
     fn route(&self) -> Route {

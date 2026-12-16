@@ -24,8 +24,8 @@ use dogr_shell::transport::{
     check_socket_path,
 };
 use dogr_shell::{
-    ActionRequired, CallOptions, CancelToken, Capability, CapabilityScope, ErrorKind, LimitKind,
-    Limits,
+    ActionRequired, BackendKind, CallOptions, CancelToken, Capability, CapabilityScope, ErrorKind,
+    LimitKind, Limits,
 };
 use serde_json::json;
 
@@ -350,6 +350,78 @@ fn hello_reply_gives_info() {
     ));
     conn.close();
     core.join().unwrap();
+}
+
+/// The kind a connection is opened as is the kind it reports, and the paged history calls are claimed only when the
+/// hello lists both the methods and the feature that announce them.
+// TEST:herdr_wire[the_connection_carries_the_kind_it_was_opened_as]
+#[test]
+fn the_connection_carries_the_kind_it_was_opened_as() {
+    // The plain `open` is herdr-core, which lists no history.
+    let (conn, core) = connect(|core| {
+        core.handshake();
+        core.drain();
+    });
+    assert_eq!(conn.kind(), BackendKind::Herdr);
+    assert_eq!(conn.info().kind, BackendKind::Herdr);
+    assert!(!conn.info().supports(Capability::PagedHistory));
+    assert!(!conn.info().supports(Capability::HistorySearch));
+    conn.close();
+    core.join().unwrap();
+
+    // dogr-backend: the same wire, its own label and the history capabilities.
+    let (conn, core) = common::connect_as(BackendKind::DogrBackend, |core| {
+        core.handshake_with(common::dogr_hello());
+        core.drain();
+    });
+    let info = conn.info();
+    assert_eq!(info.kind, BackendKind::DogrBackend);
+    assert_eq!(info.version, "0.1.23-d1");
+    assert!(info.supports(Capability::PagedHistory) && info.supports(Capability::HistorySearch));
+    assert!(info.supports(Capability::TerminalAttach));
+    conn.close();
+    core.join().unwrap();
+
+    // The methods without their feature (the backend runs with no stored history) claim nothing.
+    let (conn, core) = common::connect_as(BackendKind::DogrBackend, |core| {
+        let mut hello = common::dogr_hello();
+        hello["features"] = json!(["automatic_input"]);
+        core.handshake_with(hello);
+        core.drain();
+    });
+    let info = conn.info();
+    assert!(!info.supports(Capability::PagedHistory) && !info.supports(Capability::HistorySearch));
+    conn.close();
+    core.join().unwrap();
+
+    // The features without a method claim nothing either, and one missing call is enough to withdraw the paging.
+    let (conn, core) = common::connect_as(BackendKind::DogrBackend, |core| {
+        let mut hello = common::dogr_hello();
+        let methods = hello["methods"].as_array_mut().unwrap();
+        methods.retain(|m| m != "terminal.history.copy" && m != "terminal.history.search");
+        core.handshake_with(hello);
+        core.drain();
+    });
+    let info = conn.info();
+    assert!(!info.supports(Capability::PagedHistory) && !info.supports(Capability::HistorySearch));
+    conn.close();
+    core.join().unwrap();
+
+    // Rex does not speak this protocol: nothing is sent, and the refusal names the way out.
+    let (transport, handle) = common::start(|_| {});
+    let error = Connection::open_as(
+        transport,
+        OpenOptions {
+            limits: quick_limits(),
+            cancel: None,
+        },
+        BackendKind::Rex,
+    )
+    .err()
+    .expect("Rex has another protocol");
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert_eq!(error.action, Some(ActionRequired::InvalidInput));
+    handle.join().unwrap();
 }
 
 /// Every way a hello can go wrong gives a typed error, and the transport is closed.

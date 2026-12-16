@@ -17,15 +17,31 @@ pub enum BackendKind {
     Herdr,
     /// Rex.
     Rex,
+    /// dogr-backend: Dogr's own fork of herdr-core. It speaks the same wire protocol (so the herdr adapter serves it),
+    /// keeps its files under its own names (`dogr-backend`, `DGRN_*`), and adds calls of its own, such as the paged
+    /// history of a terminal.
+    DogrBackend,
 }
 
 impl BackendKind {
-    /// The name as it is written in JSON and on a command line: `herdr` or `rex`.
+    /// The name as it is written in JSON and on a command line: `herdr`, `rex` or `dogr_backend`.
     pub fn as_str(self) -> &'static str {
         match self {
             BackendKind::Herdr => "herdr",
             BackendKind::Rex => "rex",
+            BackendKind::DogrBackend => "dogr_backend",
         }
+    }
+
+    /// Whether the backend speaks herdr-core's wire protocol, so that the herdr adapter ([`crate::herdr`]) serves it.
+    ///
+    /// A caller that behaves the same for every core of that family asks this instead of comparing with
+    /// [`BackendKind::Herdr`], which would leave dogr-backend out.
+    ///
+    /// Returns true for herdr-core and dogr-backend, false for Rex.
+    // TEST:model_fixtures[the_herdr_family_is_told_apart_from_rex]
+    pub fn speaks_herdr(self) -> bool {
+        matches!(self, BackendKind::Herdr | BackendKind::DogrBackend)
     }
 }
 
@@ -64,6 +80,12 @@ pub enum Capability {
     AgentStatus,
     /// Move files to and from the machine.
     FileTransfer,
+    /// Read a terminal's rows page by page at the caller's own width, from its stored lines and its live screen
+    /// ([`crate::TerminalHistory`]: `history_metrics`, `history_fetch`, `history_copy`). Only dogr-backend has it.
+    PagedHistory,
+    /// Search a terminal's whole history in windows of lines ([`crate::TerminalHistory::history_search`]). Only
+    /// dogr-backend has it.
+    HistorySearch,
 }
 
 /// Where a capability was confirmed: the whole connection, one machine, or one attachment.

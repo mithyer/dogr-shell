@@ -671,6 +671,9 @@ struct Owner {
     shared: Arc<Shared>,
     /// The hello's `result`.
     hello: Value,
+    /// The backend the caller says it connected to. It only names the backend in [`Connection::info`]: what the
+    /// connection can do comes from the methods and features the hello lists, never from this label.
+    kind: BackendKind,
     /// The reader and the writer thread, until `close` takes them.
     threads: Mutex<Option<Threads>>,
 }
@@ -728,6 +731,38 @@ impl Connection {
     /// for a reply that is not a framed-mode hello, or the core's own error for a refused hello.
     // TEST:herdr_wire[hello_handshake_and_refusals]
     pub fn open(transport: Box<dyn Transport>, options: OpenOptions) -> Result<Connection, Error> {
+        Self::open_as(transport, options, BackendKind::Herdr)
+    }
+
+    /// Opens a connection to a backend of the herdr family that is not herdr-core itself (dogr-backend), and names
+    /// it in [`Connection::info`] as `kind`.
+    ///
+    /// The wire is the same as for [`Connection::open`]; only the label differs. The caller says which backend it
+    /// started because the hello does not say it (D58): what the connection can do is read from the hello's methods
+    /// and features, so a wrong label cannot switch a call on or off, it can only mislead the version check.
+    ///
+    /// # Parameters
+    /// - `transport`: how to reach the backend.
+    /// - `options`: the limits and the cancel token.
+    /// - `kind`: the backend the transport leads to; it must speak the herdr protocol
+    ///   ([`BackendKind::speaks_herdr`]).
+    ///
+    /// # Errors
+    /// `Unsupported` (with the action `InvalidInput`) when `kind` does not speak the herdr protocol (Rex); otherwise the same as
+    /// [`Connection::open`].
+    // TEST:herdr_wire[the_connection_carries_the_kind_it_was_opened_as]
+    pub fn open_as(
+        transport: Box<dyn Transport>,
+        options: OpenOptions,
+        kind: BackendKind,
+    ) -> Result<Connection, Error> {
+        if !kind.speaks_herdr() {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                format!("{} does not speak the herdr protocol", kind.as_str()),
+            )
+            .with_action(ActionRequired::InvalidInput));
+        }
         let OpenOptions { limits, cancel } = options;
         let TransportParts {
             reader,
@@ -795,6 +830,7 @@ impl Connection {
                 owner: Arc::new(Owner {
                     shared,
                     hello,
+                    kind,
                     threads: Mutex::new(Some(threads)),
                 }),
             }),
@@ -821,6 +857,12 @@ impl Connection {
     /// The `result` of the core's hello: `generation`, `version`, `core`, `methods`, `features`.
     pub fn hello(&self) -> &Value {
         &self.owner.hello
+    }
+
+    /// The backend this connection was opened as ([`BackendKind::Herdr`] unless [`Connection::open_as`] said
+    /// otherwise).
+    pub fn kind(&self) -> BackendKind {
+        self.owner.kind
     }
 
     /// The limits this connection works with.
@@ -1135,6 +1177,15 @@ impl Connection {
             // talking to each other and are not offered to a client.
             (Capability::FileTransfer, "terminal.put"),
         ];
+        // Paged history and its search are the extension of dogr-backend: each needs its methods AND the feature the
+        // backend announces for them, so a backend that lists the method but runs without the stored history (or
+        // the other way round) does not claim it.
+        // TEST:history_wire[the_capabilities_follow_the_hello]
+        const HISTORY_METHODS: &[&str] = &[
+            "terminal.history.fetch",
+            "terminal.history.metrics",
+            "terminal.history.copy",
+        ];
         let hello = self.hello();
         let mut capabilities: Vec<ScopedCapability> = BY_METHOD
             .iter()
@@ -1155,8 +1206,20 @@ impl Connection {
                 });
             }
         }
+        if HISTORY_METHODS.iter().all(|m| self.has_method(m)) && self.has_feature("paged_history") {
+            capabilities.push(ScopedCapability {
+                capability: Capability::PagedHistory,
+                scope: CapabilityScope::Connection,
+            });
+        }
+        if self.has_method("terminal.history.search") && self.has_feature("disk_search") {
+            capabilities.push(ScopedCapability {
+                capability: Capability::HistorySearch,
+                scope: CapabilityScope::Connection,
+            });
+        }
         BackendInfo {
-            kind: BackendKind::Herdr,
+            kind: self.kind(),
             version: hello
                 .get("version")
                 .and_then(Value::as_str)

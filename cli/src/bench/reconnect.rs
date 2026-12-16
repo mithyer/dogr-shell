@@ -621,7 +621,7 @@ fn measure(
 /// * `spec` - the case.
 // TEST:bench_scenarios[the_reconnect_cases_are_skipped_where_they_cannot_run]
 pub fn skip_reason(plan: &Plan, kind: BackendKind, spec: &Spec) -> Option<String> {
-    if spec.shape == Shape::Data && kind == BackendKind::Herdr {
+    if spec.shape == Shape::Data && kind.speaks_herdr() {
         return Some(
             "herdr-core carries everything on one connection, so its data cannot be cut alone"
                 .into(),

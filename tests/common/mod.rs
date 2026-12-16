@@ -11,10 +11,10 @@ use std::os::unix::net::UnixStream;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use dogr_shell::Limits;
 use dogr_shell::herdr::frame::{self, Frame, kind};
 use dogr_shell::herdr::{Connection, OpenOptions};
 use dogr_shell::transport::{Transport, UnixTransport};
+use dogr_shell::{BackendKind, Limits};
 use serde_json::{Value, json};
 
 /// A hello result like the one a current core sends.
@@ -27,6 +27,27 @@ pub fn std_hello() -> Value {
                     "machine.list", "machine.connect", "machine.rm", "machine.rename"],
         "features": ["automatic_input", "resize_notifications"]
     })
+}
+
+/// A hello result like the one dogr-backend sends: the herdr-core methods plus the paged history calls and the
+/// features that announce them.
+pub fn dogr_hello() -> Value {
+    let mut hello = std_hello();
+    hello["version"] = json!("0.1.23-d1");
+    let methods = hello["methods"].as_array_mut().unwrap();
+    for method in [
+        "terminal.history.metrics",
+        "terminal.history.fetch",
+        "terminal.history.copy",
+        "terminal.history.search",
+    ] {
+        methods.push(json!(method));
+    }
+    let features = hello["features"].as_array_mut().unwrap();
+    for feature in ["paged_history", "disk_search"] {
+        features.push(json!(feature));
+    }
+    hello
 }
 
 /// The hello reply line a core writes in plain mode.
@@ -186,6 +207,27 @@ pub fn connect_with(
             limits,
             cancel: None,
         },
+    )
+    .expect("connect");
+    (connection, handle)
+}
+
+/// Opens a connection to a fake backend of the herdr family, named `kind`.
+///
+/// * `kind` - the backend the connection is opened as.
+/// * `script` - what the fake backend does; it starts with `handshake` or `handshake_with`.
+pub fn connect_as(
+    kind: BackendKind,
+    script: impl FnOnce(&mut FakeCore) + Send + 'static,
+) -> (Connection, JoinHandle<()>) {
+    let (transport, handle) = start(script);
+    let connection = Connection::open_as(
+        transport,
+        OpenOptions {
+            limits: Limits::default(),
+            cancel: None,
+        },
+        kind,
     )
     .expect("connect");
     (connection, handle)

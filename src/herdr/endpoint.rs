@@ -1,9 +1,11 @@
-//! Where a herdr-core session listens (design D51).
+//! Where a herdr-core or dogr-backend session listens (design D51, D58).
 //!
-//! herdr-core decides the path of its own socket, and a client that wants to reach a session has to know it. This
-//! module repeats herdr-core's rules (its `paths.rs` and `platform/unix.rs`) so that a caller finds the socket of a
-//! session **without asking the core**: `hc server status` starts a core that is not running, so it cannot be used to
-//! look. The rules, in order:
+//! The core decides the path of its own socket, and a client that wants to reach a session has to know it. This
+//! module repeats the core's rules (herdr-core's `paths.rs` and `platform/unix.rs`, which dogr-backend kept) so that a
+//! caller finds the socket of a session **without asking the core**: `hc server status` starts a core that is not
+//! running, so it cannot be used to look. The two cores follow the same rules and differ only in their names
+//! ([`EndpointNames`]): the folder (`herdr-core` or `dogr-backend`) and the two variables (`HC_SOCKET` and
+//! `HC_SESSION`, or `DGRN_SOCKET` and `DGRN_SESSION`). The rules, in order (names of herdr-core):
 //!
 //! 1. `HC_SOCKET`, when it is set and not empty;
 //! 2. the `socket` key at the top of `$XDG_CONFIG_HOME/herdr-core/config.toml` (or `~/.config/herdr-core/config.toml`);
@@ -11,20 +13,72 @@
 //! 4. `/run/user/<uid>/herdr-core/<session>.sock`, when that folder exists (logins without `XDG_RUNTIME_DIR`);
 //! 5. `$XDG_STATE_HOME/herdr-core/<session>/<session>.sock` (or `~/.local/state/...`), which is where macOS ends.
 //!
-//! The first two rules ignore the session, as herdr-core does. A path found here is where the core *would* listen; the
+//! The first two rules ignore the session, as the core does. A path found here is where the core *would* listen; the
 //! caller decides whether something is there.
 
 use std::path::PathBuf;
 
 use crate::error::{ActionRequired, Error, ErrorKind};
+use crate::model::BackendKind;
 
-/// The session a core has when no name is given (herdr-core's own default).
+/// What one core family calls its files and its variables: the part of the endpoint rules that differs between
+/// herdr-core and dogr-backend.
+///
+/// The struct is a table row, not a builder: use [`EndpointNames::HERDR_CORE`] or [`EndpointNames::DOGR_BACKEND`], or
+/// find the row of a backend kind with [`EndpointNames::of`].
+// TEST:endpoint[each_core_family_has_its_own_names, the_rules_run_in_order_for_dogr_backend]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndpointNames {
+    /// The backend this row belongs to.
+    pub kind: BackendKind,
+    /// The folder under the runtime, state and config homes, and the stem of the configuration folder.
+    pub folder: &'static str,
+    /// The variable that holds a socket path winning over every other rule.
+    pub socket_variable: &'static str,
+    /// The variable that names the session when a command line does not.
+    pub session_variable: &'static str,
+}
+
+impl EndpointNames {
+    /// The names of herdr-core: folder `herdr-core`, variables `HC_SOCKET` and `HC_SESSION`.
+    pub const HERDR_CORE: EndpointNames = EndpointNames {
+        kind: BackendKind::Herdr,
+        folder: "herdr-core",
+        socket_variable: "HC_SOCKET",
+        session_variable: "HC_SESSION",
+    };
+
+    /// The names of dogr-backend: folder `dogr-backend`, variables `DGRN_SOCKET` and `DGRN_SESSION`.
+    pub const DOGR_BACKEND: EndpointNames = EndpointNames {
+        kind: BackendKind::DogrBackend,
+        folder: "dogr-backend",
+        socket_variable: "DGRN_SOCKET",
+        session_variable: "DGRN_SESSION",
+    };
+
+    /// Finds the names of a backend kind.
+    ///
+    /// # Parameters
+    /// - `kind`: the backend kind.
+    ///
+    /// # Returns
+    /// The row, or `None` for a kind that has no session socket of this kind (Rex has its own address rules).
+    pub fn of(kind: BackendKind) -> Option<&'static EndpointNames> {
+        match kind {
+            BackendKind::Herdr => Some(&EndpointNames::HERDR_CORE),
+            BackendKind::DogrBackend => Some(&EndpointNames::DOGR_BACKEND),
+            _ => None,
+        }
+    }
+}
+
+/// The session a core has when no name is given (the default of both cores).
 pub const DEFAULT_SESSION: &str = "default";
 
-/// Checks a session name by herdr-core's rule and returns the name to use.
+/// Checks a session name by the cores' rule (the same for both) and returns the name to use.
 ///
 /// Spaces around the name are removed and an empty name means [`DEFAULT_SESSION`]. A name that could not be a folder
-/// name (`.`, `..`, a control character, or any of `/ \ : * ? " < > |`) is refused, as herdr-core refuses it.
+/// name (`.`, `..`, a control character, or any of `/ \ : * ? " < > |`) is refused, as the cores refuse it.
 ///
 /// # Parameters
 /// - `raw`: the name as given, or `None` for the default.
@@ -48,7 +102,7 @@ pub fn session_name(raw: Option<&str>) -> Result<String, Error> {
     if bad {
         return Err(Error::new(
             ErrorKind::Unsupported,
-            "a herdr-core session name cannot be a folder name (use letters, digits, - _ .)",
+            "a session name cannot be a folder name (use letters, digits, - _ .)",
         )
         .with_action(ActionRequired::InvalidInput));
     }
@@ -57,25 +111,43 @@ pub fn session_name(raw: Option<&str>) -> Result<String, Error> {
 
 /// The facts the socket rules read: environment variables and the user's id, as plain data so a test (or a caller that
 /// looks for another user's setup) can say them without touching the real environment.
-// TEST:endpoint[the_rules_run_in_order]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+// TEST:endpoint[the_rules_run_in_order, the_rules_run_in_order_for_dogr_backend]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointContext {
-    /// `HC_SOCKET`: a socket path that wins over everything. Empty counts as not set.
-    pub hc_socket: Option<PathBuf>,
+    /// Whose names the rules use. herdr-core's unless the caller says otherwise.
+    pub names: EndpointNames,
+    /// The value of the socket variable of `names` (`HC_SOCKET`, `DGRN_SOCKET`): a socket path that wins over
+    /// everything. Empty counts as not set.
+    pub socket_override: Option<PathBuf>,
     /// `XDG_RUNTIME_DIR`. Empty counts as not set.
     pub xdg_runtime_dir: Option<PathBuf>,
     /// `XDG_STATE_HOME`. Empty counts as not set.
     pub xdg_state_home: Option<PathBuf>,
     /// `XDG_CONFIG_HOME`. Empty counts as not set.
     pub xdg_config_home: Option<PathBuf>,
-    /// `HOME`; herdr-core uses `/` when it is missing, and so does this.
+    /// `HOME`; the core uses `/` when it is missing, and so does this.
     pub home: Option<PathBuf>,
     /// The user's numeric id, for `/run/user/<uid>`. The library has no system-call dependency, so the caller gives it.
     pub uid: u32,
 }
 
+impl Default for EndpointContext {
+    /// An empty context with the names of herdr-core.
+    fn default() -> Self {
+        Self {
+            names: EndpointNames::HERDR_CORE,
+            socket_override: None,
+            xdg_runtime_dir: None,
+            xdg_state_home: None,
+            xdg_config_home: None,
+            home: None,
+            uid: 0,
+        }
+    }
+}
+
 impl EndpointContext {
-    /// Reads the facts from this process's environment.
+    /// Reads the facts from this process's environment, with the names of herdr-core (`HC_SOCKET`).
     ///
     /// # Parameters
     /// - `uid`: the user's numeric id (`getuid`).
@@ -83,13 +155,26 @@ impl EndpointContext {
     /// # Returns
     /// The context.
     pub fn from_env(uid: u32) -> Self {
+        Self::from_env_for(&EndpointNames::HERDR_CORE, uid)
+    }
+
+    /// Reads the facts from this process's environment, with the names of a core family.
+    ///
+    /// # Parameters
+    /// - `names`: whose names to use; the socket variable of this row is the one that is read.
+    /// - `uid`: the user's numeric id (`getuid`).
+    ///
+    /// # Returns
+    /// The context.
+    pub fn from_env_for(names: &EndpointNames, uid: u32) -> Self {
         let var = |name: &str| {
             std::env::var_os(name)
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
         };
         Self {
-            hc_socket: var("HC_SOCKET"),
+            names: *names,
+            socket_override: var(names.socket_variable),
             xdg_runtime_dir: var("XDG_RUNTIME_DIR"),
             xdg_state_home: var("XDG_STATE_HOME"),
             xdg_config_home: var("XDG_CONFIG_HOME"),
@@ -103,22 +188,23 @@ impl EndpointContext {
         self.home.clone().unwrap_or_else(|| PathBuf::from("/"))
     }
 
-    /// The configuration file herdr-core reads.
+    /// The configuration file the core reads.
     ///
     /// # Returns
-    /// `$XDG_CONFIG_HOME/herdr-core/config.toml`, else `~/.config/herdr-core/config.toml`.
+    /// `$XDG_CONFIG_HOME/<folder>/config.toml`, else `~/.config/<folder>/config.toml`, with the folder of the names in
+    /// use (`herdr-core` or `dogr-backend`).
     pub fn config_file(&self) -> PathBuf {
         self.xdg_config_home
             .clone()
             .unwrap_or_else(|| self.home_dir().join(".config"))
-            .join("herdr-core")
+            .join(self.names.folder)
             .join("config.toml")
     }
 
     /// The socket path of a session, reading the configuration file and looking for `/run/user/<uid>`.
     ///
     /// Nothing is started or created. A configuration file that is missing or cannot be read counts as one with no
-    /// `socket` key, as herdr-core treats a broken one.
+    /// `socket` key, as the core treats a broken one.
     ///
     /// # Parameters
     /// - `session`: the session name (see [`session_name`]); empty means the default.
@@ -157,7 +243,7 @@ impl EndpointContext {
         user_run_dir_exists: bool,
     ) -> Result<PathBuf, Error> {
         let session = session_name(Some(session))?;
-        if let Some(path) = &self.hc_socket {
+        if let Some(path) = &self.socket_override {
             return Ok(path.clone());
         }
         // An empty `socket = ""` would name no path at all; it is skipped here where herdr-core would fail on it later.
@@ -169,23 +255,23 @@ impl EndpointContext {
         });
         let file = format!("{session}.sock");
         Ok(match run {
-            Some(run) => run.join("herdr-core").join(file),
+            Some(run) => run.join(self.names.folder).join(file),
             None => self
                 .xdg_state_home
                 .clone()
                 .unwrap_or_else(|| self.home_dir().join(".local/state"))
-                .join("herdr-core")
+                .join(self.names.folder)
                 .join(&session)
                 .join(file),
         })
     }
 }
 
-/// Reads the top-level `socket` key of herdr-core's configuration file.
+/// Reads the top-level `socket` key of a core's configuration file.
 ///
 /// This is not a TOML parser: it looks at the lines before the first `[table]` header for `socket = "path"` (a basic
 /// string with `\\` and `\"` escapes) or `socket = 'path'` (a literal string), with an optional trailing comment. A
-/// file it cannot read that way gives `None`, which is what herdr-core does with a broken file.
+/// file it cannot read that way gives `None`, which is what the core does with a broken file.
 ///
 /// # Parameters
 /// - `text`: the file's text.
@@ -323,7 +409,7 @@ mod tests {
             PathBuf::from("/r/herdr-core/default.sock")
         );
         // 1. HC_SOCKET wins over everything.
-        ctx.hc_socket = Some("/h/x.sock".into());
+        ctx.socket_override = Some("/h/x.sock".into());
         assert_eq!(
             ctx.socket_with("work", Some("/c/hc.sock"), true).unwrap(),
             PathBuf::from("/h/x.sock")
@@ -369,5 +455,72 @@ mod tests {
         assert_eq!(config_socket("socket = \"/a\n"), None);
         assert_eq!(config_socket("socketx = \"/a\"\n"), None);
         assert_eq!(config_socket(""), None);
+    }
+
+    /// A context with only a home folder, like a Mac login, for dogr-backend.
+    fn mac_backend() -> EndpointContext {
+        EndpointContext {
+            names: EndpointNames::DOGR_BACKEND,
+            ..mac()
+        }
+    }
+
+    /// Each core family has its own folder and variables, and a backend kind finds its row.
+    #[test]
+    fn each_core_family_has_its_own_names() {
+        assert_eq!(EndpointNames::HERDR_CORE.kind, BackendKind::Herdr);
+        assert_eq!(EndpointNames::DOGR_BACKEND.kind, BackendKind::DogrBackend);
+        assert_eq!(
+            EndpointNames::of(BackendKind::Herdr),
+            Some(&EndpointNames::HERDR_CORE)
+        );
+        assert_eq!(
+            EndpointNames::of(BackendKind::DogrBackend),
+            Some(&EndpointNames::DOGR_BACKEND)
+        );
+        // Rex has no session socket of this kind.
+        assert_eq!(EndpointNames::of(BackendKind::Rex), None);
+        assert_eq!(EndpointNames::DOGR_BACKEND.socket_variable, "DGRN_SOCKET");
+        assert_eq!(EndpointNames::DOGR_BACKEND.session_variable, "DGRN_SESSION");
+        // The default context is herdr-core's, so code that never names a family keeps its behaviour.
+        assert_eq!(EndpointContext::default().names, EndpointNames::HERDR_CORE);
+    }
+
+    /// The same five rules run with dogr-backend's folder, and its own socket variable is the first one.
+    #[test]
+    fn the_rules_run_in_order_for_dogr_backend() {
+        // 5. A Mac login: the state folder.
+        assert_eq!(
+            mac_backend().socket_with("default", None, false).unwrap(),
+            PathBuf::from("/Users/ray/.local/state/dogr-backend/default/default.sock")
+        );
+        // 4 and 3: a runtime folder.
+        let mut ctx = mac_backend();
+        ctx.uid = 1000;
+        assert_eq!(
+            ctx.socket_with("work", None, true).unwrap(),
+            PathBuf::from("/run/user/1000/dogr-backend/work.sock")
+        );
+        ctx.xdg_runtime_dir = Some("/r".into());
+        assert_eq!(
+            ctx.socket_with("work", None, true).unwrap(),
+            PathBuf::from("/r/dogr-backend/work.sock")
+        );
+        // 2. The configuration key wins over the folders.
+        assert_eq!(
+            ctx.socket_with("work", Some("/c/d.sock"), true).unwrap(),
+            PathBuf::from("/c/d.sock")
+        );
+        // 1. The socket variable wins over everything.
+        ctx.socket_override = Some("/h/d.sock".into());
+        assert_eq!(
+            ctx.socket_with("work", Some("/c/d.sock"), true).unwrap(),
+            PathBuf::from("/h/d.sock")
+        );
+        // The configuration file is under dogr-backend's own folder.
+        assert_eq!(
+            mac_backend().config_file(),
+            PathBuf::from("/Users/ray/.config/dogr-backend/config.toml")
+        );
     }
 }

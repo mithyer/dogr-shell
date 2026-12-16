@@ -289,7 +289,7 @@ mod tests {
         );
         assert_eq!(session, "work");
         // HC_SOCKET wins over the session, as it does for `hc`.
-        context.hc_socket = Some("/tmp/x.sock".into());
+        context.socket_override = Some("/tmp/x.sock".into());
         assert_eq!(
             herdr_socket_in(&context, Some("work"), None).unwrap().0,
             PathBuf::from("/tmp/x.sock")

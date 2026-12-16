@@ -237,6 +237,7 @@ impl Header {
     fn backend(&self) -> Value {
         let kind = match self.backend.kind {
             BackendKind::Herdr => "herdr",
+            BackendKind::DogrBackend => "dogr_backend",
             BackendKind::Rex => "rex",
             // A backend the library adds later: `compare` still reads the file, the kind just has no name yet.
             _ => "other",

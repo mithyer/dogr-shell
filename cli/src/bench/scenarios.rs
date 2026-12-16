@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use clap::ValueEnum;
 use dogr_shell::rex::snapshot_shape;
 use dogr_shell::{
-    Attachment, BackendKind, Capability, Error, ErrorKind, ResizeOutcome, RestoreFormat, Size,
-    SizeClaim, StreamItem,
+    Attachment, Capability, Error, ErrorKind, ResizeOutcome, RestoreFormat, Size, SizeClaim,
+    StreamItem,
 };
 use serde_json::json;
 
@@ -332,7 +332,7 @@ pub fn run(
         ));
     }
     for &history in &plan.histories {
-        if plan.scenario == Scenario::ReadyOffset && live.kind() == BackendKind::Herdr {
+        if plan.scenario == Scenario::ReadyOffset && live.kind().speaks_herdr() {
             let skipped = Series::new("ready_offset", "ready_offset", "bytes", history);
             recorder
                 .write_skipped(&skipped, "herdr-core sends no restore snapshot")

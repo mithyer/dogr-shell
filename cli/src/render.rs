@@ -91,7 +91,7 @@ pub fn version_table(tool_version: &str) -> String {
         };
         let _ = writeln!(
             out,
-            "  {:<7} {:<9} {protocol}",
+            "  {:<13} {:<10} {protocol}",
             entry.kind.as_str(),
             entry.version
         );
@@ -853,8 +853,18 @@ mod tests {
         let text = version_table("9.9.9");
         assert!(text.contains("dgrs         9.9.9"), "{text}");
         assert!(text.contains("dogr-shell   "), "{text}");
-        assert!(text.contains("herdr   0.1.23    generation 1"), "{text}");
-        assert!(text.contains("rex     1.0.1     API revision 31"), "{text}");
+        assert!(
+            text.contains("herdr         0.1.23     generation 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("rex           1.0.1      API revision 31"),
+            "{text}"
+        );
+        assert!(
+            text.contains("dogr_backend  0.1.23-d1  generation 1"),
+            "{text}"
+        );
         let value = version_value("9.9.9");
         assert_eq!(value["tool"]["version"], "9.9.9");
         assert_eq!(value["library"]["name"], "dogr-shell");

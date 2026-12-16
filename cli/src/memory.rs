@@ -117,6 +117,18 @@ pub fn is_core_command(command: &str) -> bool {
             || command.contains("hc connect"))
 }
 
+/// Whether a command line is one of dogr-backend's processes: the daemon (`dogr-backend`), the `dgrn` command or the
+/// `connect` helper. Its sockets sit in a folder of the same name, so a process that names the socket counts too.
+///
+/// * `command` - the command line.
+// TEST:bench_scenarios[the_backend_processes_are_told_by_their_command_lines]
+pub fn is_dogr_backend_command(command: &str) -> bool {
+    !is_ssh_command(command)
+        && (command.contains("dogr-backend")
+            || command.contains("/dgrn ")
+            || command.contains("dgrn connect"))
+}
+
 /// Whether a command line is a Rex server process.
 ///
 /// * `command` - the command line.
@@ -134,6 +146,7 @@ pub fn backend_pids(kind: BackendKind, rows: &[Row]) -> Vec<u32> {
     rows.iter()
         .filter(|row| match kind {
             BackendKind::Herdr => is_core_command(&row.command),
+            BackendKind::DogrBackend => is_dogr_backend_command(&row.command),
             BackendKind::Rex => is_rex_command(&row.command),
             // A backend added later has no command line known here, so no process is claimed for it.
             _ => false,
@@ -161,7 +174,7 @@ pub fn resident_bytes(rows: &[Row], pids: &[u32]) -> u64 {
 /// * `command` - the command line.
 // TEST:bench_scenarios[a_memory_reading_names_its_two_sides]
 fn is_connection_helper(kind: BackendKind, command: &str) -> bool {
-    kind == BackendKind::Herdr && command.split_whitespace().any(|word| word == "connect")
+    kind.speaks_herdr() && command.split_whitespace().any(|word| word == "connect")
 }
 
 /// Reads the memory of this process, of what it started and of the backend's own processes, at this moment.

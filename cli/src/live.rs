@@ -12,7 +12,7 @@ use std::time::Duration;
 pub use dogr_shell::commands::Terminals;
 pub use dogr_shell::live::{Live, Route, StartOptions, Terminal};
 use dogr_shell::watch::WatchState;
-use dogr_shell::{BackendKind, CallOptions, Error, ErrorKind, Size, World};
+use dogr_shell::{CallOptions, Error, ErrorKind, Size, World};
 
 use crate::source::Source;
 
@@ -37,7 +37,7 @@ pub fn call() -> CallOptions {
 pub fn start_shell(live: &dyn Live, size: Size) -> Result<Terminal, Error> {
     let mut options = StartOptions::new();
     options.size = Some(size);
-    if live.kind() == BackendKind::Herdr {
+    if live.kind().speaks_herdr() {
         options.argv = if std::path::Path::new("/bin/zsh").exists() {
             vec!["/bin/zsh".into(), "-f".into()]
         } else {
