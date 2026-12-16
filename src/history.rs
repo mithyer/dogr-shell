@@ -95,6 +95,11 @@ pub enum HistoryState {
 /// window can be long. The commands layer asks for the same wait ([`crate::commands::Command::deadline`]).
 pub const HISTORY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The most rows the backend gives in one page; a viewer that asks for more gets this many. A viewer that keeps pages
+/// (the desktop's History mode) sizes them to what the window shows, a few screens at most, so that what it holds
+/// stays small: the backend keeps the rest on disk.
+pub const HISTORY_PAGE_MAX_ROWS: u32 = 512;
+
 /// How long to wait before asking again when the state is [`HistoryState::Building`] (the backend's own advice).
 pub const BUILDING_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -261,6 +266,16 @@ impl HistoryRow {
     pub fn text(&self) -> String {
         self.runs.iter().map(|run| run.text.as_str()).collect()
     }
+
+    /// Whether the row's line is stored, so that neither its text nor its wrapping can change any more.
+    ///
+    /// * `live_start_seq` - the first line that is still on the live screen ([`HistoryPage::live_start_seq`]).
+    ///
+    /// Returns `true` for a line older than `live_start_seq`.
+    // TEST:history_wire[a_page_tells_its_cost_and_whether_it_may_be_kept]
+    pub fn is_stored(&self, live_start_seq: u64) -> bool {
+        self.seq < live_start_seq
+    }
 }
 
 /// A page of rows with the tables its runs point into.
@@ -294,6 +309,48 @@ pub struct HistoryPage {
     pub total_visual_rows: Option<u64>,
     /// Lines from this number on are not stored yet (they are on the live screen), so their rows can still change.
     pub live_start_seq: u64,
+}
+
+impl HistoryPage {
+    /// Whether the page may be kept and shown again later without asking: every row is a stored line, so it can no
+    /// longer change at this width. A page that reaches into the live screen has to be read again, and the viewer's
+    /// own screen already shows that part.
+    ///
+    /// Returns `true` for an empty page too.
+    // TEST:history_wire[a_page_tells_its_cost_and_whether_it_may_be_kept]
+    pub fn is_stable(&self) -> bool {
+        self.rows
+            .iter()
+            .all(|row| row.is_stored(self.live_start_seq))
+    }
+
+    /// A close estimate of the memory the page holds: its rows, runs and text, and the style and link tables. A viewer
+    /// that keeps pages counts them against a budget of bytes, not of rows, because a page of long, many-coloured rows
+    /// costs many times a page of short plain ones.
+    ///
+    /// Returns bytes. The estimate counts lengths and not the allocator's spare room, so the same page always gives the
+    /// same number.
+    // TEST:history_wire[a_page_tells_its_cost_and_whether_it_may_be_kept]
+    pub fn approx_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let runs: usize = self
+            .rows
+            .iter()
+            .map(|row| {
+                row.runs.len() * size_of::<HistoryRun>()
+                    + row.runs.iter().map(|run| run.text.len()).sum::<usize>()
+            })
+            .sum();
+        size_of::<Self>()
+            + self.rows.len() * size_of::<HistoryRow>()
+            + runs
+            + self.styles.len() * size_of::<HistoryStyle>()
+            + self
+                .links
+                .iter()
+                .map(|link| size_of::<String>() + link.len())
+                .sum::<usize>()
+    }
 }
 
 /// A row to centre a page on.

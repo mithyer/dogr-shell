@@ -55,10 +55,10 @@ pub use cancel::{CallOptions, CancelToken};
 pub use error::{ActionRequired, Error, ErrorKind};
 pub use fixture::FixtureBackend;
 pub use history::{
-    BUILDING_RETRY, HISTORY_TIMEOUT, HistoryAnchor, HistoryAround, HistoryColor, HistoryCursor,
-    HistoryFetch, HistoryHit, HistoryMetrics, HistoryPage, HistoryRange, HistoryRow, HistoryRun,
-    HistorySearch, HistorySearchPage, HistoryState, HistoryStyle, HistoryTarget, TerminalHistory,
-    Underline,
+    BUILDING_RETRY, HISTORY_PAGE_MAX_ROWS, HISTORY_TIMEOUT, HistoryAnchor, HistoryAround,
+    HistoryColor, HistoryCursor, HistoryFetch, HistoryHit, HistoryMetrics, HistoryPage,
+    HistoryRange, HistoryRow, HistoryRun, HistorySearch, HistorySearchPage, HistoryState,
+    HistoryStyle, HistoryTarget, TerminalHistory, Underline,
 };
 pub use limits::{LimitKind, Limits};
 pub use model::*;

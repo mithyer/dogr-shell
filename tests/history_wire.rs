@@ -11,9 +11,9 @@ use std::time::Duration;
 use dogr_shell::herdr::Connection;
 use dogr_shell::{
     ActionRequired, BackendKind, CallOptions, ConnectionId, ErrorKind, HistoryAnchor,
-    HistoryAround, HistoryColor, HistoryCursor, HistoryFetch, HistoryRange, HistorySearch,
-    HistoryState, HistoryStyle, HistoryTarget, MachineId, PaneId, ScopedMachineId, Size,
-    TerminalHistory, Underline,
+    HistoryAround, HistoryColor, HistoryCursor, HistoryFetch, HistoryPage, HistoryRange,
+    HistorySearch, HistoryState, HistoryStyle, HistoryTarget, MachineId, PaneId, ScopedMachineId,
+    Size, TerminalHistory, Underline,
 };
 use serde_json::{Value, json};
 
@@ -510,4 +510,45 @@ fn the_capabilities_follow_the_hello() {
     assert_eq!(error.kind, ErrorKind::Unsupported);
     assert!(started.elapsed() < Duration::from_secs(2));
     finish(conn, core);
+}
+
+/// A page says what it costs and whether it may be kept: a page of stored lines may, one that reaches into the live
+/// screen may not, and a longer page costs more.
+// TEST:history_wire[a_page_tells_its_cost_and_whether_it_may_be_kept]
+#[test]
+fn a_page_tells_its_cost_and_whether_it_may_be_kept() {
+    // Lines 40 and below are stored (the live screen starts at 41), so the page of the example is stable.
+    let stored: HistoryPage = serde_json::from_value(page()).unwrap();
+    assert!(stored.is_stable());
+    assert!(
+        stored
+            .rows
+            .iter()
+            .all(|row| row.is_stored(stored.live_start_seq))
+    );
+
+    // A page whose last row is a live line is not.
+    let mut live = stored.clone();
+    live.live_start_seq = 40;
+    assert!(!live.is_stable());
+    assert!(!live.rows[0].is_stored(live.live_start_seq));
+
+    // An empty page has nothing that could change.
+    let mut empty = stored.clone();
+    empty.rows.clear();
+    assert!(empty.is_stable());
+
+    // The cost grows with the text and the tables, and is the same for the same page.
+    let cost = stored.approx_bytes();
+    assert_eq!(cost, stored.clone().approx_bytes());
+    let text: usize = stored.rows.iter().map(|row| row.text().len()).sum();
+    assert!(
+        cost > text,
+        "the rows, runs and tables count as well as the text"
+    );
+    let mut longer = stored.clone();
+    longer.rows[0].runs[0].text.push_str(&"x".repeat(1000));
+    assert_eq!(longer.approx_bytes(), cost + 1000);
+    assert!(empty.approx_bytes() < cost);
+    assert_eq!(dogr_shell::HISTORY_PAGE_MAX_ROWS, 512);
 }
