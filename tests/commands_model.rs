@@ -8,16 +8,19 @@ use std::time::Duration;
 
 use dogr_shell::commands::{
     BackendRef, Command, CommandName, DEFAULT_WAIT_MS, ENVELOPE_SCHEMA, Envelope, ExecJob,
-    ExecOutcome, FileSaved, Key, LayoutAction, LayoutPlacement, LayoutResult, LayoutSide,
-    MachineAdd, MachineEntry, ReadKind, ReadOutput, ReadScope, Reply, TerminalEntry, WaitOutcome,
-    WaitReason, WaitSpec, find_machine,
+    ExecOutcome, FileSaved, HistoryCopied, Key, LayoutAction, LayoutPlacement, LayoutResult,
+    LayoutSide, MachineAdd, MachineEntry, ReadKind, ReadOutput, ReadScope, Reply, TerminalEntry,
+    WaitOutcome, WaitReason, WaitSpec, find_machine,
 };
 use dogr_shell::live::{StartOptions, Terminal};
 use dogr_shell::{
     Activity, ActivityState, Axis, BackendKind, ConnectionId, Document, EXEC_DEFAULT_TIMEOUT,
     EXEC_SLACK, EditFile, Error, ErrorKind, ExecProgram, ExecReply, FILE_WRITE_TIMEOUT, FileText,
-    LinkState, MACHINE_DIAL_TIMEOUT, MachineId, Origin, Pane, PaneId, ReadFile, Route, RouteKind,
-    ScopedMachineId, SizeOwner, TextEdit, WriteFile,
+    HISTORY_TIMEOUT, HistoryAnchor, HistoryAround, HistoryCursor, HistoryFetch, HistoryHit,
+    HistoryMetrics, HistoryPage, HistoryRange, HistoryRow, HistoryRun, HistorySearch,
+    HistorySearchPage, HistoryState, HistoryTarget, LinkState, MACHINE_DIAL_TIMEOUT, MachineId,
+    Origin, Pane, PaneId, ReadFile, Route, RouteKind, ScopedMachineId, Size, SizeOwner, TextEdit,
+    WriteFile,
 };
 use serde_json::{Value, json};
 
@@ -191,7 +194,49 @@ fn every_command() -> Vec<Command> {
             // The bytes 0x89 0x50 0x4e 0x47 as base64.
             data_base64: "iVBORw==".into(),
         },
+        Command::HistoryInfo {
+            terminal: terminal(),
+            size: history_size(),
+        },
+        Command::History {
+            terminal: terminal(),
+            size: history_size(),
+            fetch: HistoryFetch {
+                target: HistoryTarget::Around(HistoryAround::VisualRow(500)),
+                limit: Some(50),
+            },
+        },
+        Command::HistoryCopy {
+            terminal: terminal(),
+            cols: 80,
+            range: HistoryRange {
+                start: HistoryAnchor {
+                    seq: 40,
+                    sub_wrap: 1,
+                },
+                start_col: 2,
+                end: HistoryAnchor::line(41),
+                end_col: 9,
+            },
+        },
+        Command::HistorySearch {
+            terminal: terminal(),
+            search: {
+                let mut search = HistorySearch::new("needle");
+                search.before = Some(HistoryCursor {
+                    seq: 880,
+                    byte_offset: 0,
+                });
+                search.cols = Some(80);
+                search
+            },
+        },
     ]
+}
+
+/// The grid every history example asks for.
+fn history_size() -> Size {
+    Size { cols: 80, rows: 24 }
 }
 
 /// The answer that goes with a command.
@@ -261,6 +306,64 @@ fn reply_to(command: &Command) -> Reply {
         Command::Put { .. } => Reply::Put(FileSaved {
             path: "/home/u/.local/share/herdr/put/t1/shot.png".into(),
             bytes: 4,
+        }),
+        Command::HistoryInfo { .. } => Reply::HistoryInfo(HistoryMetrics {
+            alt_screen: false,
+            base_seq: 3,
+            live_start_seq: 41,
+            progress: None,
+            state: HistoryState::Ok,
+            total_visual_rows: Some(120),
+        }),
+        Command::History { .. } => Reply::History(HistoryPage {
+            rows: vec![HistoryRow {
+                seq: 40,
+                sub_wrap: 0,
+                wrapped_next: false,
+                cells: 5,
+                runs: vec![HistoryRun {
+                    text: "hello".into(),
+                    style: 0,
+                    link: None,
+                }],
+            }],
+            styles: vec![dogr_shell::HistoryStyle {
+                fg: dogr_shell::HistoryColor::Default,
+                bg: None,
+                uc: None,
+                flags: 0,
+            }],
+            links: vec![],
+            clamped: false,
+            has_more_before: true,
+            has_more_after: false,
+            head_anchor: Some(HistoryAnchor::line(40)),
+            tail_anchor: Some(HistoryAnchor::line(40)),
+            first_visual_row: Some(119),
+            total_visual_rows: Some(120),
+            live_start_seq: 41,
+        }),
+        Command::HistoryCopy { .. } => Reply::HistoryCopy(HistoryCopied {
+            text: "ror\nsecond".into(),
+        }),
+        Command::HistorySearch { .. } => Reply::HistorySearch(HistorySearchPage {
+            items: vec![HistoryHit {
+                seq: 900,
+                byte_start: 4,
+                byte_end: 10,
+                preview: "a needle here".into(),
+                preview_start: 2,
+                preview_end: 8,
+                sub_wrap: Some(0),
+                visual_row: None,
+            }],
+            done: false,
+            next_before: Some(HistoryCursor {
+                seq: 900,
+                byte_offset: 4,
+            }),
+            found: Some(1),
+            scanned_lines: 4000,
         }),
         _ => unreachable!("a new command needs an example here"),
     }
@@ -424,7 +527,11 @@ fn every_command_has_a_name_and_one_variant_each() {
             "doc_set",
             "put",
             "file_edit",
-            "file_write"
+            "file_write",
+            "history_info",
+            "history",
+            "history_copy",
+            "history_search"
         ]
     );
     for command in &commands {
@@ -1156,6 +1263,10 @@ fn a_command_that_waits_longer_says_so() {
             CommandName::Put | CommandName::FileEdit | CommandName::FileWrite => {
                 Some(FILE_WRITE_TIMEOUT)
             }
+            CommandName::HistoryInfo
+            | CommandName::History
+            | CommandName::HistoryCopy
+            | CommandName::HistorySearch => Some(HISTORY_TIMEOUT),
             _ => None,
         };
         assert_eq!(command.deadline(), expected, "{}", command.name().as_str());
@@ -1570,4 +1681,76 @@ fn a_file_edit_request_is_one_object_with_its_replacements() {
         serde_json::to_value(&reply).unwrap(),
         json!({"command": "file_edit", "result": {"path": "/etc/motd", "bytes": 3}})
     );
+}
+
+/// The history commands are plain objects: the terminal and the width, then what the call asks for, and a command that
+/// reads a page or a search changes nothing.
+// TEST:commands_model[a_history_command_is_a_plain_object_and_changes_nothing]
+#[test]
+fn a_history_command_is_a_plain_object_and_changes_nothing() {
+    let term = serde_json::to_value(terminal()).unwrap();
+    let info = Command::HistoryInfo {
+        terminal: terminal(),
+        size: history_size(),
+    };
+    assert_eq!(
+        serde_json::to_value(&info).unwrap(),
+        json!({"command": "history_info", "terminal": term, "size": {"cols": 80, "rows": 24}})
+    );
+    // A fetch of the newest rows names nothing but its target; the limit is left out when it is not set.
+    let newest = Command::History {
+        terminal: terminal(),
+        size: history_size(),
+        fetch: HistoryFetch::new(HistoryTarget::newest()),
+    };
+    assert_eq!(
+        serde_json::to_value(&newest).unwrap(),
+        json!({
+            "command": "history", "terminal": term, "size": {"cols": 80, "rows": 24},
+            "fetch": {"target": {"tail": {}}}
+        })
+    );
+    let search = Command::HistorySearch {
+        terminal: terminal(),
+        search: HistorySearch::new("needle"),
+    };
+    assert_eq!(
+        serde_json::to_value(&search).unwrap(),
+        json!({"command": "history_search", "terminal": term, "search": {"query": "needle"}})
+    );
+    // A script may write the short forms too.
+    let written: Command = serde_json::from_value(json!({
+        "command": "history_search", "terminal": term, "search": {"query": "needle"}
+    }))
+    .unwrap();
+    assert_eq!(written, search);
+    // A request with no search text is not a command at all.
+    assert!(
+        serde_json::from_value::<Command>(
+            json!({"command": "history_search", "terminal": term, "search": {}})
+        )
+        .is_err()
+    );
+    for name in [
+        CommandName::HistoryInfo,
+        CommandName::History,
+        CommandName::HistoryCopy,
+        CommandName::HistorySearch,
+    ] {
+        assert!(!name.changes(), "{}", name.as_str());
+    }
+}
+
+/// The copied text is the answer's only field.
+// TEST:commands_model[a_history_copy_answer_round_trips_through_json]
+#[test]
+fn a_history_copy_answer_round_trips_through_json() {
+    let reply = Reply::HistoryCopy(HistoryCopied {
+        text: "one\ntwo".into(),
+    });
+    assert_eq!(
+        serde_json::to_value(&reply).unwrap(),
+        json!({"command": "history_copy", "result": {"text": "one\ntwo"}})
+    );
+    assert_eq!(reply.name(), CommandName::HistoryCopy);
 }

@@ -91,6 +91,10 @@ pub enum HistoryState {
     Unknown,
 }
 
+/// How long a history call may take when the caller names no deadline: the backend may read its files, and a search
+/// window can be long. The commands layer asks for the same wait ([`crate::commands::Command::deadline`]).
+pub const HISTORY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// How long to wait before asking again when the state is [`HistoryState::Building`] (the backend's own advice).
 pub const BUILDING_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 

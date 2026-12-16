@@ -14,14 +14,19 @@ use serde_json::{Value, json};
 
 use crate::base64;
 use crate::error::Error;
+use crate::history::{
+    HISTORY_TIMEOUT, HistoryFetch, HistoryMetrics, HistoryPage, HistoryRange, HistorySearch,
+    HistorySearchPage,
+};
 use crate::live::{StartOptions, Terminal};
-use crate::model::{BackendKind, Pane, Redactor};
+use crate::model::{BackendKind, Pane, Redactor, Size};
 use crate::services::{
     Document, EditFile, FILE_WRITE_TIMEOUT, FileText, MACHINE_DIAL_TIMEOUT, ReadFile, WriteFile,
 };
 
 use super::exec::{ExecJob, ExecOutcome};
 use super::file::FileSaved;
+use super::history::HistoryCopied;
 use super::key::Key;
 use super::layout::{LayoutAction, LayoutResult};
 use super::machine::{MachineAdd, MachineEntry};
@@ -87,11 +92,19 @@ pub enum CommandName {
     FileEdit,
     /// Write a whole file on a machine, by default only if it is not there yet (herdr-core only).
     FileWrite,
+    /// How many rows a terminal's stored history takes at a width (dogr-backend only).
+    HistoryInfo,
+    /// Read a page of rows of a terminal's stored history (dogr-backend only).
+    History,
+    /// Copy the text between two places of a terminal's stored history (dogr-backend only).
+    HistoryCopy,
+    /// Search a terminal's stored history (dogr-backend only).
+    HistorySearch,
 }
 
 impl CommandName {
     /// Every command, in the order the documentation lists them.
-    pub const ALL: [CommandName; 25] = [
+    pub const ALL: [CommandName; 29] = [
         CommandName::Ls,
         CommandName::Get,
         CommandName::Run,
@@ -117,6 +130,10 @@ impl CommandName {
         CommandName::Put,
         CommandName::FileEdit,
         CommandName::FileWrite,
+        CommandName::HistoryInfo,
+        CommandName::History,
+        CommandName::HistoryCopy,
+        CommandName::HistorySearch,
     ];
 
     /// The name as written in JSON and on the command line.
@@ -147,6 +164,10 @@ impl CommandName {
             CommandName::Put => "put",
             CommandName::FileEdit => "file_edit",
             CommandName::FileWrite => "file_write",
+            CommandName::HistoryInfo => "history_info",
+            CommandName::History => "history",
+            CommandName::HistoryCopy => "history_copy",
+            CommandName::HistorySearch => "history_search",
         }
     }
 
@@ -162,6 +183,10 @@ impl CommandName {
                 | CommandName::MachineLs
                 | CommandName::FileRead
                 | CommandName::DocGet
+                | CommandName::HistoryInfo
+                | CommandName::History
+                | CommandName::HistoryCopy
+                | CommandName::HistorySearch
         )
     }
 }
@@ -353,6 +378,38 @@ pub enum Command {
         /// The content as base64, at most 8 MiB of bytes.
         data_base64: String,
     },
+    /// How many rows the terminal's stored history takes at a width, and whether they can be read yet.
+    HistoryInfo {
+        /// The terminal.
+        terminal: Terminal,
+        /// The width the rows are counted at (the height only sets a page's default length).
+        size: Size,
+    },
+    /// A page of rows of the terminal's stored history, at a width.
+    History {
+        /// The terminal.
+        terminal: Terminal,
+        /// The width the rows are cut at, and the height that sets the default page length.
+        size: Size,
+        /// Which rows, and at most how many.
+        fetch: HistoryFetch,
+    },
+    /// The text between two places of the terminal's stored history, at a width.
+    HistoryCopy {
+        /// The terminal.
+        terminal: Terminal,
+        /// The width the places were counted at.
+        cols: u16,
+        /// From where to where.
+        range: HistoryRange,
+    },
+    /// Search the terminal's stored history, newest match first.
+    HistorySearch {
+        /// The terminal.
+        terminal: Terminal,
+        /// What to look for and where to go on from.
+        search: HistorySearch,
+    },
 }
 
 /// The default of [`Command::Send::submit`].
@@ -411,6 +468,11 @@ impl Command {
             Command::MachineAdd { .. } | Command::MachineConnect { .. } => {
                 Some(MACHINE_DIAL_TIMEOUT)
             }
+            // The backend may read its files, and a search window can be long.
+            Command::HistoryInfo { .. }
+            | Command::History { .. }
+            | Command::HistoryCopy { .. }
+            | Command::HistorySearch { .. } => Some(HISTORY_TIMEOUT),
             // A write of the file's content asks first when it must not replace, and then writes: each call gets
             // this wait, so the command may take twice as long in the worst case.
             Command::Put { .. } | Command::FileEdit { .. } | Command::FileWrite { .. } => {
@@ -448,6 +510,10 @@ impl Command {
             Command::Put { .. } => CommandName::Put,
             Command::FileEdit { .. } => CommandName::FileEdit,
             Command::FileWrite { .. } => CommandName::FileWrite,
+            Command::HistoryInfo { .. } => CommandName::HistoryInfo,
+            Command::History { .. } => CommandName::History,
+            Command::HistoryCopy { .. } => CommandName::HistoryCopy,
+            Command::HistorySearch { .. } => CommandName::HistorySearch,
         }
     }
 }
@@ -567,6 +633,14 @@ pub enum Reply {
     FileEdit(FileSaved),
     /// A file was written: where it is and how large it is.
     FileWrite(FileSaved),
+    /// The counts of the stored history at a width.
+    HistoryInfo(HistoryMetrics),
+    /// A page of rows of the stored history.
+    History(HistoryPage),
+    /// The text of a selection of the stored history.
+    HistoryCopy(HistoryCopied),
+    /// The matches of a search of the stored history, and where to go on from.
+    HistorySearch(HistorySearchPage),
 }
 
 impl Reply {
@@ -598,6 +672,10 @@ impl Reply {
             Reply::Put(_) => CommandName::Put,
             Reply::FileEdit(_) => CommandName::FileEdit,
             Reply::FileWrite(_) => CommandName::FileWrite,
+            Reply::HistoryInfo(_) => CommandName::HistoryInfo,
+            Reply::History(_) => CommandName::History,
+            Reply::HistoryCopy(_) => CommandName::HistoryCopy,
+            Reply::HistorySearch(_) => CommandName::HistorySearch,
         }
     }
 }

@@ -143,6 +143,12 @@ impl Terminals for RexLive {
                 | CommandName::FileEdit
                 // Rex has no call that writes a file either (D42).
                 | CommandName::FileWrite
+                // Rex gives its whole scrollback through `read --all`; the paged, searchable history is
+                // dogr-backend's own (D58).
+                | CommandName::HistoryInfo
+                | CommandName::History
+                | CommandName::HistoryCopy
+                | CommandName::HistorySearch
         )
     }
 

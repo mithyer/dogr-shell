@@ -15,15 +15,16 @@ use std::time::Duration;
 
 use common::{FakeCore, connect, std_hello};
 use dogr_shell::commands::{
-    Command, CommandName, ExecJob, FileSaved, Key, LayoutAction, MachineAdd, ReadKind, ReadScope,
-    Reply, Terminals, WaitReason, WaitSpec,
+    Command, CommandName, ExecJob, FileSaved, HistoryCopied, Key, LayoutAction, MachineAdd,
+    ReadKind, ReadScope, Reply, Terminals, WaitReason, WaitSpec,
 };
 use dogr_shell::herdr::HerdrLive;
 use dogr_shell::herdr::frame::{self, kind};
 use dogr_shell::live::{Route, StartOptions, Terminal};
 use dogr_shell::{
-    ActionRequired, ActivityState, CallOptions, ConnectionId, ErrorKind, MachineId, PaneId,
-    ScopedMachineId,
+    ActionRequired, ActivityState, CallOptions, ConnectionId, ErrorKind, HistoryAnchor,
+    HistoryFetch, HistoryRange, HistorySearch, HistoryState, HistoryTarget, MachineId, PaneId,
+    ScopedMachineId, Size,
 };
 use dogr_shell::{EditFile, LinkState, Origin, ReadFile, TextEdit, WriteFile};
 use serde_json::{Value, json};
@@ -88,6 +89,30 @@ fn hello(without: &[&str]) -> Value {
         methods.push(json!(extra));
     }
     methods.retain(|m| !without.contains(&m.as_str().unwrap()));
+    hello
+}
+
+/// The hello result of a dogr-backend: a core that also lists the paged history calls and announces the features
+/// that go with them, minus the methods and features in `without`.
+///
+/// * `without` - methods and features the backend does not announce.
+fn dogr_hello(without: &[&str]) -> Value {
+    let mut hello = hello(&[]);
+    let methods = hello["methods"].as_array_mut().unwrap();
+    for extra in [
+        "terminal.history.metrics",
+        "terminal.history.fetch",
+        "terminal.history.copy",
+        "terminal.history.search",
+    ] {
+        methods.push(json!(extra));
+    }
+    methods.retain(|m| !without.contains(&m.as_str().unwrap()));
+    let features = hello["features"].as_array_mut().unwrap();
+    for extra in ["paged_history", "disk_search"] {
+        features.push(json!(extra));
+    }
+    features.retain(|f| !without.contains(&f.as_str().unwrap()));
     hello
 }
 
@@ -215,6 +240,14 @@ fn serve(core: &mut FakeCore, hello: Value, calls: &Mutex<Vec<(String, Value)>>)
                 "path": format!("/tmp/dogr/{}", params["name"].as_str().unwrap_or("")),
                 "bytes": 0,
             }),
+            // The four history calls answer with the smallest result each one can have.
+            "terminal.history.metrics" => json!({"alt_screen": false, "base_seq": 3,
+                "live_start_seq": 41, "state": "ok", "total_visual_rows": 120}),
+            "terminal.history.fetch" => json!({"rows": [], "styles": [], "links": [],
+                "clamped": false, "has_more_before": false, "has_more_after": false,
+                "live_start_seq": 41}),
+            "terminal.history.copy" => json!({"text": "ror\nsecond"}),
+            "terminal.history.search" => json!({"items": [], "done": true, "scanned_lines": 10}),
             "terminal.send" => json!({"turn": 1, "started": true}),
             "terminal.keys" => json!({"turn": 2}),
             "terminal.interrupt" => json!({"outcome": "stopped", "key": "ctrl+c"}),
@@ -1155,6 +1188,177 @@ fn a_core_without_put_is_unsupported_for_it_alone() {
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unsupported);
     assert!(rig.of("terminal.put").is_empty());
+}
+
+/// The four history commands reach a backend that has the stored history as its own calls, with the grid and the
+/// terminal's own address, and the answers name the command; a backend that lacks the history says `Unsupported` for
+/// them alone, whether it lacks the methods or only the feature that announces them.
+// TEST:commands_herdr[the_history_commands_reach_the_backend_and_are_refused_by_a_core_without_them]
+#[test]
+fn the_history_commands_reach_the_backend_and_are_refused_by_a_core_without_them() {
+    let size = Size { cols: 80, rows: 24 };
+    let (rig, live) = start(dogr_hello(&[]));
+    let t = t1(&live);
+    for name in [
+        CommandName::HistoryInfo,
+        CommandName::History,
+        CommandName::HistoryCopy,
+        CommandName::HistorySearch,
+    ] {
+        assert!(live.supports(name), "{}", name.as_str());
+    }
+    let Reply::HistoryInfo(metrics) = live
+        .execute(
+            &Command::HistoryInfo {
+                terminal: t.clone(),
+                size,
+            },
+            quick(),
+        )
+        .unwrap()
+    else {
+        panic!("not the counts")
+    };
+    assert_eq!(metrics.state, HistoryState::Ok);
+    assert_eq!(metrics.total_visual_rows, Some(120));
+    assert_eq!(
+        rig.of("terminal.history.metrics"),
+        [json!({"terminal": "t1", "cols": 80, "rows": 24})]
+    );
+
+    let Reply::History(page) = live
+        .execute(
+            &Command::History {
+                terminal: t.clone(),
+                size,
+                fetch: HistoryFetch::new(HistoryTarget::newest()),
+            },
+            quick(),
+        )
+        .unwrap()
+    else {
+        panic!("not a page")
+    };
+    assert!(page.rows.is_empty() && !page.has_more_before);
+    let fetched = rig.of("terminal.history.fetch");
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0]["terminal"], "t1");
+    assert_eq!(fetched[0]["cols"], 80);
+    assert!(fetched[0].get("target").is_some());
+
+    // The copy carries the width only; the text comes back in its own wrapper.
+    let range = HistoryRange {
+        start: HistoryAnchor::line(40),
+        start_col: 2,
+        end: HistoryAnchor::line(41),
+        end_col: 9,
+    };
+    assert_eq!(
+        live.execute(
+            &Command::HistoryCopy {
+                terminal: t.clone(),
+                cols: 80,
+                range,
+            },
+            quick(),
+        )
+        .unwrap(),
+        Reply::HistoryCopy(HistoryCopied {
+            text: "ror\nsecond".into()
+        })
+    );
+    assert_eq!(rig.of("terminal.history.copy")[0]["cols"], 80);
+
+    let Reply::HistorySearch(found) = live
+        .execute(
+            &Command::HistorySearch {
+                terminal: t.clone(),
+                search: HistorySearch::new("needle"),
+            },
+            quick(),
+        )
+        .unwrap()
+    else {
+        panic!("not a search page")
+    };
+    assert!(found.done && found.items.is_empty());
+    assert_eq!(
+        rig.of("terminal.history.search"),
+        [json!({"terminal": "t1", "query": "needle"})]
+    );
+    // The fake core ends when the connection does, so the live end goes first.
+    drop(live);
+    drop(rig);
+
+    // Plain herdr-core lists none of it: all four are refused alone, and nothing goes on the wire.
+    // A backend that lists the methods but runs with no stored history (the feature is left out) is refused too, and
+    // so is one that lacks only the search.
+    for (hello, refused) in [
+        (
+            hello(&[]),
+            vec![
+                CommandName::HistoryInfo,
+                CommandName::History,
+                CommandName::HistoryCopy,
+                CommandName::HistorySearch,
+            ],
+        ),
+        (
+            dogr_hello(&["paged_history", "disk_search"]),
+            vec![
+                CommandName::HistoryInfo,
+                CommandName::History,
+                CommandName::HistoryCopy,
+                CommandName::HistorySearch,
+            ],
+        ),
+        (
+            dogr_hello(&["terminal.history.search"]),
+            vec![CommandName::HistorySearch],
+        ),
+    ] {
+        let (rig, live) = start(hello);
+        let t = t1(&live);
+        assert!(live.supports(CommandName::Read));
+        for name in refused {
+            assert!(!live.supports(name), "{}", name.as_str());
+            let command = match name {
+                CommandName::HistoryInfo => Command::HistoryInfo {
+                    terminal: t.clone(),
+                    size,
+                },
+                CommandName::History => Command::History {
+                    terminal: t.clone(),
+                    size,
+                    fetch: HistoryFetch::new(HistoryTarget::newest()),
+                },
+                CommandName::HistoryCopy => Command::HistoryCopy {
+                    terminal: t.clone(),
+                    cols: 80,
+                    range: HistoryRange {
+                        start: HistoryAnchor::line(1),
+                        start_col: 0,
+                        end: HistoryAnchor::line(1),
+                        end_col: 1,
+                    },
+                },
+                _ => Command::HistorySearch {
+                    terminal: t.clone(),
+                    search: HistorySearch::new("x"),
+                },
+            };
+            let error = live.execute(&command, quick()).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Unsupported, "{}", name.as_str());
+        }
+        for method in [
+            "terminal.history.metrics",
+            "terminal.history.fetch",
+            "terminal.history.copy",
+            "terminal.history.search",
+        ] {
+            assert!(rig.of(method).is_empty(), "{method}");
+        }
+    }
 }
 
 /// A text address becomes the core's own address; another backend's address is refused.

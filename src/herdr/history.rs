@@ -4,8 +4,6 @@
 //! by the serde types of [`crate::history`]. A backend that does not list the method answers `Unsupported` before
 //! anything is sent, the same as for the other services.
 
-use std::time::Duration;
-
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -14,14 +12,10 @@ use super::services::with_default;
 use crate::cancel::CallOptions;
 use crate::error::{Error, ErrorKind};
 use crate::history::{
-    HistoryFetch, HistoryMetrics, HistoryPage, HistoryRange, HistorySearch, HistorySearchPage,
-    TerminalHistory, invalid,
+    HISTORY_TIMEOUT, HistoryFetch, HistoryMetrics, HistoryPage, HistoryRange, HistorySearch,
+    HistorySearchPage, TerminalHistory, invalid,
 };
 use crate::model::{Capability, PaneId, Size};
-
-/// How long a history call may take when the caller names no deadline: the backend may read its files, and a
-/// search window can be long.
-const HISTORY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Reads the result of a history call as one of the history types.
 ///

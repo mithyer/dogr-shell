@@ -253,6 +253,11 @@ fn core_errors_map_to_typed_errors() {
             Some(ActionRequired::BackendMissing),
         ),
         (
+            "dgrn_missing",
+            ErrorKind::Unsupported,
+            Some(ActionRequired::BackendMissing),
+        ),
+        (
             "incompatible",
             ErrorKind::Unsupported,
             Some(ActionRequired::Incompatible),

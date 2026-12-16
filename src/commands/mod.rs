@@ -12,6 +12,7 @@ mod check;
 mod command;
 mod exec;
 mod file;
+mod history;
 mod key;
 mod layout;
 mod machine;
@@ -20,8 +21,11 @@ mod wait;
 
 use crate::cancel::CallOptions;
 use crate::error::{Error, ErrorKind};
+use crate::history::{
+    HistoryFetch, HistoryMetrics, HistoryPage, HistoryRange, HistorySearch, HistorySearchPage,
+};
 use crate::live::{DEFAULT_CALL, Live, StartOptions, Terminal};
-use crate::model::{BackendInfo, World};
+use crate::model::{BackendInfo, Size, World};
 use crate::services::{Document, EditFile, FileText, ReadFile, WriteFile};
 use crate::watch::{WatchState, WorldWatch};
 use serde_json::Value;
@@ -31,6 +35,7 @@ pub use command::{
 };
 pub use exec::{ExecJob, ExecOutcome};
 pub use file::FileSaved;
+pub use history::HistoryCopied;
 // The rules that need no backend: the adapters and the `dgrs` tool apply these same functions (see the module).
 pub use check::{
     address_text_is_usable, check_document_value, check_old_texts, check_put_name, check_read_path,
@@ -601,6 +606,105 @@ pub trait Terminals: Live {
         Err(self.unsupported("file puts"))
     }
 
+    /// Counts what a terminal's stored history holds at a width (dogr-backend only, design D58).
+    ///
+    /// # Parameters
+    /// - `terminal`: the terminal.
+    /// - `size`: the width the rows are counted at; the height only sets a page's default length.
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// The counts and what was observed ([`crate::history::HistoryState`]); a width that is still being counted says
+    /// `Building` and is asked again after [`crate::history::BUILDING_RETRY`].
+    ///
+    /// # Errors
+    /// `Protocol` with `ActionRequired::InvalidInput` for a width of 0 (nothing is sent); `NotFound`; `Unsupported`
+    /// for a backend or a terminal without stored history; `Transport`, `Timeout`.
+    // TEST:commands_herdr[the_history_commands_reach_the_backend_and_are_refused_by_a_core_without_them]
+    fn history_info(
+        &self,
+        terminal: &Terminal,
+        size: Size,
+        call: CallOptions,
+    ) -> Result<HistoryMetrics, Error> {
+        let _ = (terminal, size, call);
+        Err(self.unsupported("paged terminal history"))
+    }
+
+    /// Reads a page of rows of a terminal's stored history, cut at a width (dogr-backend only, design D58).
+    ///
+    /// # Parameters
+    /// - `terminal`: the terminal.
+    /// - `size`: the width the rows are cut at, and the height that sets the default page length.
+    /// - `fetch`: which rows, and at most how many.
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// The rows with the styles and links their runs point into, and the places to ask for the rows around them.
+    ///
+    /// # Errors
+    /// As [`Terminals::history_info`]; `Unsupported` also for a row number while the width is still being counted.
+    // TEST:commands_herdr[the_history_commands_reach_the_backend_and_are_refused_by_a_core_without_them]
+    fn history(
+        &self,
+        terminal: &Terminal,
+        size: Size,
+        fetch: &HistoryFetch,
+        call: CallOptions,
+    ) -> Result<HistoryPage, Error> {
+        let _ = (terminal, size, fetch, call);
+        Err(self.unsupported("paged terminal history"))
+    }
+
+    /// Copies the text between two places of a terminal's stored history (dogr-backend only, design D58).
+    ///
+    /// # Parameters
+    /// - `terminal`: the terminal.
+    /// - `cols`: the width the places were counted at.
+    /// - `range`: from where to where.
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// The text, without escape sequences.
+    ///
+    /// # Errors
+    /// As [`Terminals::history_info`].
+    // TEST:commands_herdr[the_history_commands_reach_the_backend_and_are_refused_by_a_core_without_them]
+    fn history_copy(
+        &self,
+        terminal: &Terminal,
+        cols: u16,
+        range: &HistoryRange,
+        call: CallOptions,
+    ) -> Result<String, Error> {
+        let _ = (terminal, cols, range, call);
+        Err(self.unsupported("paged terminal history"))
+    }
+
+    /// Searches a terminal's stored history, newest match first, in a window of lines (dogr-backend only, design D58).
+    ///
+    /// # Parameters
+    /// - `terminal`: the terminal.
+    /// - `search`: the text, the place to go on from and the limits.
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// The matches of one window; `done` is false while older lines are left, and `next_before` is the cursor to ask
+    /// for them with.
+    ///
+    /// # Errors
+    /// As [`Terminals::history_info`]; `Unsupported` also for a backend that keeps no searchable history.
+    // TEST:commands_herdr[the_history_commands_reach_the_backend_and_are_refused_by_a_core_without_them]
+    fn history_search(
+        &self,
+        terminal: &Terminal,
+        search: &HistorySearch,
+        call: CallOptions,
+    ) -> Result<HistorySearchPage, Error> {
+        let _ = (terminal, search, call);
+        Err(self.unsupported("searchable terminal history"))
+    }
+
     /// The error of a command this backend does not have, in one place so every default says it the same way.
     ///
     /// * `what` - what the backend lacks, as a noun phrase.
@@ -718,6 +822,24 @@ pub trait Terminals: Live {
                 // The content is decoded here, before the backend is asked, so damaged base64 reaches no one.
                 let bytes = file::decode_bytes(data_base64)?;
                 Reply::Put(self.put(terminal, name, &bytes, call)?)
+            }
+            Command::HistoryInfo { terminal, size } => {
+                Reply::HistoryInfo(self.history_info(terminal, *size, call)?)
+            }
+            Command::History {
+                terminal,
+                size,
+                fetch,
+            } => Reply::History(self.history(terminal, *size, fetch, call)?),
+            Command::HistoryCopy {
+                terminal,
+                cols,
+                range,
+            } => Reply::HistoryCopy(HistoryCopied {
+                text: self.history_copy(terminal, *cols, range, call)?,
+            }),
+            Command::HistorySearch { terminal, search } => {
+                Reply::HistorySearch(self.history_search(terminal, search, call)?)
             }
         })
     }

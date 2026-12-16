@@ -13,8 +13,14 @@ use crate::commands::{
 };
 use crate::error::Error;
 use crate::error::ErrorKind;
+use crate::history::{
+    HistoryFetch, HistoryMetrics, HistoryPage, HistoryRange, HistorySearch, HistorySearchPage,
+    TerminalHistory,
+};
 use crate::live::Terminal;
-use crate::model::{ActivityState, BackendInfo, MachineId, PaneId, ScopedMachineId};
+use crate::model::{
+    ActivityState, BackendInfo, Capability, MachineId, PaneId, ScopedMachineId, Size,
+};
 use crate::services::{
     AddMachine, Document, Documents, EditFile, FILE_WRITE_TIMEOUT, FileAccess, FileText,
     FileTransfer, MachineAdmin, MachineExec, ReadFile, WriteFile,
@@ -154,8 +160,60 @@ impl Terminals for HerdrLive {
             CommandName::DocGet => "doc.get",
             CommandName::DocSet => "doc.set",
             CommandName::Put => "terminal.put",
+            // The history calls are a capability, not a bare method: a backend that runs with no stored history
+            // lists the methods and leaves the feature out (D58).
+            CommandName::HistoryInfo | CommandName::History | CommandName::HistoryCopy => {
+                return self.info().supports(Capability::PagedHistory);
+            }
+            CommandName::HistorySearch => return self.info().supports(Capability::HistorySearch),
         };
         self.connection().has_method(method)
+    }
+
+    // TEST:commands_herdr[the_history_commands_reach_the_backend_and_are_refused_by_a_core_without_them]
+    fn history_info(
+        &self,
+        terminal: &Terminal,
+        size: Size,
+        call: CallOptions,
+    ) -> Result<HistoryMetrics, Error> {
+        let pane = self.pane(terminal)?;
+        self.connection().history_metrics(pane, size, call)
+    }
+
+    // TEST:commands_herdr[the_history_commands_reach_the_backend_and_are_refused_by_a_core_without_them]
+    fn history(
+        &self,
+        terminal: &Terminal,
+        size: Size,
+        fetch: &HistoryFetch,
+        call: CallOptions,
+    ) -> Result<HistoryPage, Error> {
+        let pane = self.pane(terminal)?;
+        self.connection().history_fetch(pane, size, fetch, call)
+    }
+
+    // TEST:commands_herdr[the_history_commands_reach_the_backend_and_are_refused_by_a_core_without_them]
+    fn history_copy(
+        &self,
+        terminal: &Terminal,
+        cols: u16,
+        range: &HistoryRange,
+        call: CallOptions,
+    ) -> Result<String, Error> {
+        let pane = self.pane(terminal)?;
+        self.connection().history_copy(pane, cols, range, call)
+    }
+
+    // TEST:commands_herdr[the_history_commands_reach_the_backend_and_are_refused_by_a_core_without_them]
+    fn history_search(
+        &self,
+        terminal: &Terminal,
+        search: &HistorySearch,
+        call: CallOptions,
+    ) -> Result<HistorySearchPage, Error> {
+        let pane = self.pane(terminal)?;
+        self.connection().history_search(pane, search, call)
     }
 
     // TEST:commands_herdr[machines_files_and_documents_are_read]

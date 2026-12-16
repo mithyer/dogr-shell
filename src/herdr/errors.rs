@@ -57,7 +57,8 @@ fn classify(code: Option<i64>, kind: Option<&str>) -> (ErrorKind, Option<ActionR
         Some("edit_failed") => (ErrorKind::Conflict, None),
         Some("name_taken") => (ErrorKind::Conflict, Some(A::NameTaken)),
         Some("already_added") => (ErrorKind::Conflict, Some(A::AlreadyAdded)),
-        Some("hc_missing") => (ErrorKind::Unsupported, Some(A::BackendMissing)),
+        // `dgrn_missing` (dogr-backend): the program is not installed on the machine that was added.
+        Some("hc_missing" | "dgrn_missing") => (ErrorKind::Unsupported, Some(A::BackendMissing)),
         Some("incompatible" | "unsupported_generation") => {
             (ErrorKind::Unsupported, Some(A::Incompatible))
         }
