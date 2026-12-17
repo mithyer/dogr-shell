@@ -1218,6 +1218,15 @@ impl Connection {
                 scope: CapabilityScope::Connection,
             });
         }
+        // The report of the folder questions rides on `server.status`, which every real core lists, so the feature is
+        // what tells a core that watches the questions (a dogr-backend run from its app on a Mac) from one that does not.
+        // TEST:access_wire[a_core_that_does_not_announce_the_report_is_not_asked]
+        if self.has_method("server.status") && self.has_feature("folder_access") {
+            capabilities.push(ScopedCapability {
+                capability: Capability::FolderAccess,
+                scope: CapabilityScope::Connection,
+            });
+        }
         BackendInfo {
             kind: self.kind(),
             version: hello

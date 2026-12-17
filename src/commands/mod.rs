@@ -19,6 +19,7 @@ mod machine;
 mod read;
 mod wait;
 
+use crate::access::FolderAccess;
 use crate::cancel::CallOptions;
 use crate::error::{Error, ErrorKind};
 use crate::history::{
@@ -703,6 +704,30 @@ pub trait Terminals: Live {
     ) -> Result<HistorySearchPage, Error> {
         let _ = (terminal, search, call);
         Err(self.unsupported("searchable terminal history"))
+    }
+
+    /// Reads what the backend says about the questions its operating system asks before it may open a protected
+    /// folder (a dogr-backend that runs from its app on a Mac, design D59).
+    ///
+    /// This is not a terminal command and has no [`Command`] form: a program that watches a backend (the desktop)
+    /// asks it from time to time, and a script has no use for it. [`Terminals::info`] tells beforehand whether the
+    /// backend can answer ([`crate::Capability::FolderAccess`]), so a caller that polls skips the backends that never
+    /// will.
+    ///
+    /// # Parameters
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// `Some` with the questions on the screen now and whether Full Disk Access is on; `None` when the backend leaves
+    /// the report out at this moment.
+    ///
+    /// # Errors
+    /// `Unsupported` without the capability (nothing is sent); a protocol error for an answer that does not fit;
+    /// `Cancelled`, `Timeout`, `Transport` and `Closed` as for every call.
+    // TEST:access_wire[a_core_that_reports_the_questions_is_asked_and_the_answer_is_read, a_core_that_does_not_announce_the_report_is_not_asked]
+    fn folder_access(&self, call: CallOptions) -> Result<Option<FolderAccess>, Error> {
+        let _ = call;
+        Err(self.unsupported("report of the folder questions"))
     }
 
     /// The error of a command this backend does not have, in one place so every default says it the same way.

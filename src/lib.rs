@@ -14,6 +14,8 @@
 
 #![forbid(unsafe_code)]
 
+// The questions the operating system asks on behalf of a backend (design D59).
+pub mod access;
 pub mod attachment;
 pub mod backend;
 // Base64 for the herdr-core wire and for the bytes a command carries in JSON; a build without any adapter has no caller.
@@ -49,6 +51,7 @@ pub mod transport;
 #[cfg(any(feature = "herdr", feature = "rex"))]
 pub mod watch;
 
+pub use access::{FolderAccess, FolderQuestion, ProtectedFolder};
 pub use attachment::{Attachment, AttachmentControl, AttachmentHandle, ItemSource};
 pub use backend::Backend;
 pub use cancel::{CallOptions, CancelToken};

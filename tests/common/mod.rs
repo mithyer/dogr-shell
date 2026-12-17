@@ -50,6 +50,21 @@ pub fn dogr_hello() -> Value {
     hello
 }
 
+/// A hello result like the one a dogr-backend sends when it runs from its app on a Mac: the dogr-backend hello plus
+/// `server.status` and the feature `folder_access` that announces the report of the folder questions (design D59).
+pub fn dogr_mac_hello() -> Value {
+    let mut hello = dogr_hello();
+    hello["methods"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("server.status"));
+    hello["features"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("folder_access"));
+    hello
+}
+
 /// The hello reply line a core writes in plain mode.
 pub fn hello_line(result: Value) -> Vec<u8> {
     format!("{}\n", json!({"jsonrpc": "2.0", "id": 0, "result": result})).into_bytes()

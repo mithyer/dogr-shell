@@ -86,6 +86,9 @@ pub enum Capability {
     /// Search a terminal's whole history in windows of lines ([`crate::TerminalHistory::history_search`]). Only
     /// dogr-backend has it.
     HistorySearch,
+    /// Report the questions the operating system asks before the backend may open a protected folder
+    /// ([`crate::Terminals::folder_access`]). Only a dogr-backend that runs from the Dogr Backend app on a Mac has it.
+    FolderAccess,
 }
 
 /// Where a capability was confirmed: the whole connection, one machine, or one attachment.

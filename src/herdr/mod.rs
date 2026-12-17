@@ -4,6 +4,7 @@
 //!
 //! DOGR: derived from herdr-app `src/hc.rs` at 2d1464e (Apache-2.0); see NOTICE.
 
+mod access;
 mod attachment;
 pub mod channel;
 pub mod connection;

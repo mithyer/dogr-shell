@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::access::FolderAccess;
 use crate::cancel::CallOptions;
 use crate::commands::{
     CommandName, ExecJob, ExecOutcome, FileSaved, Key, MachineAdd, MachineEntry, ReadKind,
@@ -214,6 +215,11 @@ impl Terminals for HerdrLive {
     ) -> Result<HistorySearchPage, Error> {
         let pane = self.pane(terminal)?;
         self.connection().history_search(pane, search, call)
+    }
+
+    // TEST:access_wire[a_core_that_reports_the_questions_is_asked_and_the_answer_is_read, a_core_that_does_not_announce_the_report_is_not_asked]
+    fn folder_access(&self, call: CallOptions) -> Result<Option<FolderAccess>, Error> {
+        self.connection().folder_access(call)
     }
 
     // TEST:commands_herdr[machines_files_and_documents_are_read]

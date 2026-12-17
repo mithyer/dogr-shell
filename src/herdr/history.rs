@@ -25,7 +25,8 @@ use crate::model::{Capability, PaneId, Size};
 /// * `method` - the method that was called.
 /// * `reply` - the reply's result.
 // TEST:history_wire[a_reply_that_does_not_fit_is_a_protocol_error_without_its_text]
-fn read<T: DeserializeOwned>(method: &str, reply: Value) -> Result<T, Error> {
+// TEST:access_wire[an_answer_that_does_not_fit_is_a_protocol_error_without_its_text]
+pub(super) fn read<T: DeserializeOwned>(method: &str, reply: Value) -> Result<T, Error> {
     serde_json::from_value(reply).map_err(|e| {
         let text = e.to_string();
         let detail = if text.starts_with("missing field") {
