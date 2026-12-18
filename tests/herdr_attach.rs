@@ -645,3 +645,177 @@ fn a_refused_attach_is_an_error() {
     conn.close();
     core.join().unwrap();
 }
+
+/// A core with `size_control` drives size leadership via `SIZE_CONTROL` frames and keeps non-leaders from stealing.
+// TEST:herdr_attach[size_control_tracks_leadership_and_avoids_passive_steal]
+#[test]
+fn size_control_tracks_leadership_and_avoids_passive_steal() {
+    let (params_tx, params_rx) = mpsc::channel();
+    let (frames_tx, frames) = mpsc::channel();
+    let mut hello = std_hello();
+    hello["features"] = json!(["size_control", "resize_notifications"]);
+    let (conn, core) = connect(move |core| {
+        core.handshake_with(hello);
+        while let Some(frame) = core.next_frame() {
+            if frame.channel == 0 && frame.kind == kind::DATA {
+                let message: Value = serde_json::from_slice(&frame.payload).unwrap();
+                let id = message["id"].as_u64().unwrap();
+                let params = message["params"].clone();
+                let observe = params["observe"] == true;
+                params_tx.send(params).unwrap();
+                if observe {
+                    core.reply(
+                        id,
+                        json!({"channel": 4, "terminal": {"id": "t1"}, "resize_notifications": true}),
+                    );
+                } else {
+                    core.reply(
+                        id,
+                        json!({"channel": 3, "terminal": {"id": "t1"}, "size_control": true}),
+                    );
+                    core.send(3, kind::SIZE_CONTROL, &[80, 0, 24, 0, 0]);
+                    core.send(3, kind::DATA, b"ok");
+                }
+            } else if frames_tx.send(frame).is_err() {
+                break;
+            }
+        }
+    });
+
+    let options = AttachOptions {
+        extra_credit: 0,
+        ack: AckMode::Explicit,
+        ..AttachOptions::default()
+    };
+    let mut attachment = attach(&conn, &options);
+    let attach_params = params_rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(attach_params["size_control"], json!(true));
+    assert_eq!(
+        attachment.recv_timeout(WAIT),
+        Ok(StreamItem::Resize {
+            cols: 80,
+            rows: 24,
+            cell_px: None,
+        })
+    );
+    assert_eq!(
+        attachment.recv_timeout(WAIT),
+        Ok(StreamItem::Output(b"ok".to_vec()))
+    );
+
+    let handle = attachment.handle().clone();
+    assert_eq!(
+        handle.claim_size(SizeClaim::Request),
+        Ok(OwnershipOutcome::Unsupported)
+    );
+    assert_eq!(handle.resize(120, 40), Ok(ResizeOutcome::NotOwner));
+    let facts_frame = next(&frames);
+    assert_eq!((facts_frame.channel, facts_frame.kind), (3, kind::FACTS));
+    let facts: Value = serde_json::from_slice(&facts_frame.payload).unwrap();
+    assert_eq!(facts, json!({"size": {"cols": 120, "rows": 40}}));
+
+    assert_eq!(
+        handle.claim_size(SizeClaim::Take),
+        Ok(OwnershipOutcome::Accepted)
+    );
+    let focus_frame = next(&frames);
+    assert_eq!(
+        (focus_frame.channel, focus_frame.kind, focus_frame.payload),
+        (3, kind::FOCUS, vec![1])
+    );
+    assert_eq!(
+        handle.claim_size(SizeClaim::Request),
+        Ok(OwnershipOutcome::Accepted)
+    );
+    assert_eq!(handle.resize(120, 40), Ok(ResizeOutcome::Accepted));
+    let resize_frame = next(&frames);
+    assert_eq!(
+        (
+            resize_frame.channel,
+            resize_frame.kind,
+            resize_frame.payload
+        ),
+        (3, kind::RESIZE, vec![120, 0, 40, 0])
+    );
+
+    let obs_options = AttachOptions {
+        extra_credit: 0,
+        ack: AckMode::Explicit,
+        ..observer()
+    };
+    let obs = attach(&conn, &obs_options);
+    let obs_params = params_rx.recv_timeout(WAIT).unwrap();
+    assert!(obs_params.get("size_control").is_none());
+    assert_eq!(obs_params["resize_notifications"], json!(true));
+    assert_eq!(
+        obs.handle().claim_size(SizeClaim::Take),
+        Ok(OwnershipOutcome::Unsupported)
+    );
+
+    drop(attachment);
+    drop(obs);
+    conn.close();
+    core.join().unwrap();
+}
+
+/// Same-geometry `SIZE_CONTROL` handoffs update leadership without emitting redundant `Resize` items.
+// TEST:herdr_attach[size_control_updates_leadership_without_duplicate_resize]
+#[test]
+fn size_control_updates_leadership_without_duplicate_resize() {
+    let (frames_tx, frames) = mpsc::channel();
+    let (step_tx, step_rx) = mpsc::channel();
+    let mut hello = std_hello();
+    hello["features"] = json!(["size_control"]);
+    let (conn, core) = connect(move |core| {
+        core.handshake_with(hello);
+        let (id, _, _) = core.request();
+        core.reply(
+            id,
+            json!({"channel": 3, "terminal": {"id": "t1"}, "size_control": true}),
+        );
+        // Same size as attach (`100x30`), initially leading; wait before demoting to avoid racing the reader thread.
+        core.send(3, kind::SIZE_CONTROL, &[100, 0, 30, 0, 1]);
+        core.send(3, kind::DATA, b"a");
+        step_rx.recv_timeout(WAIT).unwrap();
+        core.send(3, kind::SIZE_CONTROL, &[100, 0, 30, 0, 0]);
+        core.send(3, kind::DATA, b"b");
+        while let Some(frame) = core.next_frame() {
+            if frames_tx.send(frame).is_err() {
+                break;
+            }
+        }
+    });
+
+    let options = AttachOptions {
+        extra_credit: 0,
+        ack: AckMode::Explicit,
+        ..AttachOptions::default()
+    };
+    let mut attachment = attach(&conn, &options);
+    assert_eq!(
+        attachment.recv_timeout(WAIT),
+        Ok(StreamItem::Output(b"a".to_vec()))
+    );
+    let handle = attachment.handle().clone();
+    assert_eq!(
+        handle.claim_size(SizeClaim::Request),
+        Ok(OwnershipOutcome::Accepted)
+    );
+    step_tx.send(()).unwrap();
+
+    assert_eq!(
+        attachment.recv_timeout(WAIT),
+        Ok(StreamItem::Output(b"b".to_vec()))
+    );
+    assert_eq!(
+        handle.claim_size(SizeClaim::Request),
+        Ok(OwnershipOutcome::Unsupported)
+    );
+    assert_eq!(handle.resize(100, 30), Ok(ResizeOutcome::NotOwner));
+    let facts_frame = next(&frames);
+    assert_eq!((facts_frame.channel, facts_frame.kind), (3, kind::FACTS));
+
+    drop(attachment);
+    conn.close();
+    core.join().unwrap();
+}

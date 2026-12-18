@@ -25,7 +25,7 @@ use crate::error::{ActionRequired, Error, ErrorKind};
 use crate::model::{Capability, PaneId, Size};
 use crate::stream::{
     AttachMode, AttachOptions, AutomaticOutcome, DisplayFacts, EndReason, Input, InputError,
-    ResizeOutcome, StreamItem, Ticket,
+    OwnershipOutcome, ResizeOutcome, SizeClaim, StreamItem, Ticket,
 };
 
 /// The text a terminal puts before pasted text when the program asked for bracketed paste.
@@ -77,9 +77,11 @@ impl Connection {
             ));
         }
         let observe = options.mode == AttachMode::Observe;
-        // Only an observer gets resize notices; a controller learns its size from the terminal record.
+        // Only an observer gets resize notices; a controller learns its size from the terminal record (or
+        // `SIZE_CONTROL` when the backend announces `size_control`).
         let want_resizes = observe && self.has_feature("resize_notifications");
-        let params = json!({
+        let want_size_control = !observe && self.has_feature("size_control");
+        let mut params = json!({
             "terminal": pane.0.native,
             "observe": observe,
             "resize_notifications": want_resizes,
@@ -88,7 +90,10 @@ impl Connection {
             "rows": size.rows,
             "display": display_json(&options.display),
         });
-        let channel = self.open_channel(
+        if want_size_control {
+            params["size_control"] = json!(true);
+        }
+        let channel = self.open_channel_with(
             "terminal.attach",
             params,
             call,
@@ -96,10 +101,15 @@ impl Connection {
                 extra_credit: options.extra_credit,
                 ack: options.ack,
             },
+            want_size_control.then_some((size.cols, size.rows)),
         )?;
         // A feature is only in force when the core listed it in its hello AND confirmed it in this reply.
         let confirmed =
             |name: &str| channel.reply().get(name).and_then(Value::as_bool) == Some(true);
+        let size_control = want_size_control && confirmed("size_control");
+        if want_size_control && !size_control {
+            channel.handle().configure_size_control(false, 0, 0);
+        }
         let automatic =
             !observe && self.has_feature("automatic_input") && confirmed("automatic_input");
         let mut capabilities = Vec::new();
@@ -113,6 +123,7 @@ impl Connection {
         let control = HerdrControl {
             handle: handle.clone(),
             automatic,
+            size_control,
             queue_limit: self.limits().writer_queue_bytes,
             next_ticket: AtomicU64::new(1),
         };
@@ -268,6 +279,8 @@ struct HerdrControl {
     handle: ChannelHandle,
     /// Whether the core confirmed `automatic_input` for this attachment.
     automatic: bool,
+    /// Whether the core confirmed `size_control` (`dogr-backend`) for this attachment.
+    size_control: bool,
     /// The most bytes the writer queue holds; a bigger input can never be queued whole.
     queue_limit: usize,
     /// The number of the next ticket.
@@ -335,7 +348,15 @@ impl AttachmentControl for HerdrControl {
         Ok(AutomaticOutcome::Queued)
     }
 
+    // TEST:herdr_attach[size_control_tracks_leadership_and_avoids_passive_steal]
     fn resize(&self, cols: u16, rows: u16) -> Result<ResizeOutcome, InputError> {
+        if self.size_control && !self.handle.leads() {
+            // While another viewer leads under `size_control`, record our preferred grid without stealing size.
+            self.handle
+                .facts(&json!({ "size": { "cols": cols, "rows": rows } }))
+                .map_err(|error| self.input_error(error))?;
+            return Ok(ResizeOutcome::NotOwner);
+        }
         // The core decides whether this viewer is the one that sets the size; it does not answer, so the outcome
         // is "asked". The size that took effect arrives with the terminal record.
         self.handle
@@ -347,7 +368,35 @@ impl AttachmentControl for HerdrControl {
     fn set_focus(&self, focused: bool) -> Result<(), InputError> {
         self.handle
             .focus(focused)
-            .map_err(|error| self.input_error(error))
+            .map_err(|error| self.input_error(error))?;
+        if focused && self.size_control {
+            self.handle.set_leads(true);
+        }
+        Ok(())
+    }
+
+    // TEST:herdr_attach[there_is_no_size_owner_to_claim, size_control_tracks_leadership_and_avoids_passive_steal]
+    fn claim_size(&self, claim: SizeClaim) -> Result<OwnershipOutcome, InputError> {
+        if !self.size_control {
+            return Ok(OwnershipOutcome::Unsupported);
+        }
+        match claim {
+            SizeClaim::Take => {
+                self.handle
+                    .focus(true)
+                    .map_err(|error| self.input_error(error))?;
+                // Optimistically mark ourselves leader so an immediately queued `resize` goes as `RESIZE`, not `FACTS`.
+                self.handle.set_leads(true);
+                Ok(OwnershipOutcome::Accepted)
+            }
+            SizeClaim::Request => {
+                if self.handle.leads() {
+                    Ok(OwnershipOutcome::Accepted)
+                } else {
+                    Ok(OwnershipOutcome::Unsupported)
+                }
+            }
+        }
     }
 
     fn set_display_facts(&self, facts: &DisplayFacts) -> Result<(), InputError> {

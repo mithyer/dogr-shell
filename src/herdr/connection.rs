@@ -114,8 +114,8 @@ struct Pending {
     tx: Sender<Reply>,
     /// The method, for messages.
     method: String,
-    /// Set when the call opens a channel: how to open it.
-    open: Option<ChannelConfig>,
+    /// Set when the call opens a channel: how to open it, plus the attached grid when `size_control` is requested.
+    open: Option<(ChannelConfig, Option<(u16, u16)>)>,
     /// The caller stopped waiting. A channel the reply opens is closed again at once.
     abandoned: bool,
 }
@@ -368,7 +368,7 @@ impl Shared {
             let result = message.get("result").cloned().unwrap_or(Value::Null);
             match call.open {
                 None => Reply::Result(result),
-                Some(config) => {
+                Some((config, size_control)) => {
                     let number = result
                         .get("channel")
                         .and_then(Value::as_u64)
@@ -388,6 +388,12 @@ impl Shared {
                         ),
                         Some(number) => {
                             let (core, sink) = ChannelCore::new(number, config);
+                            // Enable `size_control` before inserting `sink` so immediate `SIZE_CONTROL` frames see it.
+                            if let Some((cols, rows)) = size_control
+                                && result.get("size_control").and_then(Value::as_bool) == Some(true)
+                            {
+                                sink.flow.configure_size_control(true, cols, rows);
+                            }
                             state.channels.insert(number, sink);
                             Reply::Opened(result, core)
                         }
@@ -400,6 +406,21 @@ impl Shared {
         if let Err(mpsc::SendError(Reply::Opened(_, core))) = call.tx.send(reply) {
             state.channels.remove(&core.id);
             self.send_close(core.id);
+        }
+    }
+
+    /// Queues one resize notification onto a stream channel within `MAX_PENDING_RESIZES`.
+    ///
+    /// # Parameters
+    /// - `sink`: the channel sink.
+    /// - `cols`: grid width in cells.
+    /// - `rows`: grid height in cells.
+    fn queue_resize(sink: &Sink, cols: u16, rows: u16) -> Delivery {
+        if sink.flow.resizes.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING_RESIZES {
+            Delivery::OverLimit
+        } else {
+            let _ = sink.tx.send(ChannelItem::Resize { cols, rows });
+            Delivery::Done
         }
     }
 
@@ -436,12 +457,28 @@ impl Shared {
                     Delivery::Ended(reason)
                 }
                 kind::RESIZE if frame.payload.len() == 4 => {
-                    if sink.flow.resizes.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING_RESIZES {
-                        Delivery::OverLimit
-                    } else {
+                    let cols = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
+                    let rows = u16::from_le_bytes([frame.payload[2], frame.payload[3]]);
+                    Self::queue_resize(sink, cols, rows)
+                }
+                kind::SIZE_CONTROL if frame.payload.len() >= 5 => {
+                    if sink.flow.size_control.load(Ordering::SeqCst) {
                         let cols = u16::from_le_bytes([frame.payload[0], frame.payload[1]]);
                         let rows = u16::from_le_bytes([frame.payload[2], frame.payload[3]]);
-                        let _ = sink.tx.send(ChannelItem::Resize { cols, rows });
+                        let leads = (frame.payload[4] & 1) != 0;
+                        sink.flow.leads.store(leads, Ordering::SeqCst);
+                        let packed = if cols > 0 && rows > 0 {
+                            (u32::from(cols) << 16) | u32::from(rows)
+                        } else {
+                            0
+                        };
+                        let prev = sink.flow.last_size.swap(packed, Ordering::SeqCst);
+                        if packed != 0 && prev != packed {
+                            Self::queue_resize(sink, cols, rows)
+                        } else {
+                            Delivery::Done
+                        }
+                    } else {
                         Delivery::Done
                     }
                 }
@@ -982,7 +1019,29 @@ impl Connection {
         options: CallOptions,
         config: ChannelConfig,
     ) -> Result<Channel, Error> {
-        match self.request(method, params, &options, Some(config))? {
+        self.open_channel_with(method, params, options, config, None)
+    }
+
+    /// Calls a method that opens a stream channel, optionally tracking `SIZE_CONTROL` on it before frames arrive.
+    ///
+    /// # Parameters
+    /// - `method`: the JSON-RPC method.
+    /// - `params`: its parameters.
+    /// - `options`: as for [`Connection::call`].
+    /// - `config`: the extra credit and the acknowledgement mode of the new channel.
+    /// - `size_control`: the initial grid requested when `size_control` is negotiated.
+    ///
+    /// # Returns
+    /// The opened [`Channel`].
+    pub(super) fn open_channel_with(
+        &self,
+        method: &str,
+        params: Value,
+        options: CallOptions,
+        config: ChannelConfig,
+        size_control: Option<(u16, u16)>,
+    ) -> Result<Channel, Error> {
+        match self.request(method, params, &options, Some((config, size_control)))? {
             Reply::Opened(result, core) => {
                 let channel = Channel::new(core, self.clone(), result);
                 if config.extra_credit > 0 {
@@ -1012,7 +1071,7 @@ impl Connection {
         method: &str,
         params: Value,
         options: &CallOptions,
-        open: Option<ChannelConfig>,
+        open: Option<(ChannelConfig, Option<(u16, u16)>)>,
     ) -> Result<Reply, Error> {
         let shared = self.shared();
         if options.cancelled() {

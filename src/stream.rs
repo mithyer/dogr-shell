@@ -241,7 +241,8 @@ pub enum ResizeOutcome {
 }
 
 /// How a client asks to drive a terminal's size (design section 6.4). Only a backend with an explicit owner of the
-/// size has it: Rex has one per block, herdr-core follows the last active viewer and has none to claim.
+/// size has it: Rex has one per block, `dogr-backend` negotiates `size_control`, and `herdr-core` follows the last
+/// active viewer and has none to claim.
 // TEST:rex_data[a_size_claim_is_an_ordered_call, an_observer_cannot_claim_the_size]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SizeClaim {

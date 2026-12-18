@@ -27,6 +27,8 @@ pub mod kind {
     pub const FACTS: u8 = 5;
     /// Terminal-generated reply bytes (not human activity).
     pub const AUTOMATIC_INPUT: u8 = 6;
+    /// `u16` LE columns, `u16` LE rows, flags (`bit 0`: this viewer leads).
+    pub const SIZE_CONTROL: u8 = 7;
 }
 
 /// One frame.

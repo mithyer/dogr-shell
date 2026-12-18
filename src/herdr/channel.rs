@@ -6,7 +6,7 @@
 //! acknowledged can never legitimately exceed the credit the viewer granted. A stream that goes past its budget is
 //! ended with `LimitExceeded`; no queue drops terminal bytes silently.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -92,6 +92,12 @@ pub(crate) struct Flow {
     pub(crate) resizes: AtomicUsize,
     /// Set once the channel was detached on purpose or ended.
     pub(crate) detached: AtomicBool,
+    /// Whether `SIZE_CONTROL` frames drive size ownership on this channel (`dogr-backend`).
+    pub(crate) size_control: AtomicBool,
+    /// Whether the core last reported this viewer as the size leader (`SIZE_CONTROL` bit 0).
+    pub(crate) leads: AtomicBool,
+    /// Packed `(cols << 16) | rows` of the last size observed or attached with (`0` while unset).
+    pub(crate) last_size: AtomicU32,
     /// Why the channel ended, set together with `detached` by whoever ended it first. A sender that finds the
     /// channel gone reads it to say why.
     pub(crate) end: Mutex<Option<ChannelEnd>>,
@@ -118,6 +124,23 @@ impl Flow {
         // After the reason, so a sender that sees the flag finds the reason too.
         self.detached.store(true, Ordering::SeqCst);
         first
+    }
+
+    /// Configures `SIZE_CONTROL` tracking on this channel before frames arrive on it.
+    ///
+    /// # Parameters
+    /// - `enabled`: whether `SIZE_CONTROL` frames drive size leadership.
+    /// - `cols`: the initial grid width sent at attach (`0` when unsized).
+    /// - `rows`: the initial grid height sent at attach (`0` when unsized).
+    pub(crate) fn configure_size_control(&self, enabled: bool, cols: u16, rows: u16) {
+        self.size_control.store(enabled, Ordering::SeqCst);
+        self.leads.store(enabled, Ordering::SeqCst);
+        let packed = if enabled && cols > 0 && rows > 0 {
+            (u32::from(cols) << 16) | u32::from(rows)
+        } else {
+            0
+        };
+        self.last_size.store(packed, Ordering::SeqCst);
     }
 }
 
@@ -157,6 +180,9 @@ impl ChannelCore {
             budget: config.budget(),
             resizes: AtomicUsize::new(0),
             detached: AtomicBool::new(false),
+            size_control: AtomicBool::new(false),
+            leads: AtomicBool::new(false),
+            last_size: AtomicU32::new(0),
             end: Mutex::new(None),
         });
         (
@@ -347,6 +373,26 @@ impl ChannelHandle {
         if let Ok(frame) = frame::encode(self.id, kind::CLOSE, &[], 0) {
             self.conn.shared().send_control(frame);
         }
+    }
+
+    /// Configures `SIZE_CONTROL` tracking on this channel (initially claiming leadership until a frame says otherwise).
+    ///
+    /// # Parameters
+    /// - `enabled`: whether `SIZE_CONTROL` frames drive size leadership.
+    /// - `cols`: the grid width sent at attach (`0` when unsized).
+    /// - `rows`: the grid height sent at attach (`0` when unsized).
+    pub(crate) fn configure_size_control(&self, enabled: bool, cols: u16, rows: u16) {
+        self.flow.configure_size_control(enabled, cols, rows);
+    }
+
+    /// Whether the core last marked this attachment as the size leader.
+    pub(crate) fn leads(&self) -> bool {
+        self.flow.leads.load(Ordering::SeqCst)
+    }
+
+    /// Updates the local size-leadership state (for example right after sending `FOCUS(1)`).
+    pub(crate) fn set_leads(&self, leads: bool) {
+        self.flow.leads.store(leads, Ordering::SeqCst);
     }
 }
 

@@ -51,7 +51,7 @@ pub trait AttachmentControl: Send + Sync {
     fn resize(&self, cols: u16, rows: u16) -> Result<ResizeOutcome, InputError>;
     /// Tells the backend whether the client's view has focus.
     fn set_focus(&self, focused: bool) -> Result<(), InputError>;
-    /// Asks to own the terminal's size. A backend without an owner of the size keeps the default, which says so.
+    /// Asks to own the terminal's size. Backends without an explicit size owner keep the default, which says so.
     ///
     /// * `claim` - whether to take the size at once or wait in line for it.
     fn claim_size(&self, claim: SizeClaim) -> Result<OwnershipOutcome, InputError> {
@@ -214,8 +214,9 @@ impl AttachmentHandle {
         self.count(self.inner.control.set_focus(focused))
     }
 
-    /// Asks to own the terminal's size, so that the terminal follows this client's size (Rex; herdr-core has no
-    /// owner to claim). Focus never takes the size by itself: taking it is this explicit call.
+    /// Asks to own the terminal's size, so that the terminal follows this client's size (Rex and backends with
+    /// `size_control` such as `dogr-backend`; `herdr-core` has no owner to claim). Focus never takes the size by
+    /// itself: taking it is this explicit call.
     ///
     /// The call is queued in order with the input and the resizes before it, and the answer does not say who owns
     /// the size afterwards: read `Pane.size_owner` or wait for a `Resize` item.
