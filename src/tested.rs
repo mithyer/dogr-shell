@@ -50,11 +50,12 @@ pub const TESTED: [Tested; 3] = [
         generation: None,
         revision: Some(REX_API_REVISION),
     },
-    // dogr-backend numbers its own builds on top of the herdr-core version it forked: `0.1.23-d1` is its first one
-    // (design D58). The same wire generation as herdr-core, plus the calls of its own.
+    // dogr-backend numbers its own builds on top of the herdr-core version it forked: `0.1.23-d1` was its first one
+    // (design D58). The same wire generation as herdr-core, plus the calls of its own. `0.1.23-d3` is the first
+    // build that lists `regex_search` (a regular expression in `terminal.history.search`) and `folder_access`.
     Tested {
         kind: BackendKind::DogrBackend,
-        version: "0.1.23-d1",
+        version: "0.1.23-d3",
         generation: Some(1),
         revision: None,
     },
@@ -260,16 +261,21 @@ mod tests {
         );
         let dogr = tested_for(BackendKind::DogrBackend).unwrap();
         assert_eq!(
-            dogr.relation_to(&info(BackendKind::DogrBackend, "0.1.23-d1")),
+            dogr.relation_to(&info(BackendKind::DogrBackend, "0.1.23-d3")),
             Relation::Same
         );
         assert_eq!(
-            dogr.relation_to(&info(BackendKind::DogrBackend, "0.1.23-d2")),
+            dogr.relation_to(&info(BackendKind::DogrBackend, "0.1.23-d4")),
             Relation::Newer
+        );
+        // The builds before the recommended one lack what the desktop uses (the regular expression search).
+        assert_eq!(
+            dogr.relation_to(&info(BackendKind::DogrBackend, "0.1.23-d2")),
+            Relation::Older
         );
         // herdr-core's own number is not dogr-backend's.
         assert_eq!(
-            dogr.relation_to(&info(BackendKind::Herdr, "0.1.23-d1")),
+            dogr.relation_to(&info(BackendKind::Herdr, "0.1.23-d3")),
             Relation::Unknown
         );
     }
