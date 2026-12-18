@@ -2,7 +2,7 @@
 # command-line dependencies so that the library itself stays free of them.
 [package]
 name = "dogr-shell-cli"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.100.1"
 description = "Command-line tool (dgrs) that shows, drives and measures terminal backends through dogr-shell."

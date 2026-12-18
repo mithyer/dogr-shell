@@ -53,9 +53,11 @@ pub const TESTED: [Tested; 3] = [
     // dogr-backend numbers its own builds on top of the herdr-core version it forked: `0.1.23-d1` was its first one
     // (design D58). The same wire generation as herdr-core, plus the calls of its own. `0.1.23-d3` is the first
     // build that lists `regex_search` (a regular expression in `terminal.history.search`) and `folder_access`.
+    // `0.1.23-d4` is the recommended one: a relayed viewer that falls far behind is repainted instead of losing
+    // output, and a macOS update keeps the Local Network permission (published 2026-12-19).
     Tested {
         kind: BackendKind::DogrBackend,
-        version: "0.1.23-d3",
+        version: "0.1.23-d4",
         generation: Some(1),
         revision: None,
     },
@@ -261,21 +263,25 @@ mod tests {
         );
         let dogr = tested_for(BackendKind::DogrBackend).unwrap();
         assert_eq!(
-            dogr.relation_to(&info(BackendKind::DogrBackend, "0.1.23-d3")),
+            dogr.relation_to(&info(BackendKind::DogrBackend, "0.1.23-d4")),
             Relation::Same
         );
         assert_eq!(
-            dogr.relation_to(&info(BackendKind::DogrBackend, "0.1.23-d4")),
+            dogr.relation_to(&info(BackendKind::DogrBackend, "0.1.23-d5")),
             Relation::Newer
         );
-        // The builds before the recommended one lack what the desktop uses (the regular expression search).
+        // The builds before the recommended one are older (d2 also lacks the regular expression search).
+        assert_eq!(
+            dogr.relation_to(&info(BackendKind::DogrBackend, "0.1.23-d3")),
+            Relation::Older
+        );
         assert_eq!(
             dogr.relation_to(&info(BackendKind::DogrBackend, "0.1.23-d2")),
             Relation::Older
         );
         // herdr-core's own number is not dogr-backend's.
         assert_eq!(
-            dogr.relation_to(&info(BackendKind::Herdr, "0.1.23-d3")),
+            dogr.relation_to(&info(BackendKind::Herdr, "0.1.23-d4")),
             Relation::Unknown
         );
     }
