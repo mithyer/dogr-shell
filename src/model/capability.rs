@@ -86,6 +86,10 @@ pub enum Capability {
     /// Search a terminal's whole history in windows of lines ([`crate::TerminalHistory::history_search`]). Only
     /// dogr-backend has it.
     HistorySearch,
+    /// Read the text of a history search as a regular expression ([`crate::HistorySearch::regex`]). Only a
+    /// dogr-backend that announces the feature `regex_search` has it; an older one would search for the pattern as a
+    /// literal, so a caller that offers the choice reads this first.
+    RegexSearch,
     /// Report the questions the operating system asks before the backend may open a protected folder
     /// ([`crate::Terminals::folder_access`]). Only a dogr-backend that runs from the Dogr Backend app on a Mac has it.
     FolderAccess,

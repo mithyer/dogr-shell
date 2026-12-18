@@ -155,6 +155,15 @@ impl TerminalHistory for Connection {
         options: CallOptions,
     ) -> Result<HistorySearchPage, Error> {
         require(self, Capability::HistorySearch, "terminal.history.search")?;
+        // A backend that does not know `regex` would take the pattern for a literal and answer with the wrong list, so
+        // it is refused here, before anything is sent.
+        if request.regex {
+            require(
+                self,
+                Capability::RegexSearch,
+                "terminal.history.search with regex",
+            )?;
+        }
         if let Some(cols) = request.cols {
             check_cols(cols)?;
         }
@@ -162,6 +171,9 @@ impl TerminalHistory for Connection {
             return Err(invalid("scan_lines must be at least 1"));
         }
         let mut params = json!({"terminal": pane.0.native, "query": request.query});
+        if request.regex {
+            params["regex"] = true.into();
+        }
         if let Some(before) = &request.before {
             params["before"] = json!({"seq": before.seq, "byte_offset": before.byte_offset});
         }

@@ -16,7 +16,8 @@
 //! wrapped row of it), never by a number that moves when new output arrives.
 //!
 //! The calls need the capabilities [`crate::Capability::PagedHistory`] (metrics, fetch and copy) and
-//! [`crate::Capability::HistorySearch`] (search); a backend that lacks them answers `Unsupported` and a caller reads
+//! [`crate::Capability::HistorySearch`] (search, and [`crate::Capability::RegexSearch`] for a search by regular
+//! expression); a backend that lacks them answers `Unsupported` and a caller reads
 //! [`crate::BackendInfo::supports`] first. herdr-core and Rex have none of them.
 //!
 //! The types follow the backend's own JSON (`schema/dgrn.openrpc.json` of dogr-backend), so a page can be written to
@@ -473,8 +474,16 @@ pub struct HistoryRange {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistorySearch {
     /// The text to find, at most 1,024 bytes. A literal, matched byte for byte except that ASCII letters match in
-    /// either case: the rule of a viewer's own search, so a match found here is one the viewer finds.
+    /// either case: the rule of a viewer's own search, so a match found here is one the viewer finds. With
+    /// [`HistorySearch::regex`] it is a regular expression instead.
     pub query: String,
+    /// Read `query` as a regular expression in the syntax of Rust's `regex` crate, matched against each line's text
+    /// without regard to case (the expression says `(?-i)` to be exact). A match never spans two lines and an empty
+    /// match is none. Needs [`crate::Capability::RegexSearch`]: a backend without it would search for the pattern as
+    /// a literal, so the call ends with `Unsupported` before anything is sent. An expression the backend cannot
+    /// compile ends with an invalid-input error.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub regex: bool,
     /// Only matches before this place: the `next_before` of the call before. None starts from the newest line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<HistoryCursor>,
@@ -494,12 +503,13 @@ pub struct HistorySearch {
 }
 
 impl HistorySearch {
-    /// A search from the newest line with the backend's defaults.
+    /// A search from the newest line with the backend's defaults, for a literal text ([`HistorySearch::regex`] off).
     ///
     /// * `query` - the text to find.
     pub fn new(query: impl Into<String>) -> Self {
         Self {
             query: query.into(),
+            regex: false,
             before: None,
             cols: None,
             limit: None,

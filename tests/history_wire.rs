@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use dogr_shell::herdr::Connection;
 use dogr_shell::{
-    ActionRequired, BackendKind, CallOptions, ConnectionId, ErrorKind, HistoryAnchor,
+    ActionRequired, BackendKind, CallOptions, Capability, ConnectionId, ErrorKind, HistoryAnchor,
     HistoryAround, HistoryColor, HistoryCursor, HistoryFetch, HistoryPage, HistoryRange,
     HistorySearch, HistoryState, HistoryStyle, HistoryTarget, MachineId, PaneId, ScopedMachineId,
     Size, TerminalHistory, Underline,
@@ -361,7 +361,7 @@ fn a_selection_is_copied_as_text() {
     finish(conn, core);
 }
 
-/// A search names its window, and the cursor of one answer is the start of the next.
+/// A search names its window, and the cursor of one answer is the start of the next. A literal search sends no `regex`.
 // TEST:history_wire[a_search_goes_on_from_its_cursor]
 #[test]
 fn a_search_goes_on_from_its_cursor() {
@@ -424,6 +424,44 @@ fn a_search_goes_on_from_its_cursor() {
     next.scan_lines = Some(10_000);
     let last = conn.history_search(&pane(), &next, quick()).unwrap();
     assert!(last.done && last.items.is_empty() && last.next_before.is_none());
+    finish(conn, core);
+}
+
+/// A search by regular expression sends `regex`, and a backend that does not announce it is refused before anything is
+/// sent: it would search for the pattern as a literal and answer with the wrong list.
+// TEST:history_wire[a_regular_expression_needs_a_backend_that_announces_it]
+#[test]
+fn a_regular_expression_needs_a_backend_that_announces_it() {
+    let (conn, core) = backend(|core| {
+        let (id, method, params) = core.request();
+        assert_eq!(method, "terminal.history.search");
+        assert_eq!(
+            params,
+            json!({"terminal": "t7", "query": r"err\d+", "regex": true, "limit": 20})
+        );
+        core.reply(id, json!({"items": [], "done": true, "scanned_lines": 3}));
+    });
+    assert!(conn.info().supports(Capability::RegexSearch));
+    let mut search = HistorySearch::new(r"err\d+");
+    search.regex = true;
+    search.limit = Some(20);
+    assert!(conn.history_search(&pane(), &search, quick()).unwrap().done);
+    finish(conn, core);
+
+    // An older dogr-backend has the search and not the feature: the literal search works, the pattern is refused.
+    let (conn, core) = common::connect_as(BackendKind::DogrBackend, |core| {
+        let mut hello = common::dogr_hello();
+        hello["features"] = json!(["paged_history", "disk_search"]);
+        core.handshake_with(hello);
+        core.drain();
+    });
+    assert!(conn.info().supports(Capability::HistorySearch));
+    assert!(!conn.info().supports(Capability::RegexSearch));
+    // Refused at once: the script reads no request, so a call that was sent would wait for its answer.
+    let started = std::time::Instant::now();
+    let error = conn.history_search(&pane(), &search, quick()).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unsupported);
+    assert!(started.elapsed() < Duration::from_secs(2));
     finish(conn, core);
 }
 

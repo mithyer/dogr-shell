@@ -44,7 +44,7 @@ pub fn dogr_hello() -> Value {
         methods.push(json!(method));
     }
     let features = hello["features"].as_array_mut().unwrap();
-    for feature in ["paged_history", "disk_search"] {
+    for feature in ["paged_history", "disk_search", "regex_search"] {
         features.push(json!(feature));
     }
     hello

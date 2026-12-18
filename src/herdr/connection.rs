@@ -1218,6 +1218,18 @@ impl Connection {
                 scope: CapabilityScope::Connection,
             });
         }
+        // A search by regular expression is a parameter of the same call, so the method is the search's own and the
+        // feature is what tells a core that reads it from one that would take the pattern for a literal.
+        // TEST:history_wire[a_regular_expression_needs_a_backend_that_announces_it]
+        if self.has_method("terminal.history.search")
+            && self.has_feature("disk_search")
+            && self.has_feature("regex_search")
+        {
+            capabilities.push(ScopedCapability {
+                capability: Capability::RegexSearch,
+                scope: CapabilityScope::Connection,
+            });
+        }
         // The report of the folder questions rides on `server.status`, which every real core lists, so the feature is
         // what tells a core that watches the questions (a dogr-backend run from its app on a Mac) from one that does not.
         // TEST:access_wire[a_core_that_does_not_announce_the_report_is_not_asked]

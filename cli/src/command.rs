@@ -571,8 +571,12 @@ enum ShellCommand {
     HistorySearch {
         /// The terminal: an address from `ls`.
         terminal: String,
-        /// The text to find, 1 to 1024 bytes, as it is (not a pattern).
+        /// The text to find, 1 to 1024 bytes, as it is (not a pattern unless `--regex` is given).
         query: String,
+        /// Read the text as a regular expression (Rust `regex` syntax, matched per line without regard to case).
+        /// Needs a dogr-backend that announces `regex_search`; an older one ends with exit status 3.
+        #[arg(long)]
+        regex: bool,
         /// Go on from here, written SEQ:BYTE as the last search printed it after `next`.
         #[arg(long, value_name = "PLACE")]
         before: Option<String>,
@@ -811,6 +815,7 @@ impl ShellCommand {
             ShellCommand::HistorySearch {
                 terminal,
                 query,
+                regex,
                 before,
                 cols,
                 limit,
@@ -819,6 +824,7 @@ impl ShellCommand {
                 R::HistorySearch {
                     terminal: one(terminal),
                     query: query.clone(),
+                    regex: *regex,
                     before: before.clone(),
                     cols: *cols,
                     limit: *limit,

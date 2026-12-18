@@ -297,8 +297,10 @@ pub enum Request {
     HistorySearch {
         /// The terminal, as typed.
         terminal: String,
-        /// The text to find.
+        /// The text to find, or the regular expression when `regex` is set.
         query: String,
+        /// Read `query` as a regular expression.
+        regex: bool,
         /// Go on from this place, as `SEQ:BYTE` (the `next` of the call before).
         before: Option<String>,
         /// The width to tell each match's wrapped row at.
@@ -825,6 +827,7 @@ fn history_range(cols: Option<u16>, from: &str, to: &str) -> Result<HistoryRange
 /// Makes one search of the history.
 ///
 /// * `query` - the text to find: 1 to 1,024 bytes.
+/// * `regex` - whether `query` is a regular expression.
 /// * `before` - where the call before stopped, as `SEQ:BYTE`.
 /// * `cols` - the width to tell each match's wrapped row at; at least 1 when given.
 /// * `limit` - the most matches; 0 only counts, at most 1,000.
@@ -834,6 +837,7 @@ fn history_range(cols: Option<u16>, from: &str, to: &str) -> Result<HistoryRange
 // TEST:term[a_history_request_becomes_a_command]
 fn history_search(
     query: &str,
+    regex: bool,
     before: Option<&str>,
     cols: Option<u16>,
     limit: Option<u32>,
@@ -857,6 +861,7 @@ fn history_search(
     }
     Ok(HistorySearch {
         query: query.to_owned(),
+        regex,
         before: before.map(parse_cursor).transpose()?,
         cols,
         limit,
@@ -1059,13 +1064,14 @@ impl Request {
             Request::HistorySearch {
                 terminal,
                 query,
+                regex,
                 before,
                 cols,
                 limit,
                 scan_lines,
             } => {
                 check_terminal_address(terminal)?;
-                history_search(query, before.as_deref(), *cols, *limit, *scan_lines)?;
+                history_search(query, *regex, before.as_deref(), *cols, *limit, *scan_lines)?;
             }
             Request::Run { labels, size, .. } => {
                 label_pairs(labels)?;
@@ -1345,13 +1351,21 @@ impl Request {
             Request::HistorySearch {
                 terminal,
                 query,
+                regex,
                 before,
                 cols,
                 limit,
                 scan_lines,
             } => Command::HistorySearch {
                 terminal: one(terminal)?,
-                search: history_search(query, before.as_deref(), *cols, *limit, *scan_lines)?,
+                search: history_search(
+                    query,
+                    *regex,
+                    before.as_deref(),
+                    *cols,
+                    *limit,
+                    *scan_lines,
+                )?,
             },
             Request::Wait {
                 terminal,
@@ -2162,6 +2176,7 @@ mod tests {
         let Command::HistorySearch { search, .. } = (Request::HistorySearch {
             terminal: "s/b".into(),
             query: "error".into(),
+            regex: true,
             before: Some("120:44".into()),
             cols: Some(100),
             limit: Some(0),
@@ -2172,6 +2187,7 @@ mod tests {
             panic!("a history-search request is a history_search command");
         };
         assert_eq!(search.query, "error");
+        assert!(search.regex, "--regex reaches the library's search");
         assert_eq!(
             search.before,
             Some(HistoryCursor {
@@ -2216,6 +2232,7 @@ mod tests {
             Request::HistorySearch {
                 terminal: "s/b".into(),
                 query: query.into(),
+                regex: false,
                 before: before.map(str::to_owned),
                 cols,
                 limit,
