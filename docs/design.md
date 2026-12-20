@@ -316,7 +316,7 @@ Workspace { id, name?, label, implicit, folder?, tabs: [Tab] }
 Tab       { id: TabId, name?, label, panes: [Pane], layout?: Layout }
 Pane      { id, name?, title?, cwd?, program?, foreground?, activity: Activity,
             size?, size_owner, exited?, labels: {text: text} }
-Activity  { state: Idle | Working | Blocked | Done | Unknown, failed: bool, since?: timestamp }
+Activity  { state: Idle | Working | Blocked | Done | Unknown, failed: bool, since?: timestamp, turn?: count }
 LinkState { Connected | Connecting | NeedsLogin | Unreachable | Other(text) }
 Layout    { layers: [Layer] }       Layer { kind: Tiled | Floating, minimized, zoomed?, bounds?, tree? }
 ```

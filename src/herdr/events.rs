@@ -306,6 +306,19 @@ mod tests {
         assert_eq!(l.live()[0]["status_ms"], 5000);
     }
 
+    // TEST:herdr_events[a_turn_event_sets_the_count_of_ended_turns]
+    #[test]
+    fn a_turn_event_sets_the_count_of_ended_turns() {
+        let mut l = EventLines::new(
+            &json!({"seq": 1, "terminals": [{"address": "t1", "state": "live", "turn": 2}]}),
+            4096,
+            8,
+        )
+        .unwrap();
+        l.push(&event(2, "turn", "t1", json!({"turn": 3}))).unwrap();
+        assert_eq!(l.live()[0]["turn"], 3);
+    }
+
     // TEST:herdr_events[created_removed_finished_and_lost_terminals]
     #[test]
     fn created_removed_finished_and_lost_terminals() {

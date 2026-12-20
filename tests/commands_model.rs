@@ -38,6 +38,7 @@ fn pane() -> Pane {
             state: ActivityState::Idle,
             failed: false,
             since: None,
+            turn: None,
         },
         size: None,
         size_owner: SizeOwner::Unknown,

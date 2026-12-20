@@ -496,6 +496,8 @@ pub(crate) fn activity(status: Option<&Value>) -> (Activity, Option<String>) {
                 state: ActivityState::Unknown,
                 failed: false,
                 since: None,
+                // Rex does not count turns.
+                turn: None,
             },
             program,
         );
@@ -513,6 +515,8 @@ pub(crate) fn activity(status: Option<&Value>) -> (Activity, Option<String>) {
             state,
             failed: word == "error",
             since: chosen["updated_at"].as_str().and_then(parse_time_ms),
+            // Rex does not count turns.
+            turn: None,
         },
         program,
     )

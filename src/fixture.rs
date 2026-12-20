@@ -93,6 +93,7 @@ pub mod samples {
             state,
             failed: false,
             since: None,
+            turn: None,
         }
     }
 

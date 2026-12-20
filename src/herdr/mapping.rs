@@ -310,6 +310,8 @@ fn to_pane(machine: &ScopedMachineId, terminal: &Value) -> Pane {
             since: terminal["status_ms"]
                 .as_u64()
                 .or_else(|| terminal["created_ms"].as_u64()),
+            // The core's count of ended turns (a terminal record's `turn`, kept up to date by `turn` events).
+            turn: terminal["turn"].as_u64(),
         },
         // A missing, zero or absurd number is not a size.
         size: match (cols, rows) {
@@ -702,6 +704,7 @@ mod tests {
         t["rows"] = json!(40);
         t["created_ms"] = json!(100);
         t["status_ms"] = json!(900);
+        t["turn"] = json!(3);
         t["status"] = json!({"state": "working", "app": "pi"});
         t["foreground"] =
             json!({"name": "node", "argv": ["node", "x.js"], "cwd": "/work/x", "pid": 77});
@@ -722,6 +725,11 @@ mod tests {
             pane.activity.since,
             Some(900),
             "the last status change, not the start"
+        );
+        assert_eq!(
+            pane.activity.turn,
+            Some(3),
+            "the core's count of ended turns"
         );
         assert_eq!(
             pane.size,

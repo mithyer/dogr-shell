@@ -281,6 +281,12 @@ pub struct Activity {
     /// created, else `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<u64>,
+    /// How many turns the program has ended in this terminal, when the backend counts them: the count goes up each time
+    /// the program stops working (it finished, was interrupted, asks a question or exited). A change of `since` without
+    /// a change of this count is not a finished turn (the program only changed its word, for example from `done` to
+    /// `idle`). `None` when the backend gives no count (Rex, an older core).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
 }
 
 /// The states of [`Activity`].
