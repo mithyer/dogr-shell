@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "dogr-shell"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -182,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "dogr-shell-cli"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "clap",
  "dogr-shell",

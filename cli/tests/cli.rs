@@ -92,7 +92,7 @@ fn version_prints_the_tool_the_library_and_the_tested_backends() {
     assert_eq!(tested[0]["generation"], 1);
     assert_eq!(tested[1]["revision"], 31);
     assert_eq!(tested[2]["generation"], 1);
-    assert_eq!(tested[2]["version"], "0.1.23-d4");
+    assert_eq!(tested[2]["version"], "0.1.23-d5");
     assert!(tested.iter().all(|entry| entry["version"].is_string()));
     // `--version` is the short form of the tool's own number.
     let short = Command::new(env!("CARGO_BIN_EXE_dgrs"))
