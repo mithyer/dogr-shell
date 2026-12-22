@@ -1,7 +1,7 @@
 # A standalone library; the desktop application is not required to build it.
 [package]
 name = "dogr-shell"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.100.1"
 description = "The backend adapter for agentic development environments: one terminal-session model over herdr-core and Rex."
