@@ -625,6 +625,22 @@ The benchmark never waits for an acknowledgment that may not come (section 12).
   ownership. While the owner is `Unknown` the desktop keeps its own time rule for showing that another window sets
   the size.
 
+**A viewer that leaves the size alone (2026-12-22).** A window that shows terminals by itself (every pane of a tab, also one
+that another window has just made) must not take the size from the window in use. Three rules, all in the herdr adapter:
+
+- `AttachOptions.passive` (default `false`) sends the core's `resumed: true`: the attach is not use. With nobody there the
+  attachment still gets the size, when its grid is the terminal's or the terminal never had one; otherwise its first resize is
+  only noted.
+- On a core with `size_control` (dogr-backend) `set_focus` sends nothing while another viewer has the size, because that core
+  gives the size to a viewer that gains the focus. The attachment that has the size reports its focus as before.
+- `claim_size(SizeClaim::Request)` answers `OwnershipOutcome::NotOwner` when another viewer has the size and sends nothing;
+  `Take` takes it.
+
+Upstream herdr-core has no `size_control`: a client cannot ask who has the size, every `FOCUS` with 1 and the first `RESIZE`
+after an attach still count as use, and `claim_size` answers `Unsupported`. The caller has to decide there when to report the
+focus. Tests: `tests/herdr_attach.rs[a_passive_attach_does_not_take_the_size, focus_does_not_take_the_size_of_another_viewer,
+size_control_tracks_leadership_and_avoids_passive_steal]`.
+
 **As built (M3, 2026-12-08).** `AttachmentHandle::claim_size(SizeClaim)` and `release_size()` (D24) send
 `session.own_block` with `mode` `take` or `request`, and `session.disown_block`, for the attachment's block. They go
 through the attachment's ordered input queue, so a resize after a claim is not merged with a resize before it, and they

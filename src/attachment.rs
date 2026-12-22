@@ -206,6 +206,10 @@ impl AttachmentHandle {
 
     /// Tells the backend whether the client's view has focus. An observer is refused with `Unsupported`.
     ///
+    /// It never takes the size from another client of a backend with an explicit owner of it: under `size_control`
+    /// (dogr-backend counts a gained focus as a claim) nothing is sent while another client has the size. herdr-core
+    /// has no owner to ask, so there a gained focus still gives this client the size.
+    ///
     /// * `focused` - whether the view has focus.
     pub fn set_focus(&self, focused: bool) -> Result<(), InputError> {
         if self.inner.mode == AttachMode::Observe {
@@ -223,8 +227,9 @@ impl AttachmentHandle {
     ///
     /// * `claim` - whether to take the size at once or wait in line for it.
     ///
-    /// Returns `Accepted` when it was queued, or `Unsupported` for an observer and for a backend with no owner of
-    /// the size; the attachment's own failures are errors.
+    /// Returns `Accepted` when it was queued, `NotOwner` for a `Request` that cannot wait in line (dogr-backend while
+    /// another client has the size), or `Unsupported` for an observer and for a backend with no owner of the size; the
+    /// attachment's own failures are errors.
     // TEST:rex_data[a_size_claim_is_an_ordered_call, an_observer_cannot_claim_the_size]
     pub fn claim_size(&self, claim: SizeClaim) -> Result<OwnershipOutcome, InputError> {
         if self.inner.mode == AttachMode::Observe {

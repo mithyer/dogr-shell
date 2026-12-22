@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
-use super::channel::{Channel, ChannelConfig, ChannelEnd, ChannelHandle, ChannelItem};
+use super::channel::{Channel, ChannelConfig, ChannelEnd, ChannelHandle, ChannelItem, SizeStart};
 use super::connection::Connection;
 use super::frame::kind;
 use crate::attachment::{Attachment, AttachmentControl, ItemSource, next_generation};
@@ -93,6 +93,12 @@ impl Connection {
         if want_size_control {
             params["size_control"] = json!(true);
         }
+        // The core's word for "join without becoming the viewer whose size counts" (it uses it itself when it attaches
+        // again after a lost connection). An observer never has the size, so it needs no such word.
+        let passive = !observe && options.passive;
+        if passive {
+            params["resumed"] = json!(true);
+        }
         let channel = self.open_channel_with(
             "terminal.attach",
             params,
@@ -101,14 +107,18 @@ impl Connection {
                 extra_credit: options.extra_credit,
                 ack: options.ack,
             },
-            want_size_control.then_some((size.cols, size.rows)),
+            want_size_control.then_some(SizeStart {
+                cols: size.cols,
+                rows: size.rows,
+                leads: !passive,
+            }),
         )?;
         // A feature is only in force when the core listed it in its hello AND confirmed it in this reply.
         let confirmed =
             |name: &str| channel.reply().get(name).and_then(Value::as_bool) == Some(true);
         let size_control = want_size_control && confirmed("size_control");
         if want_size_control && !size_control {
-            channel.handle().configure_size_control(false, 0, 0);
+            channel.handle().drop_size_control();
         }
         let automatic =
             !observe && self.has_feature("automatic_input") && confirmed("automatic_input");
@@ -365,14 +375,16 @@ impl AttachmentControl for HerdrControl {
         Ok(ResizeOutcome::Accepted)
     }
 
+    // TEST:herdr_attach[focus_does_not_take_the_size_of_another_viewer]
     fn set_focus(&self, focused: bool) -> Result<(), InputError> {
+        // The core counts a gained focus as a claim of the size, and passes both changes on to a program that asked for
+        // focus reports. While another viewer leads, neither may happen: the size is that viewer's, and so is the focus.
+        if self.size_control && !self.handle.leads() {
+            return Ok(());
+        }
         self.handle
             .focus(focused)
-            .map_err(|error| self.input_error(error))?;
-        if focused && self.size_control {
-            self.handle.set_leads(true);
-        }
-        Ok(())
+            .map_err(|error| self.input_error(error))
     }
 
     // TEST:herdr_attach[there_is_no_size_owner_to_claim, size_control_tracks_leadership_and_avoids_passive_steal]
@@ -393,7 +405,8 @@ impl AttachmentControl for HerdrControl {
                 if self.handle.leads() {
                     Ok(OwnershipOutcome::Accepted)
                 } else {
-                    Ok(OwnershipOutcome::Unsupported)
+                    // The core keeps no line of waiting viewers.
+                    Ok(OwnershipOutcome::NotOwner)
                 }
             }
         }

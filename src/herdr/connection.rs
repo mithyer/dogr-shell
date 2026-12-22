@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use super::channel::{
     Channel, ChannelConfig, ChannelCore, ChannelEnd, ChannelItem, MAX_PENDING_RESIZES, Sink,
+    SizeStart,
 };
 use super::errors::rpc_error;
 use super::frame::{self, Frame, FrameError, kind};
@@ -114,8 +115,9 @@ struct Pending {
     tx: Sender<Reply>,
     /// The method, for messages.
     method: String,
-    /// Set when the call opens a channel: how to open it, plus the attached grid when `size_control` is requested.
-    open: Option<(ChannelConfig, Option<(u16, u16)>)>,
+    /// Set when the call opens a channel: how to open it, plus how the size tracking starts when `size_control` is
+    /// requested.
+    open: Option<(ChannelConfig, Option<SizeStart>)>,
     /// The caller stopped waiting. A channel the reply opens is closed again at once.
     abandoned: bool,
 }
@@ -389,10 +391,10 @@ impl Shared {
                         Some(number) => {
                             let (core, sink) = ChannelCore::new(number, config);
                             // Enable `size_control` before inserting `sink` so immediate `SIZE_CONTROL` frames see it.
-                            if let Some((cols, rows)) = size_control
+                            if size_control.is_some()
                                 && result.get("size_control").and_then(Value::as_bool) == Some(true)
                             {
-                                sink.flow.configure_size_control(true, cols, rows);
+                                sink.flow.configure_size_control(size_control);
                             }
                             state.channels.insert(number, sink);
                             Reply::Opened(result, core)
@@ -1029,7 +1031,7 @@ impl Connection {
     /// - `params`: its parameters.
     /// - `options`: as for [`Connection::call`].
     /// - `config`: the extra credit and the acknowledgement mode of the new channel.
-    /// - `size_control`: the initial grid requested when `size_control` is negotiated.
+    /// - `size_control`: how the tracking starts when `size_control` is negotiated.
     ///
     /// # Returns
     /// The opened [`Channel`].
@@ -1039,7 +1041,7 @@ impl Connection {
         params: Value,
         options: CallOptions,
         config: ChannelConfig,
-        size_control: Option<(u16, u16)>,
+        size_control: Option<SizeStart>,
     ) -> Result<Channel, Error> {
         match self.request(method, params, &options, Some((config, size_control)))? {
             Reply::Opened(result, core) => {
@@ -1071,7 +1073,7 @@ impl Connection {
         method: &str,
         params: Value,
         options: &CallOptions,
-        open: Option<(ChannelConfig, Option<(u16, u16)>)>,
+        open: Option<(ChannelConfig, Option<SizeStart>)>,
     ) -> Result<Reply, Error> {
         let shared = self.shared();
         if options.cancelled() {

@@ -161,6 +161,8 @@ fn desktop_options() -> AttachOptions {
             cell_px: Some((8, 18)),
             ..DisplayFacts::default()
         },
+        // The desktop leaves the size to the client that has it.
+        passive: true,
     }
 }
 

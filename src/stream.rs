@@ -63,6 +63,13 @@ pub struct AttachOptions {
     pub ack: AckMode,
     /// What the client's terminal looks like.
     pub display: DisplayFacts,
+    /// Whether the attach leaves the terminal's size to the client that has it. `false` (the default) makes the new
+    /// client the one whose size counts on a backend that follows the last active viewer (herdr-core, dogr-backend).
+    /// `true` is for a client that attaches without a person asking for this terminal: another client keeps the size,
+    /// and only when no client has it does this one get it, provided that it asks for the grid the terminal has now.
+    /// A Rex attach never takes the size, so it changes nothing there.
+    // TEST:herdr_attach[a_passive_attach_does_not_take_the_size]
+    pub passive: bool,
 }
 
 /// One ordered item of an attachment's stream.
@@ -263,6 +270,9 @@ pub enum SizeClaim {
 pub enum OwnershipOutcome {
     /// The call was queued, in order with the input and resizes before it.
     Accepted,
+    /// Another client has the size and the backend has no line to wait in (dogr-backend, for `SizeClaim::Request`):
+    /// nothing was sent. `SizeClaim::Take` would take it.
+    NotOwner,
     /// This attachment may not or cannot own the size (an observer, or a backend without an owner of the size).
     Unsupported,
 }

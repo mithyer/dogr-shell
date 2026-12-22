@@ -31,6 +31,19 @@ pub struct ChannelConfig {
     pub ack: AckMode,
 }
 
+/// How the tracking of a terminal's size owner starts on a channel (`size_control` of dogr-backend).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SizeStart {
+    /// The columns the attach asked for.
+    pub(crate) cols: u16,
+    /// The rows the attach asked for.
+    pub(crate) rows: u16,
+    /// Whether this viewer counts as the size leader until the core's first `SIZE_CONTROL` frame tells: `true` for an
+    /// attach that takes the size, `false` for a passive one (a resize sent before that frame must not take it).
+    // TEST:herdr_attach[a_passive_attach_does_not_take_the_size]
+    pub(crate) leads: bool,
+}
+
 impl ChannelConfig {
     /// The credit every stream starts with, given by the core itself (256 KiB).
     pub const CORE_CREDIT: usize = 256 << 10;
@@ -129,17 +142,15 @@ impl Flow {
     /// Configures `SIZE_CONTROL` tracking on this channel before frames arrive on it.
     ///
     /// # Parameters
-    /// - `enabled`: whether `SIZE_CONTROL` frames drive size leadership.
-    /// - `cols`: the initial grid width sent at attach (`0` when unsized).
-    /// - `rows`: the initial grid height sent at attach (`0` when unsized).
-    pub(crate) fn configure_size_control(&self, enabled: bool, cols: u16, rows: u16) {
-        self.size_control.store(enabled, Ordering::SeqCst);
-        self.leads.store(enabled, Ordering::SeqCst);
-        let packed = if enabled && cols > 0 && rows > 0 {
-            (u32::from(cols) << 16) | u32::from(rows)
-        } else {
-            0
-        };
+    /// - `start`: how the tracking starts, or `None` when `SIZE_CONTROL` frames do not drive the size leadership.
+    pub(crate) fn configure_size_control(&self, start: Option<SizeStart>) {
+        self.size_control.store(start.is_some(), Ordering::SeqCst);
+        self.leads
+            .store(start.is_some_and(|start| start.leads), Ordering::SeqCst);
+        // An attach always asks for a grid with cells, so the packed size of a tracked channel is never 0.
+        let packed = start.map_or(0, |start| {
+            (u32::from(start.cols) << 16) | u32::from(start.rows)
+        });
         self.last_size.store(packed, Ordering::SeqCst);
     }
 }
@@ -375,14 +386,9 @@ impl ChannelHandle {
         }
     }
 
-    /// Configures `SIZE_CONTROL` tracking on this channel (initially claiming leadership until a frame says otherwise).
-    ///
-    /// # Parameters
-    /// - `enabled`: whether `SIZE_CONTROL` frames drive size leadership.
-    /// - `cols`: the grid width sent at attach (`0` when unsized).
-    /// - `rows`: the grid height sent at attach (`0` when unsized).
-    pub(crate) fn configure_size_control(&self, enabled: bool, cols: u16, rows: u16) {
-        self.flow.configure_size_control(enabled, cols, rows);
+    /// Turns `SIZE_CONTROL` tracking off on this channel: the core did not confirm it.
+    pub(crate) fn drop_size_control(&self) {
+        self.flow.configure_size_control(None);
     }
 
     /// Whether the core last marked this attachment as the size leader.

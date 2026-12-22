@@ -706,7 +706,7 @@ fn size_control_tracks_leadership_and_avoids_passive_steal() {
     let handle = attachment.handle().clone();
     assert_eq!(
         handle.claim_size(SizeClaim::Request),
-        Ok(OwnershipOutcome::Unsupported)
+        Ok(OwnershipOutcome::NotOwner)
     );
     assert_eq!(handle.resize(120, 40), Ok(ResizeOutcome::NotOwner));
     let facts_frame = next(&frames);
@@ -809,11 +809,124 @@ fn size_control_updates_leadership_without_duplicate_resize() {
     );
     assert_eq!(
         handle.claim_size(SizeClaim::Request),
-        Ok(OwnershipOutcome::Unsupported)
+        Ok(OwnershipOutcome::NotOwner)
     );
     assert_eq!(handle.resize(100, 30), Ok(ResizeOutcome::NotOwner));
     let facts_frame = next(&frames);
     assert_eq!((facts_frame.channel, facts_frame.kind), (3, kind::FACTS));
+
+    drop(attachment);
+    conn.close();
+    core.join().unwrap();
+}
+
+/// A passive attach says so in the request and does not count as the size leader: a resize that is sent before the core
+/// has told who leads goes as a wish (`FACTS`), never as a `RESIZE` that would take the size. The first
+/// `SIZE_CONTROL` frame can still make it the leader (nobody had the size).
+// TEST:herdr_attach[a_passive_attach_does_not_take_the_size]
+#[test]
+fn a_passive_attach_does_not_take_the_size() {
+    let (params_tx, params_rx) = mpsc::channel();
+    let (frames_tx, frames) = mpsc::channel();
+    let (step_tx, step_rx) = mpsc::channel();
+    let mut hello = std_hello();
+    hello["features"] = json!(["size_control"]);
+    let (conn, core) = connect(move |core| {
+        core.handshake_with(hello);
+        let (id, _, params) = core.request();
+        params_tx.send(params).unwrap();
+        core.reply(
+            id,
+            json!({"channel": 3, "terminal": {"id": "t1"}, "size_control": true}),
+        );
+        // The wish arrives before the core says who leads.
+        frames_tx.send(core.next_frame().unwrap()).unwrap();
+        step_rx.recv_timeout(WAIT).unwrap();
+        core.send(3, kind::SIZE_CONTROL, &[100, 0, 30, 0, 1]);
+        core.send(3, kind::DATA, b"a");
+        while let Some(frame) = core.next_frame() {
+            if frames_tx.send(frame).is_err() {
+                break;
+            }
+        }
+    });
+    let options = AttachOptions {
+        ack: AckMode::Explicit,
+        passive: true,
+        ..AttachOptions::default()
+    };
+    let mut attachment = attach(&conn, &options);
+    assert_eq!(
+        params_rx.recv_timeout(WAIT).unwrap()["resumed"],
+        json!(true)
+    );
+    let handle = attachment.handle().clone();
+    assert_eq!(
+        handle.claim_size(SizeClaim::Request),
+        Ok(OwnershipOutcome::NotOwner)
+    );
+    assert_eq!(handle.resize(120, 40), Ok(ResizeOutcome::NotOwner));
+    let wish = next(&frames);
+    assert_eq!((wish.channel, wish.kind), (3, kind::FACTS));
+
+    step_tx.send(()).unwrap();
+    assert_eq!(
+        attachment.recv_timeout(WAIT),
+        Ok(StreamItem::Output(b"a".to_vec()))
+    );
+    assert_eq!(handle.resize(120, 40), Ok(ResizeOutcome::Accepted));
+    assert_eq!(next(&frames).kind, kind::RESIZE);
+
+    drop(attachment);
+    conn.close();
+    core.join().unwrap();
+}
+
+/// A window that is only looked at sends no focus while another viewer has the size: the core would count it as a claim.
+/// The viewer that leads reports its focus as before, and the explicit claim still works.
+// TEST:herdr_attach[focus_does_not_take_the_size_of_another_viewer]
+#[test]
+fn focus_does_not_take_the_size_of_another_viewer() {
+    let (frames_tx, frames) = mpsc::channel();
+    let mut hello = std_hello();
+    hello["features"] = json!(["size_control"]);
+    let (conn, core) = connect(move |core| {
+        core.handshake_with(hello);
+        let (id, _, _) = core.request();
+        core.reply(
+            id,
+            json!({"channel": 3, "terminal": {"id": "t1"}, "size_control": true}),
+        );
+        core.send(3, kind::SIZE_CONTROL, &[100, 0, 30, 0, 0]);
+        core.send(3, kind::DATA, b"a");
+        while let Some(frame) = core.next_frame() {
+            if frames_tx.send(frame).is_err() {
+                break;
+            }
+        }
+    });
+    let options = AttachOptions {
+        ack: AckMode::Explicit,
+        ..AttachOptions::default()
+    };
+    let mut attachment = attach(&conn, &options);
+    assert_eq!(
+        attachment.recv_timeout(WAIT),
+        Ok(StreamItem::Output(b"a".to_vec()))
+    );
+    let handle = attachment.handle().clone();
+    assert_eq!(handle.set_focus(true), Ok(()));
+    assert_eq!(handle.set_focus(false), Ok(()));
+    // The first frame the core gets is the claim, so neither focus change was sent.
+    assert_eq!(
+        handle.claim_size(SizeClaim::Take),
+        Ok(OwnershipOutcome::Accepted)
+    );
+    assert_eq!(handle.set_focus(false), Ok(()));
+    let claim = next(&frames);
+    assert_eq!((claim.kind, claim.payload), (kind::FOCUS, vec![1]));
+    let lost = next(&frames);
+    assert_eq!((lost.kind, lost.payload), (kind::FOCUS, vec![0]));
 
     drop(attachment);
     conn.close();
