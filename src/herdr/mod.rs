@@ -16,6 +16,7 @@ pub mod frame;
 mod history;
 mod live;
 pub(crate) mod mapping;
+mod resume;
 mod services;
 mod terminals;
 pub mod watch;

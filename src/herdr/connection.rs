@@ -1298,6 +1298,14 @@ impl Connection {
                 scope: CapabilityScope::Connection,
             });
         }
+        // A method of its own, so the method list alone tells it.
+        // TEST:resume_wire[a_core_without_the_method_is_not_asked]
+        if self.has_method("terminal.resume_args") {
+            capabilities.push(ScopedCapability {
+                capability: Capability::ResumeArgs,
+                scope: CapabilityScope::Connection,
+            });
+        }
         BackendInfo {
             kind: self.kind(),
             version: hello

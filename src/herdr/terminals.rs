@@ -22,6 +22,7 @@ use crate::live::Terminal;
 use crate::model::{
     ActivityState, BackendInfo, Capability, MachineId, PaneId, ScopedMachineId, Size,
 };
+use crate::resume::ResumeArgs;
 use crate::services::{
     AddMachine, Document, Documents, EditFile, FILE_WRITE_TIMEOUT, FileAccess, FileText,
     FileTransfer, MachineAdmin, MachineExec, ReadFile, WriteFile,
@@ -220,6 +221,17 @@ impl Terminals for HerdrLive {
     // TEST:access_wire[a_core_that_reports_the_questions_is_asked_and_the_answer_is_read, a_core_that_does_not_announce_the_report_is_not_asked]
     fn folder_access(&self, call: CallOptions) -> Result<Option<FolderAccess>, Error> {
         self.connection().folder_access(call)
+    }
+
+    // TEST:resume_wire[the_named_arguments_of_a_terminal_are_read, a_core_without_the_method_is_not_asked]
+    fn resume_args(
+        &self,
+        terminal: &Terminal,
+        names: &[&str],
+        call: CallOptions,
+    ) -> Result<Option<ResumeArgs>, Error> {
+        let pane = self.pane(terminal)?;
+        self.connection().resume_args(pane, names, call)
     }
 
     // TEST:commands_herdr[machines_files_and_documents_are_read]

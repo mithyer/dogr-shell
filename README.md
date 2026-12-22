@@ -69,6 +69,7 @@ Early stage. The first tag is `v0.1.0` and the newest is `v0.2.0` (both 2026-12-
 | Calls Dogr Desktop uses | Done: the small `live::Live` trait (show the world, start a terminal, attach, stop, close; implemented by `herdr::HerdrLive` and `rex::RexLive`), closing one Rex block without ending its session, and the Rex layout calls (split, move, swap, resize a border, new window). |
 | dogr-backend and its history | Done in the library (`BackendKind::DogrBackend`, the `TerminalHistory` service, the capabilities `PagedHistory` and `HistorySearch`) and in the tool (`--dogr-backend`, four history commands). Checked against dogr-backend's published OpenRPC schema, a scripted fake core, and a real scratch dogr-backend on 2026-12-16 (every command; not yet a history of millions of lines, the `building` state, or a terminal of another machine). |
 | dogr-backend's folder questions | Done in the library (`Capability::FolderAccess`, `Terminals::folder_access`, the types `FolderAccess`, `FolderQuestion` and `ProtectedFolder`): reads which folders macOS is asking the person about, for a dogr-backend run from its Mac app. Checked against the published schema and a scripted fake core; not yet against a real macOS question. Not a `dgrs` command. |
+| dogr-backend's resume arguments | Done in the library (`Capability::ResumeArgs`, `Terminals::resume_args`, the type `ResumeArgs`): reads single arguments, by name, of the command that starts a terminal's program again, so a viewer knows which session of an agent a terminal shows. Needs dogr-backend 0.1.23-d5. Checked against a scripted fake core. Not a `dgrs` command. |
 | `dgrs shell` terminal commands | Done, through one library trait (`terminals::Terminals`): `ls`, `get`, `run`, `kill`, `rm`, `label`, `keep`, `send`, `keys`, `interrupt`, `read`, `wait`, `layout`, `machine ls`, `machine add`, `machine rm`, `machine connect`, `machine rename`, `exec`, `doc get`, `doc set`, `put`, `file read`, `file edit` and `file write`. Not commands yet: `attach`, the size of a terminal and a view of the arrangement (see "What `dgrs` does not do yet"). |
 | `dgrs use` and `dgrs scratch` | Done: saved connections, and scratch backends to try commands on. |
 | Benchmark | Done: `dgrs bench run` (eleven scenarios, both backends) and `dgrs bench compare`. |
@@ -217,7 +218,8 @@ anything is sent when the hello reply does not list the method and the feature (
 
 The library also has calls that `dgrs` does not use. They are for Dogr Desktop. One of them is `Terminals::folder_access`: a dogr-backend that
 runs from its Mac app lists the feature `folder_access` and reports, in `server.status`, the folders macOS is asking the person about, so a
-viewer can say "the core waits for a click" instead of looking stuck (design D59).
+viewer can say "the core waits for a click" instead of looking stuck (design D59). Another is `Terminals::resume_args`: a program such as a coding
+agent can report the command that starts it again, and a viewer asks for single arguments of it (`terminal.resume_args`, design D60).
 
 ### The benchmark scenarios
 

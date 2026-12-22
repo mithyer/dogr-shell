@@ -65,6 +65,17 @@ pub fn dogr_mac_hello() -> Value {
     hello
 }
 
+/// A hello result like the one a dogr-backend from 0.1.23-d5 on sends: the dogr-backend hello plus
+/// `terminal.resume_args` (design D60).
+pub fn dogr_resume_hello() -> Value {
+    let mut hello = dogr_hello();
+    hello["methods"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("terminal.resume_args"));
+    hello
+}
+
 /// The hello reply line a core writes in plain mode.
 pub fn hello_line(result: Value) -> Vec<u8> {
     format!("{}\n", json!({"jsonrpc": "2.0", "id": 0, "result": result})).into_bytes()

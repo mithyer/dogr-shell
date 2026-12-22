@@ -36,6 +36,7 @@ pub mod limits;
 #[cfg(any(feature = "herdr", feature = "rex"))]
 pub mod live;
 pub mod model;
+pub mod resume;
 // The writer queue and the bounded join serve the backend adapters; a build without any has no caller.
 #[cfg(any(feature = "herdr", feature = "rex"))]
 pub(crate) mod queue;
@@ -65,6 +66,7 @@ pub use history::{
 };
 pub use limits::{LimitKind, Limits};
 pub use model::*;
+pub use resume::ResumeArgs;
 pub use services::{
     AddMachine, Document, Documents, EXEC_DEFAULT_TIMEOUT, EXEC_MAX_INPUT, EXEC_SLACK, EditFile,
     ExecProgram, ExecReply, ExecRequest, FILE_WRITE_TIMEOUT, FileAccess, FileSaved, FileText,

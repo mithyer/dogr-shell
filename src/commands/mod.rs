@@ -27,6 +27,7 @@ use crate::history::{
 };
 use crate::live::{DEFAULT_CALL, Live, StartOptions, Terminal};
 use crate::model::{BackendInfo, Size, World};
+use crate::resume::ResumeArgs;
 use crate::services::{Document, EditFile, FileText, ReadFile, WriteFile};
 use crate::watch::{WatchState, WorldWatch};
 use serde_json::Value;
@@ -728,6 +729,36 @@ pub trait Terminals: Live {
     fn folder_access(&self, call: CallOptions) -> Result<Option<FolderAccess>, Error> {
         let _ = call;
         Err(self.unsupported("report of the folder questions"))
+    }
+
+    /// Reads named arguments of the command that starts a terminal's program again (dogr-backend from 0.1.23-d5 on,
+    /// design D60): with `--session`, which session of a coding agent the terminal shows.
+    ///
+    /// Like [`Terminals::folder_access`] this has no [`Command`] form: only a viewer that knows the program can read
+    /// the answer. [`Terminals::info`] tells beforehand whether the backend can answer
+    /// ([`crate::Capability::ResumeArgs`]).
+    ///
+    /// # Parameters
+    /// - `terminal`: the terminal.
+    /// - `names`: the arguments to look up, as the program writes them (`--session`).
+    /// - `call`: deadline and cancellation.
+    ///
+    /// # Returns
+    /// `Some` with the program, its folder and the values found; `None` while no program in the terminal has such a
+    /// command.
+    ///
+    /// # Errors
+    /// `Unsupported` without the capability (nothing is sent); a protocol error for an answer that does not fit;
+    /// `NotFound` for a terminal that is gone; `Cancelled`, `Timeout`, `Transport` and `Closed` as for every call.
+    // TEST:resume_wire[the_named_arguments_of_a_terminal_are_read, a_core_without_the_method_is_not_asked]
+    fn resume_args(
+        &self,
+        terminal: &Terminal,
+        names: &[&str],
+        call: CallOptions,
+    ) -> Result<Option<ResumeArgs>, Error> {
+        let _ = (terminal, names, call);
+        Err(self.unsupported("resume command to read"))
     }
 
     /// The error of a command this backend does not have, in one place so every default says it the same way.

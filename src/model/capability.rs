@@ -93,6 +93,9 @@ pub enum Capability {
     /// Report the questions the operating system asks before the backend may open a protected folder
     /// ([`crate::Terminals::folder_access`]). Only a dogr-backend that runs from the Dogr Backend app on a Mac has it.
     FolderAccess,
+    /// Give single arguments, by name, of the command that starts a terminal's program again
+    /// ([`crate::Terminals::resume_args`]). Only a dogr-backend from 0.1.23-d5 on has it.
+    ResumeArgs,
 }
 
 /// Where a capability was confirmed: the whole connection, one machine, or one attachment.
