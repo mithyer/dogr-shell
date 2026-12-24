@@ -590,6 +590,21 @@ enum ShellCommand {
         #[arg(long, value_name = "LINES")]
         scan_lines: Option<u64>,
     },
+    /// Say how the program in a terminal would be started again, as the program itself reported it: its name, its
+    /// folder and the value of each asked argument, for example which session a coding agent is in. Only dogr-backend
+    /// keeps it; other backends end with exit status 3.
+    ResumeArgs {
+        /// The terminal: an address from `ls`.
+        terminal: String,
+        /// An argument to look up, as the program writes it (`--session`). Repeat it for more.
+        #[arg(
+            long = "name",
+            value_name = "ARG",
+            required = true,
+            allow_hyphen_values = true
+        )]
+        names: Vec<String>,
+    },
     /// Hold until a terminal's program ends, reaches an activity, prints a text, or the time runs out. The program's
     /// ending always counts. A time limit is an answer, not a failure: it ends with exit status 4.
     Wait {
@@ -829,6 +844,14 @@ impl ShellCommand {
                     cols: *cols,
                     limit: *limit,
                     scan_lines: *scan_lines,
+                },
+                false,
+            ),
+            // Reading the command of a program changes nothing either.
+            ShellCommand::ResumeArgs { terminal, names } => (
+                R::ResumeArgs {
+                    terminal: one(terminal),
+                    names: names.clone(),
                 },
                 false,
             ),
@@ -1853,6 +1876,12 @@ fn refuse_redaction(ctx: &Ctx, request: &term::Request) -> Result<(), Error> {
     ) {
         return Err(source_error(
             "the text of a terminal cannot be redacted; leave --redact out",
+        ));
+    }
+    // The values of a program's arguments are whatever the program put there; no name in them can be told apart.
+    if matches!(request, term::Request::ResumeArgs { .. }) {
+        return Err(source_error(
+            "the arguments of a program cannot be redacted; leave --redact out",
         ));
     }
     // The same goes for the lines of a file and the value of a document: they are the person's own words.

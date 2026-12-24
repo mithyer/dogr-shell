@@ -734,8 +734,8 @@ pub trait Terminals: Live {
     /// Reads named arguments of the command that starts a terminal's program again (dogr-backend from 0.1.23-d5 on,
     /// design D60): with `--session`, which session of a coding agent the terminal shows.
     ///
-    /// Like [`Terminals::folder_access`] this has no [`Command`] form: only a viewer that knows the program can read
-    /// the answer. [`Terminals::info`] tells beforehand whether the backend can answer
+    /// Its [`Command`] form is [`Command::ResumeArgs`] (design D61). The values mean something only to a viewer that
+    /// knows the program. [`Terminals::info`] tells beforehand whether the backend can answer
     /// ([`crate::Capability::ResumeArgs`]).
     ///
     /// # Parameters
@@ -896,6 +896,12 @@ pub trait Terminals: Live {
             }),
             Command::HistorySearch { terminal, search } => {
                 Reply::HistorySearch(self.history_search(terminal, search, call)?)
+            }
+            Command::ResumeArgs { terminal, names } => {
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                Reply::ResumeArgs {
+                    resume: self.resume_args(terminal, &names, call)?,
+                }
             }
         })
     }

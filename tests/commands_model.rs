@@ -232,6 +232,10 @@ fn every_command() -> Vec<Command> {
                 search
             },
         },
+        Command::ResumeArgs {
+            terminal: terminal(),
+            names: vec!["--session".into()],
+        },
     ]
 }
 
@@ -366,6 +370,8 @@ fn reply_to(command: &Command) -> Reply {
             found: Some(1),
             scanned_lines: 4000,
         }),
+        // No command at all is the answer that is easiest to lose on the way through JSON.
+        Command::ResumeArgs { .. } => Reply::ResumeArgs { resume: None },
         _ => unreachable!("a new command needs an example here"),
     }
 }
@@ -532,7 +538,8 @@ fn every_command_has_a_name_and_one_variant_each() {
             "history_info",
             "history",
             "history_copy",
-            "history_search"
+            "history_search",
+            "resume_args"
         ]
     );
     for command in &commands {

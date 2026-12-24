@@ -149,6 +149,8 @@ impl Terminals for RexLive {
                 | CommandName::History
                 | CommandName::HistoryCopy
                 | CommandName::HistorySearch
+                // Rex keeps no command that starts a program again (D60).
+                | CommandName::ResumeArgs
         )
     }
 

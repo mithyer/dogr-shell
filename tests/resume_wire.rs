@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dogr_shell::commands::Terminals;
+use dogr_shell::commands::{Command, CommandName, Reply, Terminals};
 use dogr_shell::herdr::frame::kind;
 use dogr_shell::herdr::{Connection, HerdrLive};
 use dogr_shell::live::{Route, Terminal};
@@ -191,4 +191,35 @@ fn an_answer_that_does_not_fit_is_a_protocol_error_without_its_text() {
         );
     }
     finish(conn, core);
+}
+
+/// The command form answers the same as the call, a backend that has the method is said to support it, and the answer
+/// keeps its shape through the envelope's JSON, also when there is no command.
+// TEST:resume_wire[the_command_form_reads_the_same_answer]
+#[test]
+fn the_command_form_reads_the_same_answer() {
+    let (conn, core) = backend(|core| {
+        let (id, method, params) = core.request();
+        assert_eq!(method, "terminal.resume_args");
+        assert_eq!(params, json!({"terminal": "t7", "names": ["--session"]}));
+        core.reply(id, json!({"resume": null}));
+    });
+    let live = HerdrLive::with_host(conn, ConnectionId::new("c1"), host(), Route::UNIX_SOCKET);
+    assert!(live.supports(CommandName::ResumeArgs));
+    let reply = live
+        .execute(
+            &Command::ResumeArgs {
+                terminal: Terminal::Herdr(pane()),
+                names: vec!["--session".into()],
+            },
+            quick(),
+        )
+        .unwrap();
+    assert_eq!(reply, Reply::ResumeArgs { resume: None });
+    assert_eq!(
+        serde_json::to_value(&reply).unwrap(),
+        json!({"command": "resume_args", "result": {"resume": null}})
+    );
+    live.connection().close();
+    core.join().unwrap();
 }

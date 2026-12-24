@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use dogr_shell::commands::{
     CommandName, LayoutResult, MachineEntry, Reply, TerminalEntry, WaitOutcome, WaitReason,
 };
-use dogr_shell::{HistoryMetrics, HistoryPage, HistorySearchPage, HistoryState};
+use dogr_shell::{HistoryMetrics, HistoryPage, HistorySearchPage, HistoryState, ResumeArgs};
 
 use crate::saved::{Saved, SavedKind};
 use dogr_shell::tested;
@@ -466,6 +466,7 @@ pub fn reply_table(reply: &Reply) -> String {
         }
         Reply::Wait(outcome) => wait_line(outcome),
         Reply::HistoryInfo(metrics) => history_info_table(metrics),
+        Reply::ResumeArgs { resume } => resume_args_table(resume.as_ref()),
         Reply::History(page) => history_page_text(page),
         // The selected text as it is, with the one newline a terminal expects at the end (like `read`).
         Reply::HistoryCopy(copied) => {
@@ -624,6 +625,32 @@ pub fn history_search_text(page: &HistorySearchPage) -> String {
     out
 }
 
+/// Renders the answer of `resume-args`: one line for the program, one for its folder and one for each value found.
+///
+/// * `resume` - the answer, `None` when the terminal has no such command.
+///
+/// Returns text that ends with a newline. The program wrote these texts, so control characters become spaces.
+// TEST:render[the_named_arguments_of_a_program_are_listed]
+pub fn resume_args_table(resume: Option<&ResumeArgs>) -> String {
+    let Some(resume) = resume else {
+        return "no resume command\n".to_owned();
+    };
+    let clean = |text: &str| -> String {
+        text.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect()
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "program      {}", clean(&resume.program));
+    if let Some(cwd) = &resume.cwd {
+        let _ = writeln!(out, "folder       {}", clean(cwd));
+    }
+    for (name, value) in &resume.values {
+        let _ = writeln!(out, "argument     {}={}", clean(name), clean(value));
+    }
+    out
+}
+
 /// Says in words how a program ended when that was not a plain success, for the error stream of `exec`.
 ///
 /// * `outcome` - what the program left behind.
@@ -765,6 +792,24 @@ pub fn connections_table(saved: &Saved, redact: bool) -> String {
 mod tests {
     use super::*;
     use dogr_shell::fixture::samples;
+
+    /// The program, its folder and the values are listed, a missing command is said, and control characters a program
+    /// put into its own command do not reach the terminal of the person.
+    // TEST:render[the_named_arguments_of_a_program_are_listed]
+    #[test]
+    fn the_named_arguments_of_a_program_are_listed() {
+        let resume: ResumeArgs = serde_json::from_value(serde_json::json!({
+            "program": "pi",
+            "cwd": "/w",
+            "values": {"--session": "a\u{1b}[2Jb"},
+        }))
+        .unwrap();
+        assert_eq!(
+            resume_args_table(Some(&resume)),
+            "program      pi\nfolder       /w\nargument     --session=a [2Jb\n"
+        );
+        assert_eq!(resume_args_table(None), "no resume command\n");
+    }
 
     /// A machine of a list shows its name first, then its id, where it comes from, its link, how it is reached and
     /// its version; what is not known is left out.

@@ -168,6 +168,8 @@ impl Terminals for HerdrLive {
                 return self.info().supports(Capability::PagedHistory);
             }
             CommandName::HistorySearch => return self.info().supports(Capability::HistorySearch),
+            // A capability, not a bare method: only dogr-backend keeps the command of a program (D60).
+            CommandName::ResumeArgs => return self.info().supports(Capability::ResumeArgs),
         };
         self.connection().has_method(method)
     }

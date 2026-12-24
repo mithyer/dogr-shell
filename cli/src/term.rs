@@ -310,6 +310,13 @@ pub enum Request {
         /// The most lines to look through in this call.
         scan_lines: Option<u64>,
     },
+    /// Read named arguments of the command that starts a terminal's program again (dogr-backend).
+    ResumeArgs {
+        /// The terminal, as typed.
+        terminal: String,
+        /// The arguments to look up, none of them empty.
+        names: Vec<String>,
+    },
     /// Wait for a terminal.
     Wait {
         /// The terminal, as typed.
@@ -690,6 +697,22 @@ fn put_name(name: Option<&str>) -> Result<String, Error> {
 ///
 /// Returns an invalid-input error (exit status 2) for an empty or whitespace-containing address.
 // TEST:cli_preflight[empty_terminal_address_is_rejected_before_reading_stdin, empty_or_whitespace_terminal_addresses_are_rejected_before_connecting]
+/// Checks the names `resume-args` looks up.
+///
+/// * `names` - the names as typed.
+///
+/// # Errors
+/// An invalid request (exit status 2) when there is no name or one of them is empty.
+// TEST:cli_terminals[resume_args_needs_names_and_refuses_redaction]
+fn check_argument_names(names: &[String]) -> Result<(), Error> {
+    if names.is_empty() || names.iter().any(String::is_empty) {
+        return Err(invalid(
+            "name each argument to look up, for example --name --session",
+        ));
+    }
+    Ok(())
+}
+
 fn check_terminal_address(text: &str) -> Result<(), Error> {
     if !address_text_is_usable(text) {
         return Err(invalid(format!("not a terminal address: {text:?}")));
@@ -1073,6 +1096,10 @@ impl Request {
                 check_terminal_address(terminal)?;
                 history_search(query, *regex, before.as_deref(), *cols, *limit, *scan_lines)?;
             }
+            Request::ResumeArgs { terminal, names } => {
+                check_terminal_address(terminal)?;
+                check_argument_names(names)?;
+            }
             Request::Run { labels, size, .. } => {
                 label_pairs(labels)?;
                 if let Some(size) = size {
@@ -1367,6 +1394,13 @@ impl Request {
                     *scan_lines,
                 )?,
             },
+            Request::ResumeArgs { terminal, names } => {
+                check_argument_names(names)?;
+                Command::ResumeArgs {
+                    terminal: one(terminal)?,
+                    names: names.clone(),
+                }
+            }
             Request::Wait {
                 terminal,
                 idle,
@@ -1578,6 +1612,7 @@ fn targets(command: &Command) -> Vec<&Terminal> {
         | Command::History { terminal, .. }
         | Command::HistoryCopy { terminal, .. }
         | Command::HistorySearch { terminal, .. }
+        | Command::ResumeArgs { terminal, .. }
         | Command::Wait { terminal, .. } => vec![terminal],
         _ => Vec::new(),
     }
@@ -1744,6 +1779,7 @@ pub fn run(
         Request::History { .. } => CommandName::History,
         Request::HistoryCopy { .. } => CommandName::HistoryCopy,
         Request::HistorySearch { .. } => CommandName::HistorySearch,
+        Request::ResumeArgs { .. } => CommandName::ResumeArgs,
         Request::Wait { .. } => CommandName::Wait,
         Request::Layout(_) => CommandName::Layout,
         Request::MachineLs => CommandName::MachineLs,

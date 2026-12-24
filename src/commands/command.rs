@@ -20,6 +20,7 @@ use crate::history::{
 };
 use crate::live::{StartOptions, Terminal};
 use crate::model::{BackendKind, Pane, Redactor, Size};
+use crate::resume::ResumeArgs;
 use crate::services::{
     Document, EditFile, FILE_WRITE_TIMEOUT, FileText, MACHINE_DIAL_TIMEOUT, ReadFile, WriteFile,
 };
@@ -100,11 +101,13 @@ pub enum CommandName {
     HistoryCopy,
     /// Search a terminal's stored history (dogr-backend only).
     HistorySearch,
+    /// Read named arguments of the command that starts a terminal's program again (dogr-backend only).
+    ResumeArgs,
 }
 
 impl CommandName {
     /// Every command, in the order the documentation lists them.
-    pub const ALL: [CommandName; 29] = [
+    pub const ALL: [CommandName; 30] = [
         CommandName::Ls,
         CommandName::Get,
         CommandName::Run,
@@ -134,6 +137,7 @@ impl CommandName {
         CommandName::History,
         CommandName::HistoryCopy,
         CommandName::HistorySearch,
+        CommandName::ResumeArgs,
     ];
 
     /// The name as written in JSON and on the command line.
@@ -168,6 +172,7 @@ impl CommandName {
             CommandName::History => "history",
             CommandName::HistoryCopy => "history_copy",
             CommandName::HistorySearch => "history_search",
+            CommandName::ResumeArgs => "resume_args",
         }
     }
 
@@ -187,6 +192,7 @@ impl CommandName {
                 | CommandName::History
                 | CommandName::HistoryCopy
                 | CommandName::HistorySearch
+                | CommandName::ResumeArgs
         )
     }
 }
@@ -410,6 +416,13 @@ pub enum Command {
         /// What to look for and where to go on from.
         search: HistorySearch,
     },
+    /// Read named arguments of the command that starts the terminal's program again (design D60).
+    ResumeArgs {
+        /// The terminal.
+        terminal: Terminal,
+        /// The arguments to look up, as the program writes them (`--session`).
+        names: Vec<String>,
+    },
 }
 
 /// The default of [`Command::Send::submit`].
@@ -514,6 +527,7 @@ impl Command {
             Command::History { .. } => CommandName::History,
             Command::HistoryCopy { .. } => CommandName::HistoryCopy,
             Command::HistorySearch { .. } => CommandName::HistorySearch,
+            Command::ResumeArgs { .. } => CommandName::ResumeArgs,
         }
     }
 }
@@ -641,6 +655,11 @@ pub enum Reply {
     HistoryCopy(HistoryCopied),
     /// The matches of a search of the stored history, and where to go on from.
     HistorySearch(HistorySearchPage),
+    /// The named arguments of a terminal's resume command.
+    ResumeArgs {
+        /// The program, its folder and the values found; `None` while the terminal has no such command.
+        resume: Option<ResumeArgs>,
+    },
 }
 
 impl Reply {
@@ -676,6 +695,7 @@ impl Reply {
             Reply::History(_) => CommandName::History,
             Reply::HistoryCopy(_) => CommandName::HistoryCopy,
             Reply::HistorySearch(_) => CommandName::HistorySearch,
+            Reply::ResumeArgs { .. } => CommandName::ResumeArgs,
         }
     }
 }

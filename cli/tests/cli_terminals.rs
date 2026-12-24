@@ -176,6 +176,30 @@ fn read_refuses_redaction() {
     assert!(output.stdout.is_empty());
 }
 
+/// `resume-args` wants at least one name, none of them empty, takes a name that begins with dashes, and its answer is
+/// not redacted. All of it is said before anything connects.
+// TEST:cli_terminals[resume_args_needs_names_and_refuses_redaction]
+#[test]
+fn resume_args_needs_names_and_refuses_redaction() {
+    let dir = config("resume-args");
+    let output = run(&dir, &["resume-args", "t1"]);
+    assert_eq!(output.status.code(), Some(2));
+    let output = run(&dir, &["resume-args", "t1", "--name", ""]);
+    assert_eq!(output.status.code(), Some(2));
+    let output = run(
+        &dir,
+        &["--redact", "resume-args", "t1", "--name", "--session"],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("cannot be redacted"));
+    assert!(output.stdout.is_empty());
+    // A name with dashes is a value of `--name`, not an option of the tool: what is left to say is that no backend
+    // was chosen.
+    let output = run(&dir, &["resume-args", "t1", "--name", "--session"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("--herdr"), "{}", stderr(&output));
+}
+
 /// The lines of a file and the value of a document are the person's own words, so `--redact` is refused for them
 /// with the reason, before anything connects. The machine list is the one of the three that can be redacted.
 // TEST:cli_terminals[file_and_document_refuse_redaction]
