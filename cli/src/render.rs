@@ -1041,7 +1041,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("dogr_backend  0.1.23-d5  generation 1"),
+            text.contains("dogr_backend  0.1.23-d6  generation 1"),
             "{text}"
         );
         let value = version_value("9.9.9");

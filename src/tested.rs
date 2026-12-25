@@ -54,11 +54,12 @@ pub const TESTED: [Tested; 3] = [
     // (design D58). The same wire generation as herdr-core, plus the calls of its own. `0.1.23-d3` is the first
     // build that lists `regex_search` (a regular expression in `terminal.history.search`) and `folder_access`.
     // `0.1.23-d4` repaints a relayed viewer that falls far behind instead of losing output, and keeps the Local Network
-    // permission over a macOS update. `0.1.23-d5` is the recommended one: it is the first build that has
-    // `terminal.resume_args`, which tells the session of the agent in a terminal (design D60, published 2026-12-22).
+    // permission over a macOS update. `0.1.23-d5` is the first build that has `terminal.resume_args`, which tells the
+    // session of the agent in a terminal (design D60). `0.1.23-d6` is the recommended one: every build carries the same
+    // executable UUID, so macOS no longer takes a new core for an old copy and blocks its local network (2026-12-25).
     Tested {
         kind: BackendKind::DogrBackend,
-        version: "0.1.23-d5",
+        version: "0.1.23-d6",
         generation: Some(1),
         revision: None,
     },
@@ -264,16 +265,16 @@ mod tests {
         );
         let dogr = tested_for(BackendKind::DogrBackend).unwrap();
         assert_eq!(
-            dogr.relation_to(&info(BackendKind::DogrBackend, "0.1.23-d5")),
+            dogr.relation_to(&info(BackendKind::DogrBackend, "0.1.23-d6")),
             Relation::Same
         );
         assert_eq!(
-            dogr.relation_to(&info(BackendKind::DogrBackend, "0.1.23-d6")),
+            dogr.relation_to(&info(BackendKind::DogrBackend, "0.1.23-d7")),
             Relation::Newer
         );
         // The builds before the recommended one are older (d2 also lacks the regular expression search).
         assert_eq!(
-            dogr.relation_to(&info(BackendKind::DogrBackend, "0.1.23-d4")),
+            dogr.relation_to(&info(BackendKind::DogrBackend, "0.1.23-d5")),
             Relation::Older
         );
         assert_eq!(
@@ -282,7 +283,7 @@ mod tests {
         );
         // herdr-core's own number is not dogr-backend's.
         assert_eq!(
-            dogr.relation_to(&info(BackendKind::Herdr, "0.1.23-d5")),
+            dogr.relation_to(&info(BackendKind::Herdr, "0.1.23-d6")),
             Relation::Unknown
         );
     }
